@@ -1,0 +1,569 @@
+import json
+import logging
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from watchdog.events import FileSystemEventHandler
+from watchdog.observers.polling import PollingObserver as Observer
+
+# Redis 보고/명령 프로토콜 키 (Task 8 대시보드가 읽고 쓴다)
+STATUS_KEY = "remuxer:status"  # STRING: JSON 배열 [{file, state, percent}], TTL 60초 하트비트
+FAILURES_KEY = "remuxer:failures"  # HASH: field=절대경로 → JSON, 영속(TTL 없음)
+COMMANDS_KEY = "remuxer:commands"  # LIST: {"action":"retry","path":...}
+STATUS_TTL = 60  # 하트비트 TTL(초) — _status_loop이 20초 간격으로 갱신
+STATUS_HEARTBEAT_INTERVAL = 20
+
+
+# 환경변수 로딩
+class RemuxConfig:
+    WATCH_DIR = os.environ.get("REMUX_WATCH_DIR", "/app/output")
+    CONCURRENCY = int(os.environ.get("REMUX_CONCURRENCY", "2"))
+    RETRY_DELAY = int(os.environ.get("REMUX_RETRY_DELAY", "300"))
+    STABLE_CHECK = int(os.environ.get("REMUX_STABLE_CHECK", "30"))
+    MIN_SIZE = int(os.environ.get("REMUX_MIN_SIZE", "1024"))
+    # 재시도 상한 — 영구 고장 파일의 무한 재시도 차단(검수 I6). 초과 시 포기하고 로그.
+    MAX_RETRIES = int(os.environ.get("REMUX_MAX_RETRIES", "10"))
+    REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
+    # 텔레그램 알림 설정
+    TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+
+
+# [2026-04-05 13:00:00] [INFO] [remuxer] 형식의 로깅 설정
+logger = logging.getLogger("remuxer")
+logger.setLevel(logging.INFO)
+handler = logging.StreamHandler(sys.stdout)
+formatter = logging.Formatter(
+    "[%(asctime)s] [%(levelname)s] [remuxer] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+)
+handler.setFormatter(formatter)
+if not logger.handlers:
+    logger.addHandler(handler)
+
+
+# enc: 토큰 경고 1회화 플래그 — 매 전송마다 경고가 도배되지 않게 (deferred #21)
+_ENC_TOKEN_WARNED = False
+
+
+def send_telegram_notification(message: str) -> bool:
+    """remuxer 전용 텔레그램 알림 전송 (표준 라이브러리만 사용)"""
+    global _ENC_TOKEN_WARNED
+    token = RemuxConfig.TELEGRAM_BOT_TOKEN
+    chat_id = RemuxConfig.TELEGRAM_CHAT_ID
+
+    if not token or not chat_id:
+        return False
+    if token.startswith("enc:"):
+        # 앱이 data/.env에 암호화해 둔 토큰 — stdlib 전용 컨테이너는 복호화 불능.
+        # 평문은 compose의 호스트 env 옵트인(recovery_worker와 동일)으로 공급받는다.
+        if not _ENC_TOKEN_WARNED:
+            logger.warning(
+                "텔레그램 토큰이 enc: 암호값 — 복호화 불능으로 알림 스킵 "
+                "(호스트 env에 평문 TELEGRAM_BOT_TOKEN 설정 필요)"
+            )
+            _ENC_TOKEN_WARNED = True
+        return False
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = json.dumps({"chat_id": chat_id, "text": message, "parse_mode": "HTML"}).encode(
+        "utf-8"
+    )
+
+    req = urllib.request.Request(
+        url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status == 200:
+                return True
+            logger.warning(f"텔레그램 응답 코드: {resp.status}")
+    except Exception as e:
+        logger.warning(f"텔레그램 알림 전송 실패 (무시): {e}")
+    return False
+
+
+def send_telegram_error(channel_name: str, context: str, error_msg: str):
+    """remuxer 전용 에러 알림 전송"""
+    safe_err = str(error_msg).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    msg = (
+        f"🚨 <b>시스템 에러 알림</b> 🚨\n\n"
+        f"채널명: <b>{channel_name}</b>\n"
+        f"발생위치: {context}\n"
+        f"오류내용:\n<code>{safe_err}</code>"
+    )
+    send_telegram_notification(msg)
+
+
+class RemuxWorker:
+    def __init__(self, config: RemuxConfig):
+        self.config = config
+        self.semaphore = threading.Semaphore(self.config.CONCURRENCY)
+        # 고정 워커풀 (검수 I10) — 백로그 시 파일당 스레드 무한 생성을 막는다
+        self.executor = ThreadPoolExecutor(max_workers=self.config.CONCURRENCY)
+        self.retry_queue = queue.Queue()
+        self.running = True
+        self.processing_files = set()  # 동시 처리 중복 방지
+        self.lock = threading.Lock()
+        # Redis 보고 상태 (지연 연결 — Redis 부재가 리먹스에 영향 없어야 함)
+        self._redis = None
+        self._redis_ok = None  # None=미확인, True=정상, False=장애 (전이 시에만 로그)
+        self._status: dict[str, dict] = {}  # path -> {state, percent, size}
+
+    # ── Redis 접근 (모든 실패 흡수 — 리먹스 루프 무영향) ──────────────────
+
+    def _get_redis(self):
+        """설정된 REDIS_URL로 클라이언트를 지연 생성한다(실패 시 None)."""
+        if self._redis is not None:
+            return self._redis
+        try:
+            import redis
+
+            self._redis = redis.Redis.from_url(
+                self.config.REDIS_URL,
+                decode_responses=True,
+                socket_connect_timeout=2,
+                socket_timeout=2,
+            )
+        except Exception as exc:
+            self._set_redis_state(False, exc)
+        return self._redis
+
+    def _set_redis_state(self, ok: bool, exc: Exception | None = None):
+        """연결 상태 전이 시에만 로그 (틱마다 스팸 금지)."""
+        if ok and self._redis_ok is not True:
+            logger.info("Redis 연결 정상 — 상태 보고 재개")
+        elif not ok and self._redis_ok is not False:
+            logger.warning(f"Redis 사용 불가 — 보고·명령 스킵 (리먹스 동작 무영향): {exc}")
+        self._redis_ok = ok
+
+    def _redis_call(self, operation):
+        """Redis 작업 실행 후 실패를 None으로 흡수한다."""
+        client = self._get_redis()
+        if client is None:
+            return None
+        try:
+            result = operation(client)
+            self._set_redis_state(True)
+            return result
+        except Exception as exc:
+            self._set_redis_state(False, exc)
+            return None
+
+    # ── 현재 작업 보고 (remuxer:status) ──────────────────────────────────
+
+    def _set_status(self, ts_path: str, state: str, size: int = 0):
+        """파일 상태를 갱신하고 즉시 발행 (queued 진입 / 변환 시작 시 호출)."""
+        with self.lock:
+            entry = self._status.get(ts_path)
+            if entry is None:
+                entry = {"percent": 0.0}
+                self._status[ts_path] = entry
+            entry["state"] = state
+            if size:
+                entry["size"] = size
+        self._publish_status()
+
+    def _remove_status(self, ts_path: str):
+        """처리 종료(성공/실패/대상 아님) 시 상태에서 제거."""
+        with self.lock:
+            popped = self._status.pop(ts_path, None)
+        if popped is not None:
+            self._publish_status()
+
+    def _publish_status(self):
+        """현재 작업 스냅샷을 remuxer:status에 TTL 60초로 발행."""
+        with self.lock:
+            entries = [
+                {"file": path, "state": entry["state"], "percent": entry["percent"]}
+                for path, entry in self._status.items()
+            ]
+        payload = json.dumps(entries, ensure_ascii=False)
+
+        def op(client):
+            client.set(STATUS_KEY, payload, ex=STATUS_TTL)
+
+        self._redis_call(op)
+
+    def _update_progress_percents(self):
+        """변환 중 파일의 percent를 출력 크기 성장 기반으로 추정 (단조 유지)."""
+        with self.lock:
+            for path, entry in self._status.items():
+                if entry["state"] != "remuxing" or not entry.get("size"):
+                    continue
+                try:
+                    mp4_size = os.path.getsize(path[:-3] + ".mp4")
+                except OSError:
+                    continue
+                percent = min(99.0, mp4_size / entry["size"] * 100.0)
+                entry["percent"] = max(entry["percent"], percent)
+
+    def _status_loop(self):
+        """하트비트 루프 — TTL 만료 방지 + 변환 중 percent 갱신."""
+        while self.running:
+            time.sleep(STATUS_HEARTBEAT_INTERVAL)
+            if not self.running:
+                break
+            self._update_progress_percents()
+            self._publish_status()
+
+    # ── 실패 기록 (remuxer:failures 해시, 영속) ──────────────────────────
+
+    def _record_failure(self, ts_path: str, error: str, next_retry: float | None = None):
+        """변환 실패를 기록 — retries 누적, last_error는 300자 절단, TTL 없음."""
+        if next_retry is None:
+            next_retry = time.time() + self.config.RETRY_DELAY
+
+        def op(client):
+            existing = client.hget(FAILURES_KEY, ts_path)
+            retries = 0
+            if existing:
+                try:
+                    retries = int(json.loads(existing).get("retries", 0))
+                except (ValueError, TypeError):
+                    retries = 0
+            payload = json.dumps(
+                {
+                    "retries": retries + 1,
+                    "last_error": str(error)[:300],
+                    "last_attempt": time.time(),
+                    "next_retry": next_retry,
+                }
+            )
+            client.hset(FAILURES_KEY, ts_path, payload)
+
+        self._redis_call(op)
+
+    def _clear_failure(self, ts_path: str):
+        """변환 성공 시 영속 실패 기록을 삭제한다."""
+        self._redis_call(lambda client: client.hdel(FAILURES_KEY, ts_path))
+
+    def _failure_retries(self, ts_path: str) -> int:
+        """누적 재시도 횟수 조회 — 조회 실패 시 0(기존 동작 유지)."""
+
+        def op(client):
+            existing = client.hget(FAILURES_KEY, ts_path)
+            if not existing:
+                return 0
+            try:
+                return int(json.loads(existing).get("retries", 0))
+            except (ValueError, TypeError):
+                return 0
+
+        return self._redis_call(op) or 0
+
+    # ── 명령 수신 (remuxer:commands 리스트) ──────────────────────────────
+
+    def _command_loop(self):
+        """명령 폴링 루프 — BLPOP(1초)으로 retry 명령을 즉시 큐에 재등록."""
+        logger.info("Redis 명령 수신 루프 시작")
+        while self.running:
+            item = self._redis_call(lambda client: client.blpop(COMMANDS_KEY, 1))
+            if item:
+                self._handle_command(item[1])
+            elif self._redis is None or self._redis_ok is False:
+                time.sleep(1)  # Redis 부재/장애 중 폴링 스피너 방지
+
+    def _handle_command(self, raw: str):
+        """retry 명령 처리 — malformed/알 수 없는 action은 로그 후 폐기."""
+        try:
+            message = json.loads(raw)
+        except (ValueError, TypeError):
+            logger.warning(f"malformed 명령 폐기: {str(raw)[:200]}")
+            return
+        if message.get("action") != "retry" or not message.get("path"):
+            logger.warning(f"알 수 없는 명령 폐기: {str(raw)[:200]}")
+            return
+        path = message["path"]
+        # 신뢰 경계: 명령 큐는 공유 Redis라 임의 컨테이너가 적재 가능 — 감시 디렉터리 밖 경로 폐기
+        watch_root = os.path.realpath(self.config.WATCH_DIR)
+        if not os.path.realpath(path).startswith(watch_root + os.sep):
+            logger.warning(f"감시 디렉터리 밖 경로 명령 폐기: {str(path)[:200]}")
+            return
+        logger.info(f"재시도 명령 수신 — 큐 즉시 재등록: {path}")
+        self.retry_queue.put((time.time(), path))
+
+    def is_remuxed(self, ts_path: str) -> bool:
+        mp4_path = ts_path[:-3] + ".mp4"
+        return os.path.exists(mp4_path)
+
+    def is_valid_target(self, filepath: str) -> bool:
+        base = os.path.basename(filepath)
+        if not base.endswith(".ts"):
+            return False
+        if "_part" in base:
+            return False
+        return "fixed_" not in base
+
+    def wait_stable(self, path: str) -> bool:
+        if not os.path.exists(path):
+            return False
+        init_size = os.path.getsize(path)
+        time.sleep(self.config.STABLE_CHECK)
+        if not os.path.exists(path):
+            return False
+        new_size = os.path.getsize(path)
+
+        while init_size != new_size:
+            init_size = new_size
+            time.sleep(self.config.STABLE_CHECK)
+            if not os.path.exists(path):
+                return False
+            new_size = os.path.getsize(path)
+            if not self.running:
+                return False
+        return True
+
+    def remux(self, ts_path: str) -> bool:
+        mp4_path = ts_path[:-3] + ".mp4"
+        try:
+            file_size = os.path.getsize(ts_path)
+        except OSError:
+            logger.error(f"파일을 찾을 수 없음: {ts_path}")
+            self._record_failure(ts_path, "파일을 찾을 수 없음")
+            return False
+
+        if file_size < self.config.MIN_SIZE:
+            logger.warning(f"파일이 너무 작아 리먹싱 스킵 (크기: {file_size}): {ts_path}")
+            self._record_failure(
+                ts_path, f"파일이 너무 작음 ({file_size}B < {self.config.MIN_SIZE}B)"
+            )
+            return False
+
+        # 파일 크기에 비례한 동적 타임아웃 (GB당 120초 + 기본 300초)
+        # 예시: 1GB=420초, 10GB=1500초(25분), 20GB=2700초(45분), 30GB=3900초(65분)
+        file_size_gb = file_size / (1024 * 1024 * 1024)
+        timeout = 300 + int(file_size_gb * 120)
+
+        logger.info(f"리먹싱 시작: {ts_path}")
+        self._set_status(ts_path, "remuxing", size=file_size)
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-nostdin",
+            "-i",
+            ts_path,
+            "-c:v",
+            "copy",
+            "-c:a",
+            "copy",
+            "-movflags",
+            "+faststart",
+            mp4_path,
+        ]
+
+        try:
+            proc = subprocess.run(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout
+            )
+            if proc.returncode == 0:
+                mp4_size = os.path.getsize(mp4_path) if os.path.exists(mp4_path) else 0
+                if mp4_size >= self.config.MIN_SIZE:
+                    logger.info(f"리먹싱 성공 ({mp4_size // (1024 * 1024)}MB): {mp4_path}")
+
+                    self._clear_failure(ts_path)
+
+                    # 텔레그램 완료 알림 전송
+                    filename = os.path.basename(mp4_path)
+                    send_telegram_notification(
+                        f"🎬 <b>리먹싱(변환) 완료</b>\n\n"
+                        f"파일: <code>{filename}</code>\n"
+                        f"크기: <b>{mp4_size // (1024 * 1024)} MB</b>"
+                    )
+
+                    try:
+                        os.remove(ts_path)
+                        logger.info(f"원본 삭제: {ts_path}")
+                    except Exception as e:
+                        logger.warning(f"원본 삭제 실패 {ts_path}: {e}")
+                    return True
+                else:
+                    logger.error(f"결과 파일 크기 미달 ({mp4_size}B). 원본 유지: {ts_path}")
+                    self._record_failure(ts_path, f"결과 파일 크기 미달 ({mp4_size}B)")
+                    if os.path.exists(mp4_path):
+                        os.remove(mp4_path)
+            else:
+                err_text = proc.stderr.decode("utf-8", errors="replace")[-500:]
+                logger.error(f"리먹싱 실패 (Code: {proc.returncode})\nStderr: {err_text}")
+                self._record_failure(ts_path, f"ffmpeg 종료 코드 {proc.returncode}: {err_text}")
+                send_telegram_error(os.path.basename(ts_path), "remuxer 컨테이너", err_text)
+                self._remove_partial(mp4_path)
+        except subprocess.TimeoutExpired:
+            logger.error(f"리먹싱 타임아웃 ({timeout}초 초과): {ts_path}")
+            self._record_failure(ts_path, f"타임아웃 {timeout}초 초과")
+            send_telegram_error(
+                os.path.basename(ts_path), "remuxer 컨테이너", f"타임아웃 {timeout}초 초과"
+            )
+            self._remove_partial(mp4_path)
+        except Exception as e:
+            logger.error(f"리먹싱 실행 중 예외: {str(e)}")
+            self._record_failure(ts_path, f"실행 중 예외: {e}")
+            self._remove_partial(mp4_path)
+
+        return False
+
+    @staticmethod
+    def _remove_partial(mp4_path: str):
+        """부분 mp4 제거 — 잔존하면 is_remuxed()가 성공으로 오판해 재시도가
+        영구 차단된다(검수 C3). 제거 실패는 경고만(다음 사이클 재시도)."""
+        try:
+            if os.path.exists(mp4_path):
+                os.remove(mp4_path)
+                logger.info(f"부분 출력 제거: {mp4_path}")
+        except OSError as e:
+            logger.warning(f"부분 mp4 제거 실패 {mp4_path}: {e}")
+
+    def process(self, ts_path: str):
+        if not self.running:
+            return
+
+        if not self.is_valid_target(ts_path) or self.is_remuxed(ts_path):
+            self._clear_processing(ts_path)
+            return
+
+        self._set_status(ts_path, "queued")  # 안정화 대기/세마포어 대기 포함
+
+        if self.wait_stable(ts_path):
+            with self.semaphore:
+                if self.running:
+                    success = self.remux(ts_path)
+                    if not success and self.running:
+                        if self._failure_retries(ts_path) >= self.config.MAX_RETRIES:
+                            logger.warning(
+                                f"재시도 한도 초과({self.config.MAX_RETRIES}회) — 포기: {ts_path}"
+                            )
+                        else:
+                            logger.warning(f"리먹싱을 다시 시도하기 위해 큐에 추가: {ts_path}")
+                            self.retry_queue.put((time.time() + self.config.RETRY_DELAY, ts_path))
+
+        self._clear_processing(ts_path)
+
+    def _clear_processing(self, ts_path: str):
+        with self.lock:
+            if ts_path in self.processing_files:
+                self.processing_files.remove(ts_path)
+        self._remove_status(ts_path)
+
+    def submit(self, ts_path: str):
+        with self.lock:
+            if ts_path in self.processing_files:
+                return
+            self.processing_files.add(ts_path)
+
+        self.executor.submit(self.process, ts_path)
+
+    def scan_existing(self):
+        logger.info(f"기존 .ts 파일 스캔 시작: {self.config.WATCH_DIR}")
+        for filepath in Path(self.config.WATCH_DIR).rglob("*.ts"):
+            path_str = str(filepath)
+            if self.is_valid_target(path_str) and not self.is_remuxed(path_str):
+                self.submit(path_str)
+
+    def retry_loop(self):
+        logger.info("재시도(Retry) 워커 루프 시작")
+        pending = []
+        while self.running:
+            try:
+                while True:
+                    pending.append(self.retry_queue.get_nowait())
+            except queue.Empty:
+                pass
+
+            now = time.time()
+            to_process = [item for item in pending if now >= item[0]]
+            pending = [item for item in pending if now < item[0]]
+
+            for _, ts_path in to_process:
+                self.submit(ts_path)
+
+            time.sleep(5)
+
+
+class TsFileHandler(FileSystemEventHandler):
+    def __init__(self, worker: RemuxWorker):
+        self.worker = worker
+
+    def on_created(self, event):
+        if event.is_directory:
+            return
+        if self.worker.is_valid_target(event.src_path):
+            self.worker.submit(event.src_path)
+
+    def on_modified(self, event):
+        if event.is_directory:
+            return
+        if self.worker.is_valid_target(event.src_path):
+            # 파일이 커지는 중이면 이미 wait_stable 등에서 처리중이거나
+            # 새롭게 수정된 경우 큐에 submit 하여 처리되도록 유도 (중복방지됨)
+            self.worker.submit(event.src_path)
+
+
+def _acquire_runtime_guard():
+    """앱 이미지 환경에서는 RuntimeGuard로 중복 실행을 막는다.
+
+    remuxer는 표준 라이브러리만으로도 단독 실행 가능해야 하므로,
+    앱 의존성이 없으면 경고 후 가드 없이 계속한다.
+    """
+    try:
+        from app.utils.runtime_guard import RuntimeAlreadyRunningError, RuntimeGuard
+    except ImportError:
+        logger.warning("RuntimeGuard 미사용(앱 의존성 없음) - 중복 실행 감시 비활성")
+        return None
+    try:
+        return RuntimeGuard(mode="remuxer").acquire()
+    except RuntimeAlreadyRunningError as exc:
+        logger.error(f"중복 실행 차단: {exc}")
+        sys.exit(1)
+
+
+def main():
+    config = RemuxConfig()
+
+    _acquire_runtime_guard()
+
+    if not os.path.exists(config.WATCH_DIR):
+        os.makedirs(config.WATCH_DIR, exist_ok=True)
+
+    worker = RemuxWorker(config)
+
+    def signal_handler(signum, frame):
+        logger.info("SIGTERM/SIGINT 수신. 리먹서 종료 중...")
+        worker.running = False
+        worker.executor.shutdown(wait=False, cancel_futures=True)
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+
+    worker.scan_existing()
+
+    threading.Thread(target=worker.retry_loop, daemon=True).start()
+    threading.Thread(target=worker._status_loop, daemon=True).start()
+    threading.Thread(target=worker._command_loop, daemon=True).start()
+
+    handler = TsFileHandler(worker)
+    observer = Observer()
+    observer.schedule(handler, path=config.WATCH_DIR, recursive=True)
+    observer.start()
+
+    logger.info(f"워치독(Watchdog) 시작됨: {config.WATCH_DIR} 하위를 감시합니다.")
+
+    try:
+        while observer.is_alive() and worker.running:
+            observer.join(1)
+    except KeyboardInterrupt:
+        observer.stop()
+    observer.join()
+
+
+if __name__ == "__main__":
+    main()

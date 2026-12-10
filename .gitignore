@@ -1,0 +1,66 @@
+# 가상환경
+.venv/
+venv/
+
+# Python 캐시
+__pycache__/
+*.pyc
+*.pyo
+
+# 환경 설정 (시크릿)
+.env
+
+# 런타임 데이터
+data/
+output/
+bin/
+logs/
+.omc/
+active_pids.json
+
+# IDE / 에디터
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 테스트 / 임시
+.pytest_cache/
+.testsprite/
+testsprite_tests/
+tests/_test_tmpdir/
+.coverage
+.tmp/
+.gemini/
+.agents/
+tmp_*.py
+*result.txt
+
+# 작업 기록 / 계획서 (개발용)
+architecture_review.md.resolved
+
+# Windows 전용
+*.lnk
+nul
+
+# OpenCode 세션 런타임 메타데이터
+.omo/run-continuation/
+tests/_test_db/
+backups/
+
+# SDD workspace / playwright MCP scratch
+.superpowers/
+.playwright-mcp/
+
+# graphify 지식 그래프 (생성물 - graphify update . 으로 재생성)
+graphify-out/
+
+unslop-*.png
+
+# 개인 세션 로그·내부 도구 설정·구버전 리포트 (공개 저장소 제외)
+work_log.md
+.opencode/
+.omo/
+ANALYSIS_REPORT.md
+PROJECT_REVIEW.md
+PROJECT_EVALUATION_REPORT.md
