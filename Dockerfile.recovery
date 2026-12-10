@@ -1,7 +1,7 @@
 # 녹화 파일 자동 복구 워커 — 손상 mp4 감지/복구 전용 컨테이너 (2026-10-20)
 # untrunc(moov 재구축) + ffmpeg(정규화/리타이밍) + 순수 표준 라이브러리 워커.
 # digest 핀 — 이동 태그 정책 정합(Dockerfile 주석 참조, 검수 ④)
-FROM ubuntu:22.04@sha256:f64b2ffc2f10ab8f8505aa56b2664bd846cbb9df87c7e2532e30f7667021c0e6
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 # apt 대화 프롬프트 금지 — tzdata 설치가 시간대 선택 대화형으로
 # 빌드를 영구 정지시킨다 (2026-10-21 실측: 15분+ 행업의 원인)
