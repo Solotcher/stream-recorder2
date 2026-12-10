@@ -370,6 +370,24 @@ systemd + venv 조합보다 간단하지만, 리소스 사용량이 약간 높�
 SOOP 워커를 상시 기동하려면 배포 폴더 루트 `.env`에 `COMPOSE_PROFILES=soop`을 둔다.
 `data/`는 gitignore 영역이라 **pull이 사용자 세팅을 절대 건드리지 않는다**.
 
+### 코드 변경 3단계 흐름 (검증 안 된 코드는 서비스에 도달하지 않는다)
+
+```
+개발 폴더(여기)          스테이징 클론(test)           서비스 폴더(D:)
+코드 수정 + 커밋   →     git pull dev main          →   push 확인 후
+(푸시 금지)              venv pytest 전체 스위트         git pull && build && up
+                         통과 → 개발 폴더에서 push
+```
+
+1. **개발**: 이 폴더에서 코드 수정 후 `git commit`(로컬 커밋만 — 아직 푸시 금지)
+2. **스테이징 테스트**: 테스트 클론에서 `git pull dev main` → `venv pytest -q` 전체 통과 확인
+   (필요시 이 클론에서 uvicorn을 다른 포트로 띄워 실부팅도 검증)
+3. **업로드**: 개발 폴더에서 `git push origin main`
+4. **배포**: 서비스 폴더에서 `git pull` → `docker compose build && up -d`
+   (업데이트 전 활성 녹화 세션 0 확인 권장)
+
+문서(README 등)·CI 설정 변경은 서비스 런타임에 영향이 없으므로 2단계 없이 바로 푸시할 수 있다.
+
 ---
 
 ## 백업 · 복원
