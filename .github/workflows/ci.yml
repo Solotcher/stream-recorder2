@@ -81,8 +81,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 개인 식별 패턴(운영 채널명 등)이 트랙 파일에 다시 들어오면 CI를 실패시킨다
+      # 개인 식별 패턴이 트랙 파일에 다시 들어오면 CI를 실패시킨다.
+      # 패턴 자체를 저장소에 두면 그것이 곧 유출이므로 Actions secret으로 주입한다.
+      # (secret 미설정 환경 — 포크 등 — 에서는 스캔을 생략한다)
       - name: Scan for personal identifiers
+        env:
+          PRIVACY_PATTERNS: ${{ secrets.PRIVACY_PATTERNS }}
         run: |
-          ! grep -rInE "kyumi199303|soop_kyumi" . \
+          if [ -z "$PRIVACY_PATTERNS" ]; then
+            echo "PRIVACY_PATTERNS 미설정 — 개인 패턴 스캔 생략(포크 환경)"
+            exit 0
+          fi
+          ! grep -rInE "$PRIVACY_PATTERNS" . \
             || { echo "::error::개인 식별 패턴이 발견되었습니다"; exit 1; }

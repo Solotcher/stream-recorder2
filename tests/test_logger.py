@@ -6,10 +6,13 @@ Run: pytest tests/test_logger.py -v
 
 import os
 import sys
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from unittest.mock import MagicMock, patch
+# 저장소 루트 — subprocess 테스트의 cwd/sys.path 주입에 사용 (절대경로 하드코딩 금지)
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestTraceId:
@@ -102,7 +105,7 @@ class TestSetupLogger:
             capture_output=True,
             text=True,
             timeout=10,
-            cwd=r"C:\Users\User\Documents\Study_n_Work\Stream Recorder2",
+            cwd=str(REPO_ROOT),
         )
         assert "True" in result.stdout
 
@@ -121,7 +124,7 @@ class TestSetupLogger:
             capture_output=True,
             text=True,
             timeout=10,
-            cwd=r"C:\Users\User\Documents\Study_n_Work\Stream Recorder2",
+            cwd=str(REPO_ROOT),
         )
         assert "True" in result.stdout
 
@@ -140,7 +143,7 @@ class TestSetupLogger:
             capture_output=True,
             text=True,
             timeout=10,
-            cwd=r"C:\Users\User\Documents\Study_n_Work\Stream Recorder2",
+            cwd=str(REPO_ROOT),
         )
         assert "True" in result.stdout
 
@@ -155,9 +158,7 @@ class TestSetupLogger:
         ) as script:
             script.write(
                 "import sys\n"
-                "sys.path.insert(0, r'"
-                + r"C:\Users\User\Documents\Study_n_Work\Stream Recorder2"
-                + "')\n"
+                "sys.path.insert(0, r'" + str(REPO_ROOT) + "')\n"
                 "from app.core.logger import logger\n"
                 "found = False\n"
                 "for h in logger.handlers:\n"
