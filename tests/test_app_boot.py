@@ -22,9 +22,12 @@ def test_full_boot_and_shutdown(monkeypatch, tmp_path):
     from app.services.scheduler import scheduler as aps
     from app.utils import dependency_manager
 
-    # 호스트 네트워크/바이너리 의존 제거 — 부팅 자체의 정합성만 검증한다
+    # 호스트 네트워크/바이너리 의존 제거 — 부팅 자체의 정합성만 검증한다.
+    # API_KEY 주입: H-1 기동 차단은 개발자 data/.env 의존이 아니라 계약 —
+    # 신규 클론(빈 data/)에서도 동일하게 통과해야 한다.
     monkeypatch.setattr(settings, "DATA_DIR", str(tmp_path))
     monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path / "out"))
+    monkeypatch.setattr(settings, "API_KEY", "test-key")
     monkeypatch.setattr(dependency_manager, "check_all_dependencies", lambda: None)
     monkeypatch.setattr(dependency_manager, "schedule_background_updates_async", AsyncMock())
 
