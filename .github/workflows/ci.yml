@@ -54,8 +54,9 @@ jobs:
 
       - name: Run tests
         run: python -m pytest tests/ -v --tb=short --cov=app --cov-report=term-missing
-        env:
-          API_KEY: ""
+        # API_KEY env 변수를 여기서 주입하지 않는다 — pydantic-settings는 환경변수가
+        # env_file보다 우선이라 Settings 생성 계약 테스트(test_secret_manager)가
+        # 깨진다(2026-12-10 실측). 개별 테스트가 자체 monkeypatch로 결정한다.
 
   docker-build:
     runs-on: ubuntu-latest

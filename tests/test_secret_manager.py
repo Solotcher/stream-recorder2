@@ -175,6 +175,9 @@ def test_settings_construction_decrypts_api_key(tmp_path, monkeypatch):
     )
 
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    # CI가 내려놓은 API_KEY="" 환경변수는 env_file보다 우선한다 — 이 테스트는
+    # env_file 계약을 검증하므로 환경변수를 제거해야 한다(2026-12-10 CI 실측).
+    monkeypatch.delenv("API_KEY", raising=False)
     instance = Settings(_env_file=str(env_file))
 
     assert plain == instance.API_KEY, "생성 시점 복호화 실패 — 암호문 리터럴로 남았음"

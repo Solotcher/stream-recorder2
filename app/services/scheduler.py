@@ -460,7 +460,11 @@ async def _scheduled_check_sweep() -> None:
         if not ch.get("scheduled_check"):
             continue
         interval = (ch.get("check_interval_minutes") or 10) * 60
-        if now - _last_scheduled_check.get(ch["id"], 0) >= interval:
+        # 부재 키 기본값 0 금지 — monotonic 부팅 기준 시계 특성상 재시작 직후
+        # uptime < interval 동안 첫 예약 체크가 아예 생략되는 버그(2026-12-10
+        # CI Linux 신규 VM 실측). 부재 = 즉시 도래로 판정한다.
+        prev = _last_scheduled_check.get(ch["id"])
+        if prev is None or now - prev >= interval:
             _last_scheduled_check[ch["id"]] = now
             due.append(ch)
     if due:
