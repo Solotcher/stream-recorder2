@@ -4,7 +4,7 @@
 # v1.63.0-noble — Ubuntu 24.04 LTS Noble Numbat). 태그 교체 시 아래 playwright==<버전>
 # 핀도 반드시 함께 맞출 것: pip 패키지 버전이 이미지 내장 브라우저와 불일치하면
 # Playwright가 브라우저 실행 파일을 찾지 못해 구동이 실패한다(공식 문서 경고).
-FROM mcr.microsoft.com/playwright/python:v1.63.0-noble
+FROM mcr.microsoft.com/playwright/python:v1.65.3-noble
 
 # 워커 런타임 의존성 설치.
 # 주의: 공식 이미지는 브라우저 바이너리(/ms-playwright)와 시스템 의존성만 포함하고
