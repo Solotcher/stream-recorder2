@@ -15,7 +15,7 @@ yt-dlp==2026.10.21
 watchdog==6.0.0
 prometheus-client==0.25.0
 websockets==16.0
-curl-cffi==0.15.0
+curl-cffi==0.17.0
 cryptography==46.0.3
 httpx==0.28.1
 # streamlink 8.x가 urllib3 _PERCENT_RE를 sub() 없는 클래스로 몽키패치하는데
