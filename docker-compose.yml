@@ -1,0 +1,218 @@
+x-default-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  stream-recorder:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: stream-recorder-app
+    # 종료 유예: lifespan drain이 진행 중 녹화에 SIGTERM을 보내고
+    # mp4 trailer 기록을 기다린다(채널당 최대 8초, 병렬) — 기본 10s보다
+    # 여유를 두어 재배포/업데이트 중에도 녹화 파일이 파손되지 않게 한다.
+    stop_grace_period: 60s
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "8000:8000"
+    volumes:
+      # 로컬 DB 및 설정 파일 영속성 보장 (.env는 data/ 내부로 통합됨)
+      - ./data:/app/data
+      # 다운로드되는 녹화본이 저장될 로컬 디렉토리
+      - ./output:/app/output
+      # 외부 의존성(yt-dlp 등) 바이너리 영속성 보장
+      - ./bin:/app/bin
+      # 주간 백업 영속
+      - ./backups:/app/backups
+    environment:
+      - TZ=Asia/Seoul
+      - REDIS_URL=redis://redis:6379/0
+      - REMUXER_ENABLED=true
+      # 아래 변수들은 컨테이너 내에서 `app.core.config.py`의 기본값을 오버라이드합니다.
+      # - TELEGRAM_BOT_TOKEN=YOUR_TOKEN
+      # - TELEGRAM_CHAT_ID=YOUR_CHAT_ID
+    depends_on:
+      - redis
+
+  redis:
+    # digest 핀 — 이동 태그 갱신 시 전체 재빌드 폭발 방지(deferred #22·검수 ④, Dockerfile과 동일 정책)
+    image: redis:alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
+    container_name: stream-recorder-redis
+    restart: unless-stopped
+    logging: *default-logging
+    # 호스트 포트 게시 금지(보안검수 P2-T5): 컨테이너 간 통신은 내부 네트워크로 충분.
+    # 호스트 디버깅 필요 시에만 127.0.0.1 바인딩으로 임시 개방할 것.
+    # ports:
+    #   - "127.0.0.1:16379:6379"
+
+  bgutil-pot:
+    # 유튜브 PO 토큰 발급 서버(bgutil HTTP provider) — 앱은 http://bgutil-pot:4416로
+    # 서비스명 DNS 접근(settings.YOUTUBE_POT_SERVER_URL 기본값).
+    # 이미지 태그는 pip 플러그인(bgutil-ytdlp-pot-provider==2.0.2, requirements.txt)과
+    # major 버전이 다르면 플러그인이 토큰 요청을 거부하므로 반드시 2.0.2로 커플링할 것.
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2-deno
+    container_name: stream-recorder-bgutil
+    restart: unless-stopped
+    logging: *default-logging
+    # 공식 README 권장(--init) — 서버 프로세스 시그널 전달/좀비 정리
+    init: true
+    # 호스트 포트 게시 금지 — redis와 동일 보안 관례(내부 네트워크만).
+    # 서버 부재 시 토큰 없이도 녹화가 정상 진행되므로(T1 §3.2) app의
+    # depends_on에는 넣지 않는다(하드 의존성 금지). 볼륨도 불필요(상태 없음).
+
+  celery_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: stream-recorder-celery
+    restart: unless-stopped
+    logging: *default-logging
+    command: ["celery", "-A", "app.worker.celery_app.celery_app", "worker", "--loglevel=info", "--pool=threads", "--concurrency=4"]
+    # HTTP 헬스체크는 app 서비스 전용. 워커는 HTTP를 서빙하지 않아 상속 헬스체크를 끈다.
+    healthcheck:
+      disable: true
+    volumes:
+      - ./data:/app/data
+      - ./output:/app/output
+      - ./bin:/app/bin
+    environment:
+      - TZ=Asia/Seoul
+      - REDIS_URL=redis://redis:6379/0
+    depends_on:
+      - redis
+
+  remuxer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: stream-recorder-remuxer
+    restart: unless-stopped
+    logging: *default-logging
+    command: ["python", "-u", "scripts/remuxer.py"]
+    # 파일 감시 데몬 역할 - HTTP 미서빙이므로 상속 헬스체크를 끈다.
+    healthcheck:
+      disable: true
+    volumes:
+      - ./output:/app/output
+    environment:
+      - TZ=Asia/Seoul
+      # OUTPUT_DIR과 동일한 컨테이너 내부 경로를 바라봄
+      # 호스트 경로를 변경하면 위 volumes만 수정하면 됨
+      - REMUX_WATCH_DIR=/app/output
+      - REMUX_CONCURRENCY=2
+      - REMUX_RETRY_DELAY=300
+      - REMUX_STABLE_CHECK=30
+      # 대시보드 보고/재시도 명령 수신용 Redis (app/celery_worker와 동일 인스턴스)
+      - REDIS_URL=redis://redis:6379/0
+      # 텔레그램 알림 옵트인 — recovery_worker와 동일 방식. data/.env의 토큰은
+      # 앱이 enc:로 암호화해 stdlib 컨테이너가 복호화 불능(deferred #21)이므로,
+      # 평문은 호스트 env(또는 프로젝트 루트 .env)에서 공급받는다.
+      # environment가 env_file보다 우선 — 호스트 미설정 시 빈값(알림 꺼짐).
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+    depends_on:
+      - redis
+    env_file:
+      # required: false — 첫 기동 시 data/.env 부재여도 remuxer만 실패하지 않게(검수 Minor)
+      - path: ./data/.env
+        required: false
+
+  soop_worker:
+    # SOOP 고화질 녹화 전용 브라우저 워커(Playwright + Chromium — Canvas capture → WebM).
+    # profiles로 기본 기동(up -d)에서 완전 격리한다:
+    #  (a) 워커 스크립트(scripts/soop_browser_worker.py)는 Task 5에서 생성되므로
+    #      그 전까지 이 이미지 빌드는 실패하고,
+    #  (b) Playwright 이미지(2GB급) 빌드가 일반 기동에 매번 트리거되지 않게 한다.
+    # 기동: docker compose --profile soop up -d (또는 프로젝트 루트 .env에
+    # COMPOSE_PROFILES=soop). 워커 미기동/정지 시 기존 streamlink 녹화 경로가
+    # 유지된다(롤백 전략과 정합 — 앱 디스패치 연동은 Task 6).
+    profiles:
+      - soop
+    build:
+      context: .
+      dockerfile: Dockerfile.soop
+    container_name: stream-recorder-soop
+    restart: unless-stopped
+    logging: *default-logging
+    # D-5 수정 (Fix Round 4 — 컨트롤러 승인 방안 (b)): Playwright v1.63.0-noble
+    # 이미지의 pwuser는 실제 uid 1001이다. Task 4의 "pwuser uid 1000(appuser
+    # 정합)" 가정이 실제 이미지와 어긋나, 워커 생성 디렉터리(1001 소유)에 앱
+    # (1000)이 mp4를 못 쓰고 앱 소유 디렉터리에 워커가 webm을 못 쓰는 양방향
+    # 차단이 발생했다(Task 8 실배포 실측). 컨테이너 uid/gid를 1000:1000으로
+    # 강제 정합해 출력 볼륨 접근을 구조적으로 해소한다. /home/pwuser는 1001
+    # 소유라 uid 1000의 Chromium이 프로파일을 못 쓰므로 HOME을 휘발성 /tmp로
+    # 오버라이드한다(Chromium은 매 기동 새 프로파일을 생성하므로 /tmp로 충분).
+    user: "1000:1000"
+    # Redis 큐 폴링 데몬 - HTTP를 서빙하지 않아 헬스체크를 명시적으로 끈다
+    # (celery_worker/remuxer 관례와 정합).
+    healthcheck:
+      disable: true
+    # Playwright 공식 권장(--init) - Chromium 자식 프로세스 시그널 전달/좀비 정리
+    # (bgutil-pot과 동일 관례).
+    init: true
+    volumes:
+      # 녹화된 WebM 파트 저장 위치(remuxer가 감시하는 출력 디렉터리 공유)
+      - ./output:/app/output
+    environment:
+      - TZ=Asia/Seoul
+      - REDIS_URL=redis://redis:6379/0
+      # 큐 신뢰경계(검수 I9) — output_dir는 이 루트 안으로만 허용
+      - OUTPUT_DIR=/app/output
+      # 동시 녹화 탭(채널) 상한 — 초과 요청은 큐에서 대기
+      - SOOP_MAX_TABS=4
+      # 파트 분할 크기(MB, SOOPtalking 방식) — 워커는 큐 메시지 대신 자체 env 사용
+      - SOOP_SPLIT_SIZE_MB=500
+      # D-5: uid 1000 정합 시 Chromium 프로파일 경로 — /home/pwuser(1001 소유) 대체
+      - HOME=/tmp/soop-worker-home
+    depends_on:
+      - redis
+    # Chromium의 /dev/shm 사용이 Docker 기본값(64MB)을 초과하면 크래시하므로 여유 할당
+    shm_size: 512mb
+
+  # 녹화 파일 자동 복구 워커 (2026-10-20) — 손상 mp4 주기 검사 후
+  # untrunc/리먹스로 복구. 녹화 중 파일은 3중 안전 장치로 절대 손대지 않는다.
+  recovery_init:
+    # active_pids.json 파일 마운트의 선행 조건 보장 (리뷰 Critical #1):
+    # Docker 바인드 마운트는 소스가 없으면 '디렉터리'를 자동 생성한다.
+    # 이 1회성 init이 파일을 먼저 만들어 (a) 앱의 PID 영속성 무력화와
+    # (b) 복구 워커의 진행 중 녹화 가드 공백을 예방한다.
+    image: alpine:3.20
+    container_name: stream-recorder-recovery-init
+    volumes:
+      - ./data:/data
+    command: sh -c "if [ ! -f /data/active_pids.json ]; then echo '{}' > /data/active_pids.json && echo 'active_pids.json 생성'; else echo 'active_pids.json 존재'; fi"
+    restart: "no"
+    logging: *default-logging
+
+  recovery_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.recovery
+    container_name: stream-recorder-recovery
+    restart: unless-stopped
+    logging: *default-logging
+    # SIGTERM 처리를 위한 init (레포 선례 — bgutil-pot/soop_worker와 동일,
+    # 리뷰 #10): 파이썬 PID1의 기본 SIGTERM 무시로 인한 10초 지연+SIGKILL 방지
+    init: true
+    volumes:
+      - ./output:/app/output
+      # 진행 중 녹화 판별용 — 파일 단위 ro 마운트 (.key/DB 등 민감 파일 노출 없음)
+      - ./data/active_pids.json:/app/data/active_pids.json:ro
+    environment:
+      - TZ=Asia/Seoul
+      # 스캔 간격(초) — 유휴 시 부하 미미
+      - RECOVERY_SCAN_INTERVAL=1800
+      # 이 시간(분) 이내 수정 파일은 녹화 중 가능성으로 제외
+      - RECOVERY_STALE_MINUTES=15
+      # 복구 결과 텔레그램 통지 (P2 리뷰 Important ①) — 옵트인: 이 컨테이너는
+      # .key 미마운트(보안 설계)라 data/.env의 enc: 토큰을 복호화할 수 없다.
+      # 사용 원하면 docker compose 실행 전 호스트에 평문 토큰을 환경변수로
+      # 내보내야 한다 (미설정 시 통지 없이 로그만 — README 참고).
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+    depends_on:
+      recovery_init:
+        condition: service_completed_successfully

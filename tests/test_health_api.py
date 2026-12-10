@@ -1,0 +1,277 @@
+"""
+Health/Metrics API 엔드포인트 테스트.
+
+health.py의 /api/health(시스템 상태, Docker HEALTHCHECK 대상)와
+/api/metrics를 검증합니다.
+"""
+
+from unittest.mock import patch
+
+import pytest
+
+
+class TestConfigHealthEndpoint:
+    """GET /api/health 공개 응답 검증(ADR-006: 무인증 허용)"""
+
+    @pytest.fixture(autouse=True)
+    def disable_api_key(self):
+        with patch("app.core.config.settings.API_KEY", ""):
+            yield
+
+    @pytest.fixture
+    def client(self):
+        from fastapi.testclient import TestClient
+
+        from app.main import app
+
+        return TestClient(app)
+
+    def test_health_returns_ok(self, client):
+        resp = client.get("/api/health")
+        assert resp.status_code == 200
+        data = resp.json()
+        # 로컬 환경은 Redis/Celery 부재로 'degraded'일 수 있다(오류 시에만 unhealthy)
+        assert data["status"] in {"ok", "degraded"}
+
+    def test_health_includes_database_component(self, client):
+        resp = client.get("/api/health")
+        data = resp.json()
+        components = data.get("components", {})
+        if "database" in components:
+            assert components["database"]["details"]["engine"] == "sqlite"
+
+
+class TestHealthCache:
+    """GET /api/health TTL 캐시 — kombu ping 2~6초가 대시보드 폴링마다
+    반복되는 지연을 끊는다 (2026-11-13 실측: 2.1~6.5s/요청)."""
+
+    @pytest.fixture(autouse=True)
+    def disable_api_key(self):
+        with patch("app.core.config.settings.API_KEY", ""):
+            yield
+
+    @pytest.fixture(autouse=True)
+    def reset_cache(self):
+        import app.api.health as health_mod
+
+        health_mod._health_cache = None
+        health_mod._health_cached_at = 0.0
+        yield
+        health_mod._health_cache = None
+        health_mod._health_cached_at = 0.0
+
+    @pytest.fixture
+    def client(self):
+        from fastapi.testclient import TestClient
+
+        from app.main import app
+
+        return TestClient(app)
+
+    def test_second_call_within_ttl_skips_probe(self, client, monkeypatch):
+        calls = {"n": 0}
+
+        async def fake_probe():
+            calls["n"] += 1
+            return {"status": "healthy", "components": {"redis": {"status": "ok"}}}
+
+        monkeypatch.setattr("app.api.health.check_system_health", fake_probe)
+        r1 = client.get("/api/health")
+        r2 = client.get("/api/health")
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert calls["n"] == 1  # 두 번째 호출은 프로브 없이 캐시 반환
+
+    def test_cache_expires_after_ttl(self, client, monkeypatch):
+        import app.api.health as health_mod
+
+        calls = {"n": 0}
+
+        async def fake_probe():
+            calls["n"] += 1
+            return {"status": "healthy", "components": {"redis": {"status": "ok"}}}
+
+        monkeypatch.setattr("app.api.health.check_system_health", fake_probe)
+        client.get("/api/health")
+        monkeypatch.setattr(health_mod, "_monotonic", lambda: health_mod._health_cached_at + 99)
+        client.get("/api/health")
+        assert calls["n"] == 2  # TTL 만료 후 재프로브
+
+    def test_error_response_is_not_cached(self, client, monkeypatch):
+        import app.api.health as health_mod
+
+        calls = {"n": 0}
+
+        async def failing_probe():
+            calls["n"] += 1
+            raise RuntimeError("probe failed")
+
+        monkeypatch.setattr("app.api.health.check_system_health", failing_probe)
+        r1 = client.get("/api/health")
+        assert r1.json().get("status") == "unhealthy"
+        # 에러 응답은 캐시되지 않아 다음 호출이 다시 프로브를 시도한다
+        assert calls["n"] == 1
+        assert health_mod._health_cache is None
+
+
+class TestSystemHealthEndpoint:
+    """health.py의 GET /api/api/health (시스템 상태)"""
+
+    @pytest.fixture(autouse=True)
+    def disable_api_key(self):
+        with patch("app.core.config.settings.API_KEY", ""):
+            yield
+
+    @pytest.fixture(autouse=True)
+    def _reset_health_cache(self):
+        """엔드포인트 TTL 캐시(8초)를 테스트 간 비운다 (2026-12-10 CI 실측).
+
+        캐시가 살아 있으면 check_system_health 패치가 무시되어 실측 결과가
+        대신 응답한다 — 빠른 러너에서 앞 테스트의 실측이 뒤 단언을 깬다.
+        """
+        from app.api import health as health_mod
+
+        health_mod._health_cache = None
+        health_mod._health_cached_at = 0.0
+        yield
+        health_mod._health_cache = None
+        health_mod._health_cached_at = 0.0
+
+    @pytest.fixture
+    def client(self):
+        from fastapi.testclient import TestClient
+
+        from app.main import app
+
+        return TestClient(app)
+
+    def test_system_health_returns_200(self, client):
+        resp = client.get("/api/health")
+        assert resp.status_code == 200
+
+    def test_system_health_check_system_error(self, client):
+        with patch(
+            "app.api.health.check_system_health",
+            side_effect=RuntimeError("DB connection failed"),
+        ):
+            resp = client.get("/api/health")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["status"] == "unhealthy"
+            assert "error" in data
+
+    def test_system_health_no_components(self, client):
+        with patch(
+            "app.api.health.check_system_health",
+            return_value={"status": "ok", "uptime": 123},
+        ):
+            resp = client.get("/api/health")
+            data = resp.json()
+            assert data["status"] == "ok"
+            assert "components" not in data
+            assert data["uptime"] == 123
+
+    def test_system_health_includes_websocket(self, client):
+        resp = client.get("/api/health")
+        data = resp.json()
+        components = data.get("components", {})
+        if "websocket" in components:
+            assert "connections" in components["websocket"]
+
+    def test_system_health_includes_database(self, client):
+        resp = client.get("/api/health")
+        data = resp.json()
+        components = data.get("components", {})
+        if "database" in components:
+            details = components["database"].get("details", {})
+            assert details["engine"] == "sqlite"
+
+    def test_system_health_error_timestamp(self, client):
+        with patch(
+            "app.api.health.check_system_health",
+            side_effect=RuntimeError("Error"),
+        ):
+            resp = client.get("/api/health")
+            data = resp.json()
+            assert data["status"] == "unhealthy"
+            assert "timestamp" in data
+
+
+class TestSystemMetricsEndpoint:
+    """health.py의 GET /api/api/metrics"""
+
+    @pytest.fixture(autouse=True)
+    def disable_api_key(self):
+        with patch("app.core.config.settings.API_KEY", ""):
+            yield
+
+    @pytest.fixture
+    def client(self):
+        from fastapi.testclient import TestClient
+
+        from app.main import app
+
+        return TestClient(app)
+
+    def test_metrics_returns_200(self, client):
+        resp = client.get("/api/metrics")
+        assert resp.status_code == 200
+
+    def test_metrics_error_response(self, client):
+        with patch(
+            "app.api.health.get_metrics",
+            side_effect=RuntimeError("Metrics error"),
+        ):
+            resp = client.get("/api/metrics")
+            data = resp.json()
+            assert "error" in data
+
+
+class TestHealthApiWithAuth:
+    """API_KEY 설정 시 보호 검증"""
+
+    @pytest.fixture
+    def client(self):
+        from fastapi.testclient import TestClient
+
+        from app.main import app
+
+        return TestClient(app)
+
+    @patch("app.core.config.settings.API_KEY", "supersecret")
+    def test_config_health_stays_public(self, client):
+        """ADR-006: Docker HEALTHCHECK 대상 /api/health는 키 없이 공개."""
+        resp = client.get("/api/health")
+        assert resp.status_code == 200
+
+    @patch("app.core.config.settings.API_KEY", "supersecret")
+    def test_config_health_with_valid_key(self, client):
+        resp = client.get("/api/health", headers={"X-API-Key": "supersecret"})
+        assert resp.status_code == 200
+
+    @patch("app.core.config.settings.API_KEY", "supersecret")
+    def test_config_health_ignores_any_key(self, client):
+        """ADR-006: /api/health는 공개 경로로 키 값과 무관하게 200."""
+        resp = client.get("/api/health", headers={"X-API-Key": "wrong"})
+        assert resp.status_code == 200
+
+    @patch("app.core.config.settings.API_KEY", "supersecret")
+    def test_system_health_stays_public_with_key_set(self, client):
+        """ADR-006: API_KEY 설정 여부와 무관하게 /api/health는 공개된다."""
+        resp = client.get("/api/health")
+        assert resp.status_code == 200
+
+    @patch("app.core.config.settings.API_KEY", "supersecret")
+    def test_system_health_with_valid_key(self, client):
+        resp = client.get("/api/health", headers={"X-API-Key": "supersecret"})
+        assert resp.status_code == 200
+
+    @patch("app.core.config.settings.API_KEY", "supersecret")
+    def test_metrics_requires_auth(self, client):
+        """ADR-006: /api/metrics는 보호 대상이다(/metrics Prometheus와 별개)."""
+        resp = client.get("/api/metrics")
+        assert resp.status_code == 401
+
+    @patch("app.core.config.settings.API_KEY", "supersecret")
+    def test_metrics_with_valid_key(self, client):
+        resp = client.get("/api/metrics", headers={"X-API-Key": "supersecret"})
+        assert resp.status_code == 200

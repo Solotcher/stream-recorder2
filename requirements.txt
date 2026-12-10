@@ -1,0 +1,31 @@
+fastapi==0.124.2
+uvicorn[standard]==0.38.0
+pydantic==2.12.5
+pydantic-settings==2.13.1
+aiohttp==3.13.2
+APScheduler==3.11.2
+psutil==7.1.3
+python-dotenv==1.2.2
+python-multipart==0.0.20
+SQLAlchemy==2.0.51
+celery[redis]==5.6.3
+redis==6.4.0
+streamlink==8.2.1
+yt-dlp==2026.10.21
+watchdog==6.0.0
+prometheus-client==0.25.0
+websockets==16.0
+curl-cffi==0.17.0
+cryptography==46.0.3
+httpx==0.29.0
+# streamlink 8.x가 urllib3 _PERCENT_RE를 sub() 없는 클래스로 몽키패치하는데
+# urllib3 >= 2.8.0이 .sub()를 호출해 즉사(치지직/트위치/숲 전부 사망).
+# recordWEB_v1.2.9가 실증한 2.5.0 조합으로 고정 — P1(2026-10-09 실측).
+urllib3==2.5.0
+# 유튜브 PO 토큰 자동 발급 플러그인 (yt-dlp 네이티브 PO 토큰 프레임워크 확장).
+# bgutil 플러그인이 PO 토큰을 생성·주입하며 yt-dlp에 자동 등록된다(별도 인자 불필요).
+# 403 오류 완화용(완전 차단을 보장하진 않음 — upstream README CAUTION) —
+# settings.YOUTUBE_AUTO_POT=false로 비활성화 가능.
+# 참고: 구버전용 인터페이스 패키지 yt-dlp-get-pot은 bgutil 2.x가 사용하지
+# 않으며, 설치 시 YouTube 추출마다 GetPOT WARNING 노이즈만 발생해 제거함.
+bgutil-ytdlp-pot-provider==2.0.2

@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  PYTHON_VERSION: "3.12"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install ruff
+        # 버전 고정 — 포맷터/규칙 변경이 CI를 예고 없이 깨지 않도록
+        run: pip install ruff==0.17.6
+
+      - name: Ruff check
+        run: ruff check --output-format=github
+
+      - name: Ruff format
+        run: ruff format --check
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-asyncio pytest-cov
+
+      - name: Run tests
+        run: python -m pytest tests/ -v --tb=short --cov=app --cov-report=term-missing
+        # API_KEY env 변수를 여기서 주입하지 않는다 — pydantic-settings는 환경변수가
+        # env_file보다 우선이라 Settings 생성 계약 테스트(test_secret_manager)가
+        # 깨진다(2026-12-10 실측). 개별 테스트가 자체 monkeypatch로 결정한다.
+
+  docker-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build image (no push)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  privacy-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      # 개인 식별 패턴이 트랙 파일에 다시 들어오면 CI를 실패시킨다.
+      # 패턴 자체를 저장소에 두면 그것이 곧 유출이므로 Actions secret으로 주입한다.
+      # (secret 미설정 환경 — 포크 등 — 에서는 스캔을 생략한다)
+      - name: Scan for personal identifiers
+        env:
+          PRIVACY_PATTERNS: ${{ secrets.PRIVACY_PATTERNS }}
+        run: |
+          if [ -z "$PRIVACY_PATTERNS" ]; then
+            echo "PRIVACY_PATTERNS 미설정 — 개인 패턴 스캔 생략(포크 환경)"
+            exit 0
+          fi
+          ! grep -rInE "$PRIVACY_PATTERNS" . \
+            || { echo "::error::개인 식별 패턴이 발견되었습니다"; exit 1; }

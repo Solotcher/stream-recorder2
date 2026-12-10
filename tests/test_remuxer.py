@@ -1,0 +1,371 @@
+"""리먹서 Redis 보고/명령 계약 검증 (Task 7 — dashboard-redesign).
+
+프로토콜(Task 8이 읽는 계약):
+- 현재 작업: 문자열 키 `remuxer:status` = JSON 배열 [{file, state, percent}], TTL 60초 하트비트.
+- 실패 기록: 해시 `remuxer:failures` field=절대경로 → JSON {retries, last_error,
+  last_attempt, next_retry}, 영속(TTL 없음), 성공 시 field 삭제.
+- 명령 수신: 리스트 `remuxer:commands` BLPOP(1초) → {"action":"retry","path":...}
+  → retry_queue 즉시 재등록. malformed는 폐기.
+- Redis 장애는 어떤 경우에도 리먹스 루프를 죽이지 않는다(조용히 스킵).
+
+remuxer는 표준 라이브러리 + redis 패키지만으로 동작하는 단독 스크립트이므로
+redis 클라이언트는 인메모리 가짜로 주입해 순수 로직을 검증한다.
+(워치독 감시 자체는 기존 동작으로 설계상 테스트하지 않는다.)
+"""
+
+import json
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from scripts.remuxer import (
+    FAILURES_KEY,
+    STATUS_KEY,
+    RemuxConfig,
+    RemuxWorker,
+)
+
+
+class FakeRedis:
+    """테스트용 인메모리 redis 클라이언트 (remuxer가 쓰는 최소 인터페이스)."""
+
+    def __init__(self):
+        self.hashes: dict[str, dict[str, str]] = {}
+        self.strings: dict[str, tuple[str, int | None]] = {}  # name -> (value, ex)
+        self.commands: list[str] = []  # blpop으로 소비할 대기 명령
+
+    def hget(self, name: str, key: str) -> str | None:
+        return self.hashes.get(name, {}).get(key)
+
+    def hset(self, name: str, key: str, value: str) -> None:
+        self.hashes.setdefault(name, {})[key] = value
+
+    def hdel(self, name: str, *keys: str) -> None:
+        for key in keys:
+            self.hashes.get(name, {}).pop(key, None)
+
+    def hgetall(self, name: str) -> dict[str, str]:
+        return dict(self.hashes.get(name, {}))
+
+    def set(self, name: str, value: str, ex: int | None = None) -> None:
+        self.strings[name] = (value, ex)
+
+    def blpop(self, name: str, timeout: int = 0) -> tuple[str, str] | None:
+        if self.commands:
+            return (name, self.commands.pop(0))
+        return None
+
+
+class BrokenRedis:
+    """모든 동작이 실패하는 redis 클라이언트 — 장애 흡수 검증용."""
+
+    def _boom(self, *args, **kwargs):
+        raise RuntimeError("redis down")
+
+    hget = hset = hdel = hgetall = set = blpop = _boom
+
+
+@pytest.fixture
+def fake_redis() -> FakeRedis:
+    return FakeRedis()
+
+
+@pytest.fixture
+def fake_redis_broken() -> BrokenRedis:
+    return BrokenRedis()
+
+
+def _make_worker(fake_redis) -> RemuxWorker:
+    worker = RemuxWorker(RemuxConfig())
+    worker._redis = fake_redis  # 지연 생성 클라이언트 자리에 가짜 주입
+    return worker
+
+
+# ── 실패 기록 계약 (해시 remuxer:failures, 영속) ──────────────────────────
+
+
+def test_failure_recorded_to_hash(fake_redis):
+    """실패 시 해시에 {retries, last_error, last_attempt, next_retry} 기록."""
+    worker = _make_worker(fake_redis)
+    worker._record_failure("/app/output/a.ts", "rc=1", next_retry=123.0)
+
+    stored = fake_redis.hgetall(FAILURES_KEY)
+    assert "/app/output/a.ts" in stored
+    data = json.loads(stored["/app/output/a.ts"])
+    assert data["retries"] == 1
+    assert data["last_error"] == "rc=1"
+    assert data["next_retry"] == 123.0
+    assert isinstance(data["last_attempt"], float)
+
+
+def test_failure_retries_increment_and_error_truncated(fake_redis):
+    """실패마다 retries 증가, last_error는 300자로 절단, 값 갱신."""
+    worker = _make_worker(fake_redis)
+    worker._record_failure("/app/output/a.ts", "rc=1", next_retry=1.0)
+    worker._record_failure("/app/output/a.ts", "r" * 1000, next_retry=2.0)
+
+    data = json.loads(fake_redis.hget(FAILURES_KEY, "/app/output/a.ts"))
+    assert data["retries"] == 2
+    assert data["last_error"] == "r" * 300
+    assert data["next_retry"] == 2.0
+
+
+def test_success_clears_failure(fake_redis):
+    """성공 시 실패 해시의 field가 삭제된다(영속 기록 정리)."""
+    worker = _make_worker(fake_redis)
+    worker._record_failure("/app/output/a.ts", "rc=1", next_retry=1.0)
+    assert "/app/output/a.ts" in fake_redis.hgetall(FAILURES_KEY)
+
+    worker._clear_failure("/app/output/a.ts")
+    assert "/app/output/a.ts" not in fake_redis.hgetall(FAILURES_KEY)
+
+
+# ── 명령 수신 계약 (리스트 remuxer:commands) ─────────────────────────────
+
+
+def test_command_enqueues_retry(fake_redis):
+    """{"action":"retry","path":...} 명령 → retry_queue에 즉시 재등록."""
+    worker = _make_worker(fake_redis)
+    fake_redis.commands.append(json.dumps({"action": "retry", "path": "/app/output/a.ts"}))
+
+    worker.running = True
+    thread = threading.Thread(target=worker._command_loop, daemon=True)
+    thread.start()
+    try:
+        for _ in range(100):
+            if not worker.retry_queue.empty():
+                break
+            time.sleep(0.02)
+        available_at, path = worker.retry_queue.get_nowait()
+        assert path == "/app/output/a.ts"
+        assert available_at <= time.time()  # 즉시 재시도 (지연 없음)
+    finally:
+        worker.running = False
+        thread.join(timeout=2)
+    assert not thread.is_alive()
+
+
+def test_malformed_command_discarded(fake_redis):
+    """malformed JSON / 알 수 없는 action은 로그 후 폐기(큐 미등록)."""
+    worker = _make_worker(fake_redis)
+    worker._handle_command("{{not json")
+    worker._handle_command(json.dumps({"action": "stop", "path": "/app/output/a.ts"}))
+    worker._handle_command(json.dumps({"action": "retry"}))  # path 누락
+
+    assert worker.retry_queue.empty()
+
+
+def test_command_path_outside_watch_dir_dropped(tmp_path, monkeypatch, fake_redis):
+    """감시 디렉터리 밖 경로(.. 탈출·형제 디렉터리)는 큐 미등록 — 신뢰 경계."""
+    monkeypatch.setattr(RemuxConfig, "WATCH_DIR", str(tmp_path))
+    worker = _make_worker(fake_redis)
+
+    worker._handle_command(
+        json.dumps({"action": "retry", "path": str(tmp_path.parent / "evil.ts")})
+    )
+    worker._handle_command(
+        json.dumps({"action": "retry", "path": str(tmp_path / ".." / "escape.ts")})
+    )
+
+    assert worker.retry_queue.empty()
+
+
+def test_command_path_inside_watch_dir_enqueued(tmp_path, monkeypatch, fake_redis):
+    """감시 디렉터리 내부 정상 경로는 기존과 동일하게 큐에 즉시 재등록."""
+    monkeypatch.setattr(RemuxConfig, "WATCH_DIR", str(tmp_path))
+    worker = _make_worker(fake_redis)
+    valid_path = str(tmp_path / "a.ts")
+
+    worker._handle_command(json.dumps({"action": "retry", "path": valid_path}))
+
+    _, path = worker.retry_queue.get_nowait()
+    assert path == valid_path
+
+
+# ── Redis 장애 흡수 계약 ─────────────────────────────────────────────────
+
+
+def test_redis_errors_are_absorbed(fake_redis_broken):
+    """Redis 전 장애에서도 보고/기록/삭제/루프가 예외를 밖으로 던지지 않는다."""
+    worker = _make_worker(fake_redis_broken)
+    worker.running = True
+
+    worker._publish_status()  # 예외 없음
+    worker._record_failure("/app/output/a.ts", "boom", next_retry=1.0)
+    worker._clear_failure("/app/output/a.ts")
+    worker._set_status("/app/output/a.ts", "queued")
+    worker._remove_status("/app/output/a.ts")
+    worker._update_progress_percents()
+
+    thread = threading.Thread(target=worker._command_loop, daemon=True)
+    thread.start()
+    time.sleep(0.2)
+    assert thread.is_alive()  # 장애 중에도 루프 생존
+    assert worker.running is True
+    worker.running = False
+    thread.join(timeout=3)
+    assert not thread.is_alive()
+
+
+# ── 상태 보고 계약 (문자열 키 remuxer:status, TTL 60) ────────────────────
+
+
+def test_status_publish_shape_and_ttl(fake_redis):
+    """상태 키는 JSON 배열 [{file, state, percent}] + TTL 60초."""
+    worker = _make_worker(fake_redis)
+    worker._set_status("/app/output/a.ts", "remuxing", size=1000)
+    worker._set_status("/app/output/b.ts", "queued")
+    worker._publish_status()
+
+    value, ttl = fake_redis.strings[STATUS_KEY]
+    entries = json.loads(value)
+    assert {e["file"] for e in entries} == {"/app/output/a.ts", "/app/output/b.ts"}
+    remuxing = next(e for e in entries if e["file"] == "/app/output/a.ts")
+    assert remuxing == {"file": "/app/output/a.ts", "state": "remuxing", "percent": 0.0}
+    assert ttl == 60
+
+    worker._remove_status("/app/output/b.ts")
+    worker._publish_status()
+    entries = json.loads(fake_redis.strings[STATUS_KEY][0])
+    assert [e["file"] for e in entries] == ["/app/output/a.ts"]
+
+
+def test_status_empty_publishes_empty_array(fake_redis):
+    """유휴 상태에서도 하트비트(빈 배열)를 발행해 TTL을 유지한다."""
+    worker = _make_worker(fake_redis)
+    worker._publish_status()
+    assert json.loads(fake_redis.strings[STATUS_KEY][0]) == []
+
+
+def test_percent_tracks_output_growth_monotonic(tmp_path: Path, fake_redis):
+    """percent는 출력(mp4) 크기 / 입력(ts) 크기 기반, 상한 99, 단조 유지."""
+    worker = _make_worker(fake_redis)
+    ts = tmp_path / "a.ts"
+    ts.write_bytes(b"x" * 1000)
+    worker._set_status(str(ts), "remuxing", size=1000)
+
+    mp4 = tmp_path / "a.mp4"
+    mp4.write_bytes(b"y" * 500)
+    worker._update_progress_percents()
+    assert worker._status[str(ts)]["percent"] == pytest.approx(50.0)
+
+    mp4.write_bytes(b"y" * 2000)  # 입력보다 커져도 상한 99
+    worker._update_progress_percents()
+    assert worker._status[str(ts)]["percent"] == pytest.approx(99.0)
+
+    mp4.write_bytes(b"y" * 100)  # 크기가 줄어도 percent는 감소하지 않는다
+    worker._update_progress_percents()
+    assert worker._status[str(ts)]["percent"] == pytest.approx(99.0)
+
+
+def _forbid_urlopen(*args, **kwargs):
+    raise AssertionError("enc: 토큰은 전송 시도를 해서는 안 된다")
+
+
+def test_encrypted_token_skips_send_with_one_time_warning(monkeypatch, caplog):
+    """enc: 암호 토큰은 전송 시도 없이 스킵하고 경고는 1회만 남긴다 (deferred #21).
+
+    배경: 앱이 data/.env에 암호화(enc:)해 둔 토큰을 env_file로 받는 stdlib
+    컨테이너는 복호화 불능 — 기존엔 401 실패가 반복됐다(무음 실패).
+    """
+    import scripts.remuxer as remuxer_mod
+
+    monkeypatch.setattr(RemuxConfig, "TELEGRAM_BOT_TOKEN", "enc:ciphertext")
+    monkeypatch.setattr(RemuxConfig, "TELEGRAM_CHAT_ID", "123")
+    monkeypatch.setattr(remuxer_mod, "_ENC_TOKEN_WARNED", False, raising=False)
+    monkeypatch.setattr(remuxer_mod.urllib.request, "urlopen", _forbid_urlopen)
+
+    assert remuxer_mod.send_telegram_notification("알림") is False
+    assert remuxer_mod.send_telegram_notification("알림") is False
+
+    enc_warnings = [r for r in caplog.records if "enc:" in r.getMessage()]
+    assert len(enc_warnings) == 1
+
+
+# ── 부분 mp4 정리 계약 (검수 C3 — 잔존 시 is_remuxed 오판으로 재시도 영구 차단) ──
+
+
+def _setup_remux_failure(tmp_path, worker, monkeypatch, *, timeout=False, partial=True):
+    """ffmpeg 실패/타임아웃 상황을 주입하고 (ts, mp4) 경로를 돌려준다."""
+    import subprocess as sp
+
+    import scripts.remuxer as remuxer_mod
+
+    ts = tmp_path / "a.ts"
+    ts.write_bytes(b"x" * 4096)
+    mp4 = tmp_path / "a.mp4"
+    if partial:
+        mp4.write_bytes(b"y" * 500)  # ffmpeg가 남긴 부분 출력
+
+    if timeout:
+
+        def fake_run(*a, **k):
+            raise sp.TimeoutExpired(cmd="ffmpeg", timeout=1)
+    else:
+
+        class FakeProc:
+            returncode = 1
+            stderr = b"boom"
+
+        def fake_run(*a, **k):
+            return FakeProc()
+
+    monkeypatch.setattr(remuxer_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(remuxer_mod, "send_telegram_notification", lambda *a, **k: True)
+    monkeypatch.setattr(remuxer_mod, "send_telegram_error", lambda *a, **k: True)
+    return ts, mp4
+
+
+def test_remux_failure_removes_partial_mp4(tmp_path, fake_redis, monkeypatch):
+    worker = _make_worker(fake_redis)
+    ts, mp4 = _setup_remux_failure(tmp_path, worker, monkeypatch)
+
+    assert worker.remux(str(ts)) is False
+    assert not mp4.exists(), "실패 시 부분 mp4가 남아 재시도가 영구 차단된다"
+
+
+def test_remux_timeout_removes_partial_mp4(tmp_path, fake_redis, monkeypatch):
+    worker = _make_worker(fake_redis)
+    ts, mp4 = _setup_remux_failure(tmp_path, worker, monkeypatch, timeout=True)
+
+    assert worker.remux(str(ts)) is False
+    assert not mp4.exists(), "타임아웃 시 부분 mp4가 남아 재시도가 영구 차단된다"
+
+
+def test_retry_gives_up_after_max_retries(tmp_path, fake_redis, monkeypatch):
+    """실패 누적이 상한에 도달하면 재시도 큐에 다시 넣지 않는다(검수 I6)."""
+    import json as json_mod
+
+    worker = _make_worker(fake_redis)
+    ts = tmp_path / "a.ts"
+    ts.write_bytes(b"x" * 4096)
+
+    max_retries = getattr(worker.config, "MAX_RETRIES", 10)
+    payload = json_mod.dumps(
+        {"retries": max_retries, "last_error": "e", "last_attempt": 0, "next_retry": 0}
+    )
+    fake_redis.hset("remuxer:failures", str(ts), payload)
+
+    monkeypatch.setattr(worker, "wait_stable", lambda p: True)
+    _setup_remux_failure(tmp_path, worker, monkeypatch, partial=False)
+
+    worker.process(str(ts))
+
+    assert worker.retry_queue.empty(), "상한 도달 파일이 재시도 큐에 재등록됐다"
+
+
+def test_submit_uses_bounded_pool(fake_redis, monkeypatch):
+    """submit은 파일당 스레드 대신 CONCURRENCY 크기 고정 풀로 제출한다(검수 I10)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    worker = _make_worker(fake_redis)
+    assert isinstance(worker.executor, ThreadPoolExecutor)
+    assert worker.executor._max_workers == worker.config.CONCURRENCY
+
+    submitted = []
+    monkeypatch.setattr(worker.executor, "submit", lambda fn, *a: submitted.append(fn))
+    worker.submit("/app/output/a.ts")
+
+    assert submitted == [worker.process], "제출이 고정 풀을 경유하지 않았다"

@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="ko">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#f6f7f9">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d1117'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%23da3633'/%3E%3C/svg%3E">
+    <title>Stream Recorder UI</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <script type="module" src="/static/theme.js"></script>
+</head>
+
+<body>
+    <a class="skip-link" href="#main-content">본문으로 건너뛰기</a>
+
+    <header class="app-header">
+        <div class="app-header-inner">
+            <div class="brand">
+                <span class="brand-icon" aria-hidden="true"></span>
+                <span class="brand-text">StreamRecorder</span>
+            </div>
+            <nav class="app-tabs" aria-label="주요 메뉴">
+                <button type="button" class="nav-item active" data-view="dashboard" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg> 상태 대시보드 (수동시작)</button>
+                <button type="button" class="nav-item" data-view="scheduled"><svg class="icon" aria-hidden="true"><use href="#i-calendar-clock"/></svg> 예약
+                    (모니터링)</button>
+            </nav>
+            <div class="header-actions">
+                <button id="btn_theme_light" class="btn btn-icon" type="button" aria-label="라이트 테마로 전환"
+                    title="라이트 테마"><svg class="icon" aria-hidden="true"><use href="#i-sun"/></svg></button>
+                <button id="btn_theme_dark" class="btn btn-icon" type="button" aria-label="다크 테마로 전환"
+                    title="다크 테마"><svg class="icon" aria-hidden="true"><use href="#i-moon"/></svg></button>
+                <button id="btn_open_config" class="btn btn-icon" type="button" aria-label="설정 열기"
+                    title="설정"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg></button>
+            </div>
+        </div>
+    </header>
+
+    <main class="main-content" id="main-content" tabindex="-1">
+        <div id="view-dashboard" class="view-content active">
+            <header class="view-header">
+                <h1>통합 녹화 대시보드</h1>
+                <p class="subtitle">방송국 URL을 입력하여 즉각적인 녹화를 시작하거나, 백그라운드 진행 현황을 파악합니다.</p>
+            </header>
+
+            <section class="panel record-bar" aria-label="빠른 녹화 시작">
+                <div class="quick-action-bar">
+                    <input type="text" id="manual_url_input" name="stream_url" aria-label="방송 채널 URL 또는 VOD 주소"
+                        placeholder="방송 채널 URL 또는 VOD (예: https://youtube.com/watch?v=…)" spellcheck="false"
+                        autocomplete="off" inputmode="url" style="flex: 1; min-width: 300px;">
+                    <select id="manual_platform" aria-label="플랫폼 선택" style="width: 150px;">
+                        <option value="auto">자동 탐지</option>
+                        <option value="chzzk">치지직</option>
+                        <option value="soop">숲(SOOP)</option>
+                        <option value="twitch">트위치</option>
+                        <option value="youtube">유튜브</option>
+                        <option value="tiktok">틱톡</option>
+                        <option value="kick">킥 (Kick)</option>
+                        <option value="instagram">인스타그램 (Instagram)</option>
+                    </select>
+                    <select id="manual_resolution" aria-label="녹화 화질" style="width: 130px;">
+                        <option value="best">최고 화질</option>
+                        <option value="1080p60">1080P60</option>
+                        <option value="1080p">1080P</option>
+                        <option value="720p60">720P60</option>
+                        <option value="720p">720P</option>
+                        <option value="480p">480P</option>
+                        <option value="worst">최저 화질</option>
+                    </select>
+                    <input type="password" id="manual_stream_password" name="stream_password"
+                        aria-label="비밀번호 방 입장 비밀번호 (선택)" placeholder="비밀번호 방인 경우 입력 (선택)" autocomplete="new-password"
+                        style="flex: 1; min-width: 200px;">
+                    <button id="btn_manual_record" class="btn btn-primary">시작</button>
+                </div>
+            </section>
+
+            <section class="summary-row" aria-label="서버 상태 요약">
+                <div class="stat-card stat-recording">
+                    <div class="stat-head">
+                        <span class="live-dot" id="stat-recording-dot" hidden></span>
+                        <span class="stat-value" id="stat-recording-value">–</span>
+                    </div>
+                    <span class="stat-label">녹화 중</span>
+                    <span class="stat-sub" id="stat-recording-sub">확인 중…</span>
+                </div>
+                <div class="stat-card stat-channels">
+                    <div class="stat-head">
+                        <span class="stat-value" id="stat-channels-value">–</span>
+                    </div>
+                    <span class="stat-label">등록 채널</span>
+                    <span class="stat-sub" id="stat-channels-sub">확인 중…</span>
+                </div>
+                <div class="stat-card stat-vod">
+                    <div class="stat-head">
+                        <span class="stat-value" id="stat-vod-value">–</span>
+                    </div>
+                    <span class="stat-label">VOD 다운로드</span>
+                    <span class="stat-sub" id="stat-vod-sub">확인 중…</span>
+                </div>
+                <div class="stat-card stat-disk">
+                    <div class="stat-head">
+                        <span class="stat-value" id="stat-disk-value">–</span>
+                    </div>
+                    <span class="stat-label">저장 공간 사용률</span>
+                    <span class="stat-sub" id="stat-disk-sub">확인 중…</span>
+                    <div class="disk-bar" role="img" aria-label="디스크 사용률" id="stat-disk-bar">
+                        <div class="disk-bar-fill" id="stat-disk-fill"></div>
+                    </div>
+                </div>
+            </section>
+
+            <h3 class="section-title">실시간 백그라운드 녹화 현황</h3>
+            <section class="panel">
+                <div class="table-container">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>플랫폼</th>
+                                <th>채널명</th>
+                                <th>방송제목</th>
+                                <th>카테고리</th>
+                                <th>상태</th>
+                            </tr>
+                        </thead>
+                        <tbody id="activeJobsTbody">
+                            <tr>
+                                <td colspan="5" class="table-empty">
+                                    진행 중인 녹화가 없습니다. 위 입력창에 URL을 붙여넣어 바로 시작할 수 있습니다.
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <div id="vod-downloads-section" class="panel vod-section" style="display:none;" aria-live="polite"
+                aria-label="VOD 다운로드 진행률">
+                <h3 class="vod-title">VOD 다운로드 진행률</h3>
+                <div id="vod-downloads-list"></div>
+            </div>
+
+            <section id="work-jobs-section" class="panel" hidden aria-label="작업 — 변환·병합 상태">
+                <div class="section-head">
+                    <h3 class="section-title">작업 — 변환·병합</h3>
+                    <button id="btn_retry_all_jobs" type="button" class="btn" disabled>실패 파일 전체 재시도</button>
+                </div>
+                <div id="work-jobs-list"></div>
+            </section>
+
+            <div class="section-head">
+                <h3 class="section-title">등록 채널 목록</h3>
+                <button id="btn_open_add_modal_dash" class="btn btn-primary" type="button">+ 채널 추가</button>
+            </div>
+            <section class="panel" aria-label="등록 채널 목록">
+                <div class="table-container">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>플랫폼</th>
+                                <th>채널 명</th>
+                                <th>해상도</th>
+                                <th>녹화상태</th>
+                                <th>작업</th>
+                            </tr>
+                        </thead>
+                        <tbody id="channelTbody">
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+        </div>
+
+        <div id="view-scheduled" class="view-content">
+            <header class="view-header view-header-row">
+                <div>
+                    <h1>예약 (모니터링 리스트)</h1>
+                    <p class="subtitle">자동으로 생방송을 감지하여 녹화를 시작할 채널 목록입니다.</p>
+                </div>
+                <button id="btn_open_add_modal" class="btn btn-primary">+ 채널 추가</button>
+            </header>
+
+            <section class="panel">
+                <div class="table-container">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>플랫폼</th>
+                                <th>채널 명</th>
+                                <th>해상도</th>
+                                <th>녹화상태</th>
+                                <th>작업</th>
+                            </tr>
+                        </thead>
+                        <tbody id="channelTbodyScheduled">
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+        </div>
+    </main>
+
+    <div id="addModal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="add-modal-title">
+        <div class="modal-content">
+            <h3 id="add-modal-title">예약 채널 등록</h3>
+            <div class="input-group">
+                <label for="modal_platform">플랫폼 선택 (URL 적용시 자동 파싱됨)</label>
+                <select id="modal_platform">
+                    <option value="auto">자동 탐지 (Auto)</option>
+                    <option value="chzzk">치지직 (Chzzk)</option>
+                    <option value="soop">숲 (SOOP)</option>
+                    <option value="twitch">트위치 (Twitch)</option>
+                    <option value="youtube">유튜브 (YouTube)</option>
+                    <option value="tiktok">틱톡 (TikTok)</option>
+                    <option value="kick">킥 (Kick)</option>
+                    <option value="instagram">인스타그램 (Instagram)</option>
+                </select>
+            </div>
+            <div class="input-group">
+                <label for="modal_channel_id">채널 URL 고유 ID</label>
+                <input type="text" id="modal_channel_id" placeholder="링크 붙여넣기...">
+            </div>
+            <div class="input-group">
+                <label for="modal_channel_name">개인 식별 채널명 (선택, 비워두면 공식 이름 자동 파싱)</label>
+                <input type="text" id="modal_channel_name" placeholder="스트리머의 이름 입력 (미입력 권장)">
+            </div>
+            <div class="input-group">
+                <label for="modal_resolution">기본 녹화 해상도 (화질 설정)</label>
+                <select id="modal_resolution">
+                    <option value="best">최고 화질 (자동)</option>
+                    <option value="1080p60">1080P60</option>
+                    <option value="1080p">1080P30</option>
+                    <option value="720p60">720P60</option>
+                    <option value="720p">720P30</option>
+                    <option value="480p">480P</option>
+                    <option value="worst">최저 화질</option>
+                </select>
+            </div>
+            <div class="input-group">
+                <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+                    <input type="checkbox" id="modal_scheduled_check" style="width: auto;">
+                    예약녹화 사용 (주기적으로 라이브를 체크해 자동 녹화)
+                </label>
+            </div>
+            <div class="input-group">
+                <label for="modal_check_interval">체크 주기 (분) · 녹화 자동 종료 (초, 0 = 무제한)</label>
+                <div style="display: flex; gap: 10px;">
+                    <input type="number" id="modal_check_interval" value="10" min="1" max="1440" aria-label="체크 주기 (분)">
+                    <input type="number" id="modal_duration" value="0" min="0" max="86400" placeholder="0" aria-label="녹화 자동 종료 (초)">
+                </div>
+            </div>
+            <div style="display: flex; gap: 10px; margin-top: 20px;">
+                <button id="btn_submit_channel" class="btn btn-primary" style="flex:1">추가</button>
+                <button id="btn_close_add_modal" class="btn"
+                    style="flex:1; border-color: rgba(255,255,255,0.2)">취소</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="scheduleModal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="sched-modal-title">
+        <div class="modal-content">
+            <h3 id="sched-modal-title">예약 설정</h3>
+            <div class="input-group">
+                <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+                    <input type="checkbox" id="modal_sched_enabled" style="width: auto;">
+                    예약녹화 사용 (주기적으로 라이브를 체크해 자동 녹화)
+                </label>
+            </div>
+            <div class="input-group">
+                <label for="modal_sched_interval">체크 주기 (분, 1~1440)</label>
+                <input type="number" id="modal_sched_interval" value="10" min="1" max="1440">
+            </div>
+            <div class="input-group">
+                <label for="modal_sched_duration">녹화 자동 종료 (초, 0 = 무제한)</label>
+                <input type="number" id="modal_sched_duration" value="0" min="0" max="86400">
+            </div>
+            <div style="display: flex; gap: 10px; margin-top: 20px;">
+                <button id="btn_save_sched" class="btn btn-primary" style="flex:1">저장</button>
+                <button id="btn_close_sched" class="btn"
+                    style="flex:1; border-color: rgba(255,255,255,0.2)">취소</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="configModal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="config-modal-title">
+        <div class="modal-content settings-modal">
+            <div class="settings-head">
+                <h3 id="config-modal-title">설정</h3>
+                <button id="btn_close_config_modal" class="btn btn-icon" type="button" aria-label="설정 창 닫기">✖</button>
+            </div>
+
+            <div class="settings-tabs" role="tablist" aria-label="설정 카테고리">
+                <button type="button" class="settings-tab" role="tab" data-tab="recording" id="tab-recording"
+                    aria-controls="settings-panel-recording" aria-selected="true">녹화</button>
+                <button type="button" class="settings-tab" role="tab" data-tab="notify" id="tab-notify"
+                    aria-controls="settings-panel-notify" aria-selected="false" tabindex="-1">알림</button>
+                <button type="button" class="settings-tab" role="tab" data-tab="upload" id="tab-upload"
+                    aria-controls="settings-panel-upload" aria-selected="false" tabindex="-1">업로드</button>
+                <button type="button" class="settings-tab" role="tab" data-tab="security" id="tab-security"
+                    aria-controls="settings-panel-security" aria-selected="false" tabindex="-1">보안</button>
+                <button type="button" class="settings-tab" role="tab" data-tab="system" id="tab-system"
+                    aria-controls="settings-panel-system" aria-selected="false" tabindex="-1">시스템</button>
+            </div>
+
+            <div id="settings-panel-recording" class="settings-panel" role="tabpanel" aria-labelledby="tab-recording">
+                <div class="input-group">
+                    <label for="sys_output_dir">출력 폴더 (비우면 기본 Output 폴더 사용)</label>
+                    <input type="text" id="sys_output_dir" placeholder="예: C:\StreamRecords 또는 /volume1/records"
+                        spellcheck="false">
+                    <small>해당 폴더 내부로 스트리머 이름의 폴더가 자동으로 나뉘며 생성됩니다.</small>
+                </div>
+                <div class="input-group">
+                    <label for="sys_filename_pattern">파일명 패턴</label>
+                    <input type="text" id="sys_filename_pattern" placeholder="{date}_{streamer}_{title}_{quality}"
+                        spellcheck="false">
+                    <small>사용 가능 변수: <code>{date}</code> <code>{streamer}</code> <code>{title}</code>
+                        <code>{quality}</code> <code>{platform}</code> — 경로 구분자(/, \)는 사용할 수 없습니다.</small>
+                </div>
+            </div>
+
+            <div id="settings-panel-notify" class="settings-panel" role="tabpanel" aria-labelledby="tab-notify" hidden>
+                <div class="input-group">
+                    <label for="sys_tg_token">Telegram Bot Token (알림용)</label>
+                    <input type="text" id="sys_tg_token" placeholder="bot123456:ABCDE..." spellcheck="false"
+                        autocomplete="off">
+                    <small>저장된 토큰은 ***로 마스킹되어 표시되며, 값 그대로 두면 기존 값이 유지됩니다.</small>
+                </div>
+                <div class="input-group">
+                    <label for="sys_tg_chat_id">Telegram Chat ID</label>
+                    <input type="text" id="sys_tg_chat_id" placeholder="123456789" autocomplete="off">
+                    <small>GetIdBot 등으로 확인한 Chat ID — 에러·녹화 완료 알림이 발송됩니다.</small>
+                </div>
+            </div>
+
+            <div id="settings-panel-upload" class="settings-panel" role="tabpanel" aria-labelledby="tab-upload" hidden>
+                <div class="input-group">
+                    <label for="sys_rclone_path">rclone 실행 파일명</label>
+                    <input type="text" id="sys_rclone_path" placeholder="rclone" spellcheck="false">
+                    <small>경로가 아닌 실행 명령명만 입력합니다(예: rclone). 시스템에 rclone이 설치되어 있어야 합니다.</small>
+                </div>
+                <div class="input-group">
+                    <label for="sys_rclone_remote">rclone 원격지 (입력 시 자동 업로드 활성화)</label>
+                    <input type="text" id="sys_rclone_remote" placeholder="예: gdrive:/Backups (원격명:경로 형식)"
+                        spellcheck="false">
+                    <small>저장된 값은 ***로 마스킹되어 표시되며, 값 그대로 두면 기존 값이 유지됩니다. 녹화(및 병합)가 안전하게 완료되면 백그라운드로 업로드 파이프라인이
+                        실행됩니다.</small>
+                </div>
+            </div>
+
+            <div id="settings-panel-security" class="settings-panel" role="tabpanel" aria-labelledby="tab-security"
+                hidden>
+                <h4 class="settings-panel-title">플랫폼 쿠키 상태</h4>
+                <ul id="cookie_status_list" class="cookie-status-list">쿠키 상태를 불러오는 중...</ul>
+                <div class="input-group">
+                    <label for="cookie_platform">쿠키를 등록할 플랫폼</label>
+                    <!-- 옵션 정적 기본값 — status fetch 실패 시에도 빈 select가 노출되지 않게 한다(deferred #13).
+     백엔드 /cookies/status 플랫폼 목록과 동일하며, 성공 시 api.js가 동적으로 갱신한다. -->
+<select id="cookie_platform">
+    <option value="chzzk">치지직</option>
+    <option value="twitch">트위치</option>
+    <option value="soop">숲</option>
+    <option value="youtube">유튜브</option>
+    <option value="tiktok">틱톡</option>
+    <option value="kick">킥</option>
+</select>
+                </div>
+                <div class="input-group">
+                    <label for="cookie_textarea">쿠키 뭉치 (Netscape .txt 또는 JSON 전체 붙여넣기)</label>
+                    <textarea id="cookie_textarea" rows="6" placeholder="클립보드 내용을 붙여넣으세요…" spellcheck="false"></textarea>
+                </div>
+                <button id="btn_save_cookie" class="btn" type="button">쿠키 등록/갱신</button>
+                <p class="settings-note">쿠키는 등록·갱신만 가능합니다(삭제 없음). API 키는 data/.env에서만 변경 가능합니다.</p>
+            </div>
+
+            <div id="settings-panel-system" class="settings-panel" role="tabpanel" aria-labelledby="tab-system" hidden>
+                <div class="input-group">
+                    <label id="theme_default_label">테마 기본값</label>
+                    <div class="segtoggle" role="group" aria-labelledby="theme_default_label">
+                        <button type="button" class="seg-btn" data-theme-mode="light" aria-pressed="false">라이트</button>
+                        <button type="button" class="seg-btn" data-theme-mode="dark" aria-pressed="false">다크</button>
+                        <button type="button" class="seg-btn" data-theme-mode="system" aria-pressed="false">시스템</button>
+                    </div>
+                    <small>헤더의 ☀/🌙 버튼으로 전환해도 같은 값이 저장됩니다. '시스템'은 OS 테마를 따라갑니다.</small>
+                </div>
+                <div class="input-group">
+                    <label for="sys_log_level">로그 레벨</label>
+                    <select id="sys_log_level">
+                        <option value="DEBUG">DEBUG</option>
+                        <option value="INFO">INFO</option>
+                        <option value="WARNING">WARNING</option>
+                        <option value="ERROR">ERROR</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="settings-foot">
+                <button id="btn_save_system_config" class="btn btn-primary" type="button">저장</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="toast-container" class="toast-container" role="status" aria-live="polite"></div>
+
+    <script type="module" src="/static/script.js"></script>
+<!-- lucide icons v0.469.0 (ISC) — 인라인 스프라이트, 외부 요청 없음 -->
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+<symbol id="i-activity" viewBox="0 0 24 24"><svg
+  class="lucide lucide-activity"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" /></symbol>
+<symbol id="i-calendar-clock" viewBox="0 0 24 24"><svg
+  class="lucide lucide-calendar-clock"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M21 7.5V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3.5" />
+  <path d="M16 2v4" />
+  <path d="M8 2v4" />
+  <path d="M3 10h5" />
+  <path d="M17.5 17.5 16 16.3V14" />
+  <circle cx="16" cy="16" r="6" /></symbol>
+<symbol id="i-sun" viewBox="0 0 24 24"><svg
+  class="lucide lucide-sun"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <circle cx="12" cy="12" r="4" />
+  <path d="M12 2v2" />
+  <path d="M12 20v2" />
+  <path d="m4.93 4.93 1.41 1.41" />
+  <path d="m17.66 17.66 1.41 1.41" />
+  <path d="M2 12h2" />
+  <path d="M20 12h2" />
+  <path d="m6.34 17.66-1.41 1.41" />
+  <path d="m19.07 4.93-1.41 1.41" /></symbol>
+<symbol id="i-moon" viewBox="0 0 24 24"><svg
+  class="lucide lucide-moon"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" /></symbol>
+<symbol id="i-settings" viewBox="0 0 24 24"><svg
+  class="lucide lucide-settings"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+  <circle cx="12" cy="12" r="3" /></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><svg
+  class="lucide lucide-x"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M18 6 6 18" />
+  <path d="m6 6 12 12" /></symbol>
+<symbol id="i-download" viewBox="0 0 24 24"><svg
+  class="lucide lucide-download"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+  <polyline points="7 10 12 15 17 10" />
+  <line x1="12" x2="12" y1="15" y2="3" /></symbol>
+<symbol id="i-play" viewBox="0 0 24 24"><svg
+  class="lucide lucide-play"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <polygon points="6 3 20 12 6 21 6 3" /></symbol>
+<symbol id="i-clock" viewBox="0 0 24 24"><svg
+  class="lucide lucide-clock"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <circle cx="12" cy="12" r="10" />
+  <polyline points="12 6 12 12 16 14" /></symbol>
+<symbol id="i-film" viewBox="0 0 24 24"><svg
+  class="lucide lucide-film"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="18" height="18" x="3" y="3" rx="2" />
+  <path d="M7 3v18" />
+  <path d="M3 7.5h4" />
+  <path d="M3 12h18" />
+  <path d="M3 16.5h4" />
+  <path d="M17 3v18" />
+  <path d="M17 7.5h4" />
+  <path d="M17 16.5h4" /></symbol>
+<symbol id="i-list" viewBox="0 0 24 24"><svg
+  class="lucide lucide-list"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M3 12h.01" />
+  <path d="M3 18h.01" />
+  <path d="M3 6h.01" />
+  <path d="M8 12h13" />
+  <path d="M8 18h13" />
+  <path d="M8 6h13" /></symbol>
+</svg>
+</body>
+
+</html>

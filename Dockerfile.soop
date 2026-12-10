@@ -1,0 +1,36 @@
+# SOOP 전용 브라우저 워커 이미지 — Playwright + Chromium (Canvas capture → WebM).
+#
+# 베이스 태그는 빌드 시점 최신 안정 Playwright Python 태그로 핀한다(2026-10 기준
+# v1.63.0-noble — Ubuntu 24.04 LTS Noble Numbat). 태그 교체 시 아래 playwright==<버전>
+# 핀도 반드시 함께 맞출 것: pip 패키지 버전이 이미지 내장 브라우저와 불일치하면
+# Playwright가 브라우저 실행 파일을 찾지 못해 구동이 실패한다(공식 문서 경고).
+FROM mcr.microsoft.com/playwright/python:v1.63.0-noble
+
+# 워커 런타임 의존성 설치.
+# 주의: 공식 이미지는 브라우저 바이너리(/ms-playwright)와 시스템 의존성만 포함하고
+# playwright 파이썬 패키지 자체는 포함하지 않는다(공식 문서 명시 — 이미지 빌드 시
+# 임시 venv에서만 사용 후 제거됨). 따라서 태그와 동일 버전의 패키지를 여기서 설치한다.
+# - celery 제외(YAGNI): 워커는 Redis 큐를 직접 소비하는 독립 데몬이며,
+#   celery는 메인 앱의 브로커용이라 여기 불필요.
+# - aiohttp/httpx/redis는 메인 requirements.txt와 동일 핀으로 맞춘다.
+RUN pip install --no-cache-dir \
+    playwright==1.63.0 \
+    aiohttp==3.13.2 \
+    httpx==0.28.1 \
+    redis==6.4.0
+
+# 워커 스크립트 — Task 5에서 생성되며, 이 이미지의 빌드는 Task 8에서
+# --profile soop과 함께 최초 수행한다(compose profiles로 기본 기동과 격리됨).
+COPY scripts/soop_browser_worker.py /app/
+
+WORKDIR /app
+
+# non-root 실행 — 공식 이미지에 pwuser가 포함되어 있다(이미지 빌드 파일의
+# "adduser pwuser", adduser 기본 규칙상 uid 1000). root로 브라우저를 띄우면
+# Chromium 샌드박스가 비활성화되므로 non-root 사용자로 구동한다. uid 1000은
+# 메인 Dockerfile(appuser)과 동일한 Linux 호스트 바인드마운트 권장 값이다.
+USER pwuser
+
+# Redis 큐(soop_recording) 폴링 데몬 — -u로 stdout 버퍼링을 해제해 로그를
+# 실시간으로 확인한다.
+CMD ["python", "-u", "soop_browser_worker.py"]
