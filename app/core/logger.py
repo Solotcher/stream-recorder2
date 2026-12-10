@@ -75,8 +75,10 @@ def throttle_log(key: str, msg: str, min_secs: float = 30.0, log_fn: _LogFn | No
     import time
 
     now = time.monotonic()
-    prev = _throttle_last.get(key, 0.0)
-    if now - prev >= min_secs:
+    # prev 기본값 0.0 금지 — monotonic은 부팅 기준이라 가동 초기(now < min_secs)에
+    # 첫 호출이 억제되는 버그가 있다(2026-12-10 CI Linux 실측). 부재 키는 즉시 허용.
+    prev = _throttle_last.get(key)
+    if prev is None or now - prev >= min_secs:
         _throttle_last[key] = now
         target = log_fn or logger.info
         target(msg)

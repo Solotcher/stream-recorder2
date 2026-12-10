@@ -147,7 +147,9 @@ def derive_base_filename(part_path: str) -> str:
     정확히 일치해야 한다. 워커 네이밍 계약 밖 경로(접미 부재)는 확장자라도
     제거해 glob 패턴에 확장자가 새지 않게 한다.
     """
-    basename = os.path.basename(part_path)
+    # Windows에서 생성된 `\` 구분자 경로도 Linux에서 올바르게 파싱되도록 정규화
+    # (2026-12-10 CI Linux 실측 — os.path.basename은 POSIX에서 `\`를 무시한다)
+    basename = os.path.basename(part_path.replace("\\", "/"))
     stripped = _PART_SUFFIX_RE.sub("", basename)
     if stripped != basename:
         return stripped

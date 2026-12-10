@@ -207,9 +207,13 @@ class TestThrottleLog:
             mock_logger.info.assert_called_once_with("msg1")
 
     def test_second_call_within_window_returns_false(self):
+        import time
+
         from app.core.logger import throttle_log
 
-        with patch("app.core.logger._throttle_last", {"key2": 999999.0}):
+        # monotonic 부팅 기준 시계 — 절댓값(999999.0)이 아닌 상대 시각으로
+        # 시뮬레이션해야 머신 uptime과 무관하게 결정론적이다.
+        with patch("app.core.logger._throttle_last", {"key2": time.monotonic() - 1.0}):
             with patch("app.core.logger.logger") as mock_logger:
                 result = throttle_log("key2", "msg2", min_secs=30)
             assert result is False

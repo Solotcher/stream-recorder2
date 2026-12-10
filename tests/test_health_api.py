@@ -121,6 +121,21 @@ class TestSystemHealthEndpoint:
         with patch("app.core.config.settings.API_KEY", ""):
             yield
 
+    @pytest.fixture(autouse=True)
+    def _reset_health_cache(self):
+        """엔드포인트 TTL 캐시(8초)를 테스트 간 비운다 (2026-12-10 CI 실측).
+
+        캐시가 살아 있으면 check_system_health 패치가 무시되어 실측 결과가
+        대신 응답한다 — 빠른 러너에서 앞 테스트의 실측이 뒤 단언을 깬다.
+        """
+        from app.api import health as health_mod
+
+        health_mod._health_cache = None
+        health_mod._health_cached_at = 0.0
+        yield
+        health_mod._health_cache = None
+        health_mod._health_cached_at = 0.0
+
     @pytest.fixture
     def client(self):
         from fastapi.testclient import TestClient
