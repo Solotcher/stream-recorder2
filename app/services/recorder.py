@@ -116,6 +116,8 @@ class RecorderManager:
         self.session_title = ""
         self.session_category = ""
         self.session_record_type = "scheduled"
+        # SOOP 위임 녹화 소유 식별(티켓 B1) — 결과 매칭과 정지 대상 특정에 사용
+        self.session_recording_id: str | None = None
 
     def _reset_session_state(self) -> None:
         """세션 관련 상태를 모두 초기화합니다."""
@@ -129,6 +131,7 @@ class RecorderManager:
         self.session_title = ""
         self.session_category = ""
         self.output_path = ""
+        self.session_recording_id = None
 
     def try_mark_recording(self) -> bool:
         """녹화 플래그를 await 없이 동기 선점한다(30초 폴러 재진입 레이스 방지)."""
@@ -277,6 +280,7 @@ class RecorderManager:
         record_type: str = "scheduled",
         *,
         flag_pre_acquired: bool = False,
+        recording_id: str | None = None,
     ) -> None:
         """브라우저 워커 위임 녹화 러너 — start_record와 동일한 세션 수명을 미러링한다.
 
@@ -299,10 +303,14 @@ class RecorderManager:
             owns_recording = True
 
             self.session_record_type = record_type
+            # 녹화 ID(티켓 B1) — 매개변수 우선, 없으면 발행부가 이미 설정한 값을 쓴다
+            if recording_id:
+                self.session_recording_id = recording_id
 
             await self._notify_start(channel_name, record_type)
             result = await await_soop_completion(
                 bj_id,
+                recording_id=self.session_recording_id,
                 poll_seconds=SOOP_RESULT_POLL_SECONDS,
                 max_wait_seconds=duration_seconds + SOOP_AWAIT_BUFFER_SECONDS,
             )

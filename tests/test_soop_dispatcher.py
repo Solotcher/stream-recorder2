@@ -6,17 +6,130 @@
     - dispatch 실패 → False 반환 (호출부가 기존 streamlink 폴백 기회를 얻는다).
 """
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from app.utils.soop_dispatcher import (
+    await_soop_acceptance,
     await_soop_completion,
+    declare_soop_request_pending,
     dispatch_soop_recording,
     get_soop_recording_status,
+    get_soop_request_status,
+    try_cancel_soop_request,
 )
-from scripts.soop_browser_worker import REQUEST_QUEUE, RESULT_QUEUE, parse_request
+from app.utils.soop_request_state import try_accept_request, try_cancel_request
+from scripts.soop_browser_worker import (
+    REQUEST_QUEUE,
+    RESULT_QUEUE,
+    SOOP_STATE_KEY_PREFIX,
+    SoopBrowserWorker,
+    parse_request,
+)
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 티켓 B1 — 녹화 ID 매칭: 이전 녹화의 늦은 결과/정지가 새 녹화를 건드리지 않는다
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _worker_result(bj_id: str, recording_id: str, status: str = "completed") -> str:
+    """워커 결과 큐에 실제로 발행되는 JSON 형태의 결과를 만든다."""
+    payload = {"status": status, "bj_id": bj_id, "recording_id": recording_id}
+    if status == "completed":
+        payload["parts"] = [f"soop_{bj_id}_part1.webm"]
+    else:
+        payload["reason"] = "timeout"
+    return json.dumps(payload, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_old_result_cannot_complete_new_recording(monkeypatch):
+    """같은 채널의 이전 요청 결과는 새 요청의 회수자가 소비하지 않는다.
+
+    큐에 이전(A)·새(B) 결과가 순서대로 있을 때 B의 회수자는 A를 되돌리고
+    다음 폴링에서 B만 가져간다 — 한 번의 LPOP-RPUSH 사이클이므로 결과는
+    소실되지 않고 순서가 보존된다.
+    """
+    client = _FakeRedisClient(
+        lpop_values=[
+            _worker_result("test_bj", "rec-A").encode("utf-8"),
+            _worker_result("test_bj", "rec-B").encode("utf-8"),
+        ]
+    )
+    with _patch_redis(client):
+        first = await get_soop_recording_status("test_bj", recording_id="rec-B")
+        # A는 큐 끝으로 되돌려져 소실되지 않는다
+        rpushed = [op[2] for op in client.operations if op[0] == "rpush"]
+        assert len(rpushed) == 1 and b"rec-A" in rpushed[0]
+        # 다음 폴링에서 B를 회수한다
+        second = await get_soop_recording_status("test_bj", recording_id="rec-B")
+    assert first is None
+    assert second is not None
+    assert second["recording_id"] == "rec-B"
+
+
+@pytest.mark.asyncio
+async def test_mismatched_result_is_returned_not_discarded(monkeypatch):
+    """recording_id가 다른 결과는 버리지 않고 큐 끝으로 되돌린다(기존 bj_id 계약 유지)."""
+    client = _FakeRedisClient(
+        lpop_values=[_worker_result("test_bj", "rec-A", "error").encode("utf-8")]
+    )
+    with _patch_redis(client):
+        result = await get_soop_recording_status("test_bj", recording_id="rec-B")
+    assert result is None
+    assert any(op[0] == "rpush" for op in client.operations)
+
+
+@pytest.mark.asyncio
+async def test_result_without_recording_id_is_returned_when_matching_required(monkeypatch):
+    """recording_id 없는 구형 결과는 요청 ID 매칭 시 소비하지 않는다(앞서가기 방지)."""
+    client = _FakeRedisClient(
+        lpop_values=[
+            json.dumps({"status": "completed", "bj_id": "test_bj", "parts": ["p.webm"]}).encode(
+                "utf-8"
+            )
+        ]
+    )
+    with _patch_redis(client):
+        result = await get_soop_recording_status("test_bj", recording_id="rec-B")
+    assert result is None
+    assert any(op[0] == "rpush" for op in client.operations)
+
+
+@pytest.mark.asyncio
+async def test_dispatch_carries_recording_id_and_parses(monkeypatch):
+    """발행 메시지에 recording_id가 실리고 워커 파서로 유효하다."""
+    captured: dict = {}
+
+    async def fake_publish(queue: str, payload: dict) -> bool:
+        captured["message"] = payload
+        return True
+
+    monkeypatch.setattr("app.utils.soop_dispatcher._publish", fake_publish)
+    ok = await dispatch_soop_recording("test_bj", "/app/output", 1800, recording_id="rec-123")
+    assert ok is True
+    payload = captured["message"]
+    assert payload["recording_id"] == "rec-123"
+    parsed = parse_request(json.dumps(payload, ensure_ascii=False))
+    assert parsed is not None
+    assert parsed["recording_id"] == "rec-123"
+
+
+@pytest.mark.asyncio
+async def test_worker_error_result_keeps_recording_id(monkeypatch):
+    """오류 결과에도 recording_id가 실려 회수자가 소유를 판별할 수 있다."""
+    client = _FakeRedisClient(
+        lpop_values=[_worker_result("test_bj", "rec-A", "error").encode("utf-8")]
+    )
+    with _patch_redis(client):
+        result = await get_soop_recording_status("test_bj", recording_id="rec-A")
+    assert result is not None
+    assert result["status"] == "error"
+    assert result["recording_id"] == "rec-A"
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # dispatch_soop_recording — 원본 Step 1 테스트 (그대로 사용)
@@ -261,17 +374,29 @@ async def test_dispatch_soop_stop_publishes_control_message(monkeypatch):
     monkeypatch.setattr("app.utils.soop_dispatcher._publish", publish)
     from app.utils.soop_dispatcher import dispatch_soop_stop
 
-    result = await dispatch_soop_stop("bj_stop")
+    result = await dispatch_soop_stop("bj_stop", recording_id="rec-A")
 
     assert result is True
     queue, payload = publish.call_args.args
     assert queue == REQUEST_QUEUE
+    assert payload["recording_id"] == "rec-A"
+    # 실제 워커 파서 호환성 — 직렬화 그대로 파싱해 stop 의견 플래그 인식
+    parsed = parse_request(json.dumps(payload, ensure_ascii=False))
+    assert parsed == {
+        "action": "stop",
+        "bj_id": "bj_stop",
+        "recording_id": "rec-A",
+    }
     assert payload["platform"] == "soop"
     assert payload["action"] == "stop"
     assert payload["id"] == "bj_stop"
     # 실제 워커 파서 상호검증 — 발행한 그대로 파싱돼야 stop 지시로 인식된다
     parsed = parse_request(json.dumps(payload))
-    assert parsed == {"action": "stop", "bj_id": "bj_stop"}
+    assert parsed == {
+        "action": "stop",
+        "bj_id": "bj_stop",
+        "recording_id": "rec-A",
+    }
 
 
 @pytest.mark.asyncio
@@ -335,3 +460,149 @@ async def test_dispatch_without_cookies_omits_field(monkeypatch):
     result = await dispatch_soop_recording("test_bj", "/app/output", 3600)
     assert result is True
     assert "cookies" not in captured["message"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 티켓 B2 — 요청 상태(pending → accepted/cancelled) 전이와 수락 확인
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class _FakeStateRedisClient:
+    """요청 상태 키 저장소를 흉내 내는 가짜 redis 클라이언트.
+
+    eval은 Lua를 해석하지 않고 app/utils/soop_request_state.py의 순수 전이
+    함수에 위임한다 — 판정 로직의 단일 진실을 재구현하지 않기 위함이다.
+    fail_eval=True면 eval이 연결 오류를 일으켜 '응답 유실'을 흉내 낸다.
+    """
+
+    def __init__(self) -> None:
+        self.store: dict[str, dict] = {}
+        self.fail_eval = False
+        self.operations: list[tuple] = []
+
+    async def get(self, key):
+        self.operations.append(("get", key))
+        state = self.store.get(key)
+        return json.dumps(state).encode("utf-8") if state is not None else None
+
+    async def set(self, key, value, ex=None):
+        self.operations.append(("set", key))
+        self.store[key] = json.loads(value)
+
+    async def eval(self, script, numkeys, key, recording_id, target):
+        self.operations.append(("eval", key, target))
+        if self.fail_eval:
+            raise ConnectionError("redis 응답 유실")
+        state = self.store.get(key)
+        if state is None:
+            return "missing"
+        transition = try_accept_request if target == "accepted" else try_cancel_request
+        return target if transition(state, recording_id) else state["status"]
+
+    async def aclose(self):
+        self.operations.append(("aclose",))
+
+
+def _state_key(recording_id: str) -> str:
+    return f"{SOOP_STATE_KEY_PREFIX}{recording_id}"
+
+
+@pytest.mark.asyncio
+async def test_declare_creates_pending_state_with_recording_id(monkeypatch):
+    """상태 선점은 recording_id가 담긴 pending 키를 TTL과 함께 만든다."""
+    client = _FakeStateRedisClient()
+    with _patch_redis(client):
+        assert await declare_soop_request_pending("bj_decl", "rec-D") is True
+    state = client.store[_state_key("rec-D")]
+    assert state["status"] == "pending"
+    assert state["recording_id"] == "rec-D"
+    assert state["bj_id"] == "bj_decl"
+
+
+@pytest.mark.asyncio
+async def test_declare_failure_on_redis_down(monkeypatch):
+    """Redis 장애 시 상태 선점은 False — 호출부는 발행 자체를 하지 않아야 한다."""
+    client = _FakeStateRedisClient()
+
+    async def failing_set(*args, **kwargs):
+        raise ConnectionError("redis down")
+
+    client.set = failing_set
+    with _patch_redis(client):
+        assert await declare_soop_request_pending("bj_decl", "rec-E") is False
+    assert client.store.get(_state_key("rec-E")) is None  # 상태 키가 남지 않는다
+
+
+@pytest.mark.asyncio
+async def test_acceptance_returns_accepted_when_worker_accepts(monkeypatch):
+    """워커가 제한 내에 인수하면 'accepted' — 위임 대기를 유지한다."""
+    fake = _FakeStateRedisClient()
+    with _patch_redis(fake):
+        await declare_soop_request_pending("bj_live", "rec-B")
+        worker = SoopBrowserWorker(max_tabs=4)
+        assert await worker._try_accept_request(fake, "bj_live", "rec-B") == "accepted"
+        outcome = await await_soop_acceptance(
+            "bj_live", "rec-B", accept_limit_seconds=1, poll_seconds=0.01
+        )
+    assert outcome == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_acceptance_limit_expires_and_cancels_verified(monkeypatch):
+    """수락 제한 경과 — pending을 원자 취소해 'cancelled'를 반환한다(확정 취소 → 폴백)."""
+    fake = _FakeStateRedisClient()
+    with _patch_redis(fake):
+        await declare_soop_request_pending("bj_absent", "rec-A")
+        outcome = await await_soop_acceptance(
+            "bj_absent", "rec-A", accept_limit_seconds=0.05, poll_seconds=0.01
+        )
+    assert outcome == "cancelled"
+    assert fake.store[_state_key("rec-A")]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "recheck_status,expected",
+    [
+        ("accepted", "accepted"),
+        ("cancelled", "cancelled"),
+        (None, "uncertain"),
+    ],
+)
+async def test_cancel_uncertainty_rechecks_state(monkeypatch, recheck_status, expected):
+    """취소 원자 시도가 불확실하면 상태를 재확인한다 — accepted면 위임,
+    cancelled면 폴백, 끝내 불명확하면 'uncertain'(두 번째 녹화 금지)."""
+    fake = _FakeStateRedisClient()
+    fake.fail_eval = True  # 취소 원자 시도 자체가 오류 — 소유권 확정 불가
+    with _patch_redis(fake):
+        await declare_soop_request_pending("bj_u", "rec-U")
+        if recheck_status is None:
+            del fake.store[_state_key("rec-U")]
+        else:
+            fake.store[_state_key("rec-U")]["status"] = recheck_status
+        outcome = await await_soop_acceptance(
+            "bj_u", "rec-U", accept_limit_seconds=0.05, poll_seconds=0.01
+        )
+    assert outcome == expected
+
+
+@pytest.mark.asyncio
+async def test_accept_and_cancel_race_has_one_winner(monkeypatch):
+    """같은 녹화 ID의 인수·취소 경합에서 정확히 한 전이만 성공한다.
+
+    가짜 eval은 soop_request_state 순수 함수에 위임되므로 이벤트 루프의
+    직렬 실행이 Redis의 단일 스레드 원자성을 그대로 흉내 낸다. 실 격리
+    Redis에서의 동시 확인은 스테이징 검증에서 더미 요청으로 수행한다.
+    """
+    fake = _FakeStateRedisClient()
+    with _patch_redis(fake):
+        await declare_soop_request_pending("bj_race", "rec-R")
+        worker = SoopBrowserWorker(max_tabs=4)
+        cancel_outcome, accept_outcome = await asyncio.gather(
+            try_cancel_soop_request("bj_race", "rec-R"),
+            worker._try_accept_request(fake, "bj_race", "rec-R"),
+        )
+        final_status = await get_soop_request_status("bj_race", "rec-R")
+    assert final_status in {"accepted", "cancelled"}
+    # 정확히 한쪽만 승자 — 승자의 반환값이 최종 상태와 일치하고 패자는 실패한다
+    assert (cancel_outcome == "cancelled") != (accept_outcome == "accepted")

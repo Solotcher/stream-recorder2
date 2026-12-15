@@ -194,7 +194,7 @@ async def stop_recording_manual(channel_id: str) -> dict[str, str]:
             # 요청 큐에 정지 제어 메시지를 발행한다. 발행은 비동기 요청이며
             # 워커가 마감·변환·병합·텔레그램까지 기존 파이프라인으로 처리한다.
             # 세션 종료/이벤트 방송은 위임 러너가 결과 회수 시 수행(소유권 존중).
-            if await dispatch_soop_stop(channel_id):
+            if await dispatch_soop_stop(channel_id, recording_id=recorder.session_recording_id):
                 return {
                     "status": "stop_requested",
                     "detail": "정지 요청 전송 — 워커에서 마감 후 자동 변환·병합됩니다",

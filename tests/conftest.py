@@ -31,12 +31,21 @@ def _soop_dispatch_off_by_default(monkeypatch):
     추가(P2): 정지 프로토콜 dispatch_soop_stop도 기본 발행 실패로 고정 —
     정지 라우트 테스트가 아닌 이상 어떤 테스트도 redis로 정지 요청을
     발행하지 않게 한다.
+
+    추가(티켓 B2): 요청 상태 등록(declare_soop_request_pending)도 기본 실패로
+    고정한다 — 상태 선점 실패 시 디스패처가 발행 자체를 하지 않으므로, 어떤
+    테스트도 redis에 상태 키를 쓰거나 수락 확인 폴링에 진입하지 않는다.
     """
     from unittest.mock import AsyncMock
 
     monkeypatch.setattr(
         "app.services.scheduler.dispatch_soop_recording",
         AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        "app.services.scheduler.declare_soop_request_pending",
+        AsyncMock(return_value=False),
+        raising=False,
     )
     monkeypatch.setattr(
         "app.api.recordings.dispatch_soop_stop",

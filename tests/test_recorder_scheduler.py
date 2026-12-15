@@ -634,8 +634,16 @@ class TestSoopWorkerDispatchRouting:
 
         with (
             patch(
+                "app.services.scheduler.declare_soop_request_pending",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
                 "app.services.scheduler.dispatch_soop_recording",
                 new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "app.services.scheduler.await_soop_acceptance",
+                new=AsyncMock(return_value="accepted"),
             ),
             patch("app.services.scheduler.SessionManager.start_session") as mock_session_start,
             patch("app.services.scheduler._build_recording_cmd", new=AsyncMock()) as mock_build,
@@ -683,9 +691,17 @@ class TestSoopWorkerDispatchRouting:
 
         with (
             patch(
+                "app.services.scheduler.declare_soop_request_pending",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
                 "app.services.scheduler.dispatch_soop_recording",
                 new=AsyncMock(return_value=True),
             ) as mock_dispatch,
+            patch(
+                "app.services.scheduler.await_soop_acceptance",
+                new=AsyncMock(return_value="accepted"),
+            ),
             patch("app.services.scheduler.SessionManager.start_session") as mock_session_start,
             patch("app.services.scheduler.spawn_background_task"),
             patch.object(RecorderManager, "run_delegated_recording", new=MagicMock()),
@@ -720,6 +736,10 @@ class TestSoopWorkerDispatchRouting:
         mock_recorder = RecorderManager.get_instance("ch_soop3")
 
         with (
+            patch(
+                "app.services.scheduler.declare_soop_request_pending",
+                new=AsyncMock(return_value=True),
+            ),
             patch(
                 "app.services.scheduler.dispatch_soop_recording",
                 new=AsyncMock(return_value=False),
@@ -804,6 +824,125 @@ class TestSoopWorkerDispatchRouting:
         assert result is True
         mock_dispatch.assert_not_awaited()
         mock_single.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_worker_absent_falls_back_after_verified_cancellation(self):
+        """(B2) 미수락 상태로 수락 제한이 지나 취소가 확인되면 기존 녹화 경로가 정확히 1번 시작된다.
+
+        큐 등록과 수락 확인은 성공했지만 워커가 인수하지 않아(await_soop_acceptance
+        → 'cancelled' — 제한 경과 후 원자 취소 성공) 확정 취소다. 이때 위임 러너가
+        아니라 기존 streamlink 경로가 한 번만 기동되어야 한다.
+        """
+        from app.services.scheduler import trigger_recording
+
+        _cleanup()
+        mock_extractor = MagicMock()
+        mock_extractor.get_streamlink_args.return_value = []
+        mock_recorder = RecorderManager.get_instance("ch_soop_b2a")
+
+        with (
+            patch(
+                "app.services.scheduler.declare_soop_request_pending",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "app.services.scheduler.dispatch_soop_recording",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "app.services.scheduler.await_soop_acceptance",
+                new=AsyncMock(return_value="cancelled"),
+            ) as mock_acceptance,
+            patch(
+                "app.services.scheduler.resolve_display_quality",
+                new=AsyncMock(return_value="1080p"),
+            ),
+            patch("app.services.scheduler.SessionManager.start_session") as mock_session_start,
+            patch("app.services.scheduler.generate_filename", return_value="test.mp4"),
+            patch("app.services.scheduler.build_output_path", return_value="/tmp/test.mp4"),
+            patch("app.services.scheduler.StreamlinkCommandBuilder") as mock_builder_cls,
+            patch("app.services.scheduler.spawn_background_task") as mock_spawn,
+            patch.object(
+                RecorderManager, "run_delegated_recording", new=MagicMock()
+            ) as mock_delegated,
+            patch.object(RecorderManager, "start_record", new=MagicMock()) as mock_single,
+        ):
+            mock_session_start.return_value = self._mock_session()
+            mock_builder = MagicMock()
+            mock_builder.get_output_extension.return_value = ".ts"
+            mock_builder.build_command.return_value = ["streamlink", "url", "-o", "/tmp/test.mp4"]
+            mock_builder_cls.return_value = mock_builder
+
+            result = await trigger_recording(
+                "ch_soop_b2a",
+                "soop",
+                "SoopCast",
+                mock_extractor,
+                mock_recorder,
+                {"title": "Live", "stream_url": "https://play.sooplive.co.kr/ch_soop_b2a"},
+                resolution="best",
+            )
+        assert result is True
+        # 취소는 수락 확인(제한 경과 → 원자 취소)을 거쳐 확정된다
+        mock_acceptance.assert_awaited_once()
+        mock_delegated.assert_not_called()
+        # 기존 녹화 경로가 정확히 한 번 시작된다
+        mock_single.assert_called_once()
+        mock_spawn.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_uncertain_ownership_does_not_start_second_recorder(self):
+        """(B2) Redis 응답 유실로 소유권을 확정할 수 없으면 두 번째 녹화를 시작하지 않는다.
+
+        'uncertain'은 폴백 금지 신호다 — 위임 대기를 유지해 결과 회수 기회를
+        살린다. 재확인 경로(accepted → 위임, cancelled → 폴백)의 판정은
+        dispatcher 단위 테스트(test_cancel_uncertainty_rechecks_state)가 고정한다.
+        """
+        from app.services.scheduler import trigger_recording
+
+        _cleanup()
+        mock_extractor = MagicMock()
+        mock_extractor.get_streamlink_args.return_value = []
+        mock_recorder = RecorderManager.get_instance("ch_soop_b2b")
+
+        with (
+            patch(
+                "app.services.scheduler.declare_soop_request_pending",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "app.services.scheduler.dispatch_soop_recording",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "app.services.scheduler.await_soop_acceptance",
+                new=AsyncMock(return_value="uncertain"),
+            ),
+            patch("app.services.scheduler.SessionManager.start_session") as mock_session_start,
+            patch("app.services.scheduler._build_recording_cmd", new=AsyncMock()) as mock_build,
+            patch("app.services.scheduler.spawn_background_task") as mock_spawn,
+            patch.object(
+                RecorderManager, "run_delegated_recording", new=MagicMock()
+            ) as mock_delegated,
+            patch.object(RecorderManager, "start_record", new=MagicMock()) as mock_single,
+        ):
+            mock_session_start.return_value = self._mock_session()
+            result = await trigger_recording(
+                "ch_soop_b2b",
+                "soop",
+                "SoopCast",
+                mock_extractor,
+                mock_recorder,
+                {"title": "Live", "stream_url": "https://play.sooplive.co.kr/ch_soop_b2b"},
+                resolution="best",
+            )
+        assert result is True
+        # 두 번째 녹화(폴백)를 시작하지 않는다 — 커맨드 조립 자체가 없다
+        mock_build.assert_not_called()
+        mock_single.assert_not_called()
+        # 위임 대기를 유지한다
+        mock_delegated.assert_called_once()
+        mock_spawn.assert_called_once()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

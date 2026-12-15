@@ -239,6 +239,7 @@ def test_parse_request_valid_message():
         "duration_seconds": 3600.0,
         "split_size_mb": None,
         "cookies": None,
+        "recording_id": None,
     }
 
 
@@ -832,13 +833,13 @@ async def test_page_crash_and_context_close_end_session_as_error(tmp_path):
 def test_parse_request_stop_action():
     """action:"stop" 메시지 → {"action":"stop","bj_id"} 제어 지시로 파싱."""
     msg = json.dumps({"platform": "soop", "action": "stop", "id": "bj1"})
-    assert parse_request(msg) == {"action": "stop", "bj_id": "bj1"}
+    assert parse_request(msg) == {"action": "stop", "bj_id": "bj1", "recording_id": None}
 
 
 def test_parse_request_stop_bytes_input():
     """bytes 입력도 동일 파싱 (BLPOP 원본 그대로)."""
     msg = json.dumps({"platform": "soop", "action": "stop", "id": "bj1"}).encode()
-    assert parse_request(msg) == {"action": "stop", "bj_id": "bj1"}
+    assert parse_request(msg) == {"action": "stop", "bj_id": "bj1", "recording_id": None}
 
 
 def test_parse_request_stop_invalid_id_returns_none():
@@ -944,6 +945,97 @@ async def test_run_loop_stop_message_for_idle_channel_is_noop(monkeypatch):
 
     stop_called.assert_awaited_once_with("bj_idle")
     rpush.assert_not_called()
+
+
+# ── 티켓 B2 — 원자 인수 전이 성공 시에만 녹화를 시작한다 ─────────────────────
+
+
+def _fake_worker_redis(requests: list[bytes], eval_results: list[str]):
+    """BLPOP이 주어진 요청을 1건씩 내놓고 eval이 주어진 결과를 순서대로 반환하는 가짜."""
+    remaining = list(requests)
+
+    async def fake_blpop(queue, timeout=1):
+        if remaining:
+            return (queue.encode(), remaining.pop(0))
+        await asyncio.sleep(0.05)
+        return None
+
+    client = AsyncMock()
+    client.blpop.side_effect = fake_blpop
+    client.rpush = AsyncMock()
+    client.eval.side_effect = list(eval_results)
+    return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accept_outcome", ["cancelled", "missing", "error"])
+async def test_late_worker_drops_cancelled_request(accept_outcome, monkeypatch):
+    """취소되었거나 상태가 없는(인수 확인 불가 포함) 오래된 요청은 작업·파일 없이 폐기된다.
+
+    인수 전이가 'accepted'가 아니면 태스크를 만들지 않고 요청도 재삽입하지
+    않는다 — 앱이 폴백 녹화를 시작했을 수 있어 중복 녹화의 근원을 차단한다.
+    """
+    worker = SoopBrowserWorker(max_tabs=4)
+    request_json = _base_msg(id="bj_late", recording_id="rec-late").encode("utf-8")
+    client = _fake_worker_redis([request_json], [accept_outcome])
+    monkeypatch.setattr("redis.asyncio.from_url", lambda *a, **k: client)
+
+    started = AsyncMock(return_value=["soop_bj_late_part1.webm"])
+    monkeypatch.setattr(worker, "start_recording", started)
+
+    task = asyncio.get_event_loop().create_task(worker.run())
+    try:
+        for _ in range(100):  # 최대 ~5초 대기
+            if client.eval.await_count >= 1:
+                break
+            await asyncio.sleep(0.05)
+    finally:
+        worker.request_shutdown()
+        await asyncio.wait_for(task, timeout=5)
+
+    # 인수 전이를 시도했지만 실패 — 녹화 작업을 만들지 않는다
+    client.eval.assert_awaited_once()
+    started.assert_not_awaited()
+    # 폐기 경로다 — 큐 끝 재삽입도 없다
+    client.rpush.assert_not_called()
+    assert "bj_late" not in worker._active_tabs
+
+
+@pytest.mark.asyncio
+async def test_worker_accepts_only_after_atomic_transition(monkeypatch):
+    """탭 여유가 있어도 인수 전이 성공 전에는 태스크를 만들지 않고, 성공 시에만 시작한다."""
+    worker = SoopBrowserWorker(max_tabs=4)
+    request_json = _base_msg(id="bj_accept", recording_id="rec-accept").encode("utf-8")
+    client = _fake_worker_redis([request_json], ["accepted"])
+    monkeypatch.setattr("redis.asyncio.from_url", lambda *a, **k: client)
+
+    started = AsyncMock(return_value=["soop_bj_accept_part1.webm"])
+    monkeypatch.setattr(worker, "start_recording", started)
+    handle = AsyncMock(return_value=["soop_bj_accept_part1.webm"])
+    monkeypatch.setattr(worker, "_handle_request", handle)
+
+    task = asyncio.get_event_loop().create_task(worker.run())
+    try:
+        for _ in range(100):
+            if handle.await_count >= 1:
+                break
+            await asyncio.sleep(0.05)
+    finally:
+        worker.request_shutdown()
+        await asyncio.wait_for(task, timeout=5)
+
+    client.eval.assert_awaited_once()
+    handle.assert_awaited_once()
+    assert "bj_accept" in worker._active_tabs
+
+
+def test_accept_transition_targets_state_key_with_recording_id():
+    """인수 전이는 녹화 ID별 상태 키를 대상으로 한다(키 접두사 계약)."""
+    from scripts.soop_browser_worker import SOOP_STATE_KEY_PREFIX
+
+    assert SOOP_STATE_KEY_PREFIX.startswith("soop:")
+    recording_id = "abc123"
+    assert f"{SOOP_STATE_KEY_PREFIX}{recording_id}" == f"soop:request:{recording_id}"
 
 
 # ── 큐 신뢰경계 (검수 I9 — duration 무상한·output_dir 무검증) ────────────────

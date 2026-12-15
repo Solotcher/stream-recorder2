@@ -53,6 +53,25 @@ if not logger.handlers:
 REQUEST_QUEUE = "soop_recording"
 RESULT_QUEUE = "soop_recording_results"
 
+# ── 요청 상태 전이 (티켓 B2 — app/utils/soop_dispatcher.py와 공유하는 계약) ──
+# 상태 키/전이 규칙의 단일 진실은 app/utils/soop_request_state.py의 순수 함수다.
+# 워커는 앱 모듈을 임포트하지 않으므로 같은 Lua를 상수로 복제한다(기존 상수
+# 복제 규율과 동일 — 한쪽만 바꾸면 계약이 깨지므로 함께 수정한다).
+# 전이는 pending에서만 성공하고 두 전이 사이에 우선권이 없다 — Redis에서
+# 먼저 성공한 쪽(인수 또는 취소)이 이긴다.
+SOOP_STATE_KEY_PREFIX = "soop:request:"
+STATE_TRANSITION_LUA = """
+local raw = redis.call('GET', KEYS[1])
+if not raw then return 'missing' end
+local ok, state = pcall(cjson.decode, raw)
+if not ok then return 'corrupt' end
+if state['recording_id'] ~= ARGV[1] then return 'mismatch' end
+if state['status'] ~= 'pending' then return state['status'] end
+state['status'] = ARGV[2]
+redis.call('SET', KEYS[1], cjson.encode(state), 'KEEPTTL')
+return ARGV[2]
+"""
+
 # ── Chromium 실행 인자 (Ruling 6) ─────────────────────────────────────────
 # non-root(pwuser) + seccomp 커널 환경이므로 샌드박스 무력화가 필수다.
 # --disable-dev-shm-usage는 불필요: compose가 shm_size 512mb를 할당한다.
@@ -63,6 +82,12 @@ RESULT_QUEUE = "soop_recording_results"
 CHROMIUM_LAUNCH_ARGS: list[str] = [
     "--no-sandbox",
     "--autoplay-policy=no-user-gesture-required",
+    # Chrome의 Local Network Access(LNA) 검사가 ws://localhost:26737(그리드
+    # 에이전트 연동 WebSocket)을 차단한다(2026-12-11 실측:
+    # ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS). 비활성화해야 그리드 에이전트가
+    # 설치된 호스트에서 1080p/1440p 원본 시청·녹화가 가능하다. 에이전트가 없는
+    # 컨테이너에서는 플래그가 무시되고 기존 540p 동작 그대로다.
+    "--disable-features=LocalNetworkAccessChecks,LocalNetworkAccessRestrict,LocalNetworkAccess",
 ]
 
 # ── SOOP 채널 페이지 URL (Ruling 11 — app/extractors/soop.py와 동일 형식) ─
@@ -77,6 +102,30 @@ BROWSER_USER_AGENT = (
 )
 
 MB = 1024 * 1024  # 분할 크기 MB → 바이트 환산용
+
+# ── 화질 고정 JS ─────────────────────────────────────────────────────────
+# 플레이어 기본값이 "자동"(ABR)이라 헤드리스 세션에서 720p/540p를 골라 녹화
+# 화질이 떨어졌다(2026-12-11 실측: 파트1 720p → 광고 전환 후 파트2 540p).
+# 마스터 플레이리스트엔 1440p/1080p가 존재하므로 1080p 버튼을 클릭해 고정한다.
+# 버튼 셀렉터는 SOOP 플레이어 내부 구현 의존(shortcut: 클래스명 변경 시
+# 고정 실패 → auto 모드로 계속, 캡처에는 영향 없음).
+PIN_QUALITY_JS = """
+async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const button = document.querySelector('button.high_quality_8000');
+  if (!button) { return 'unavailable'; }
+  const before = document.querySelector('video')?.videoWidth ?? 0;
+  button.click();
+  const deadline = Date.now() + 6000;
+  while (Date.now() < deadline) {
+    await sleep(250);
+    const v = document.querySelector('video');
+    if (v && v.videoWidth === 1920) { break; }
+  }
+  const v = document.querySelector('video');
+  return `${v ? v.videoWidth : 0}x${v ? v.videoHeight : 0} (before ${before})`;
+}
+"""
 
 # ── 페이지 주입 JS (Ruling 5 — SOOPtalking v3.7.0 content-main.js 이식) ───
 # 파이썬이 page.evaluate로 주입한다. 원본(확장 프로그램)과의 아키텍처 차이:
@@ -789,7 +838,14 @@ def parse_request(raw: bytes | str) -> dict | None:
     # 미지원 action은 불량 메시지로 버린다 (워커 크래시 금지).
     action = message.get("action", "record")
     if action == "stop":
-        return {"action": "stop", "bj_id": bj_id.strip()}
+        stop_recording_id = message.get("recording_id")
+        if stop_recording_id is not None and not isinstance(stop_recording_id, str):
+            return None
+        return {
+            "action": "stop",
+            "bj_id": bj_id.strip(),
+            "recording_id": stop_recording_id,
+        }
     if action != "record":
         return None
 
@@ -830,12 +886,18 @@ def parse_request(raw: bytes | str) -> dict | None:
     if cookies is not None and not isinstance(cookies, list):
         return None
 
+    # 녹화 ID(옵션, 티켓 B1) — 발행 앱이 결과 소유 판별에 쓴다. 형식만 검증.
+    recording_id = message.get("recording_id")
+    if recording_id is not None and (not isinstance(recording_id, str) or not recording_id.strip()):
+        return None
+
     return {
         "bj_id": bj_id.strip(),
         "output_dir": output_dir,
         "duration_seconds": duration,
         "split_size_mb": split_size_mb,
         "cookies": cookies,
+        "recording_id": recording_id.strip() if isinstance(recording_id, str) else None,
     }
 
 
@@ -900,6 +962,7 @@ class _RecordingSession:
     split_size_mb: int
     base_name: str
     counter: ByteCounter
+    recording_id: str | None = None  # 발행 앱의 결과 소유 판별용(티켓 B1)
 
     part_number: int = 1
     parts: list[str] = field(default_factory=list)
@@ -1039,7 +1102,7 @@ class SoopBrowserWorker:
                 if request.get("action") == "stop":
                     # 정지 제어 메시지 (P2) — 중복/탭 체크보다 우선 처리한다:
                     # 녹화 중인 채널의 정지가 큐 끝 재삽입 루프로 밀리면 안 된다.
-                    await self._handle_stop_request(request["bj_id"])
+                    await self._handle_stop_request(request["bj_id"], request.get("recording_id"))
                     continue
                 bj_id = request["bj_id"]
                 if bj_id in self._active_tabs:
@@ -1054,6 +1117,17 @@ class SoopBrowserWorker:
                     await client.rpush(REQUEST_QUEUE, raw)
                     await asyncio.sleep(0.5)
                     continue
+                # 티켓 B2 — 탭 여유 확인 후 원자 인수 전이가 성공했을 때만 작업을
+                # 시작한다. 취소되었거나 상태가 없거나 확인 불가한 요청은 폐기한다 —
+                # 앱이 폴백 녹화를 시작했을 수 있어 중복 녹화를 막는 안전판이다.
+                recording_id = request.get("recording_id")
+                if recording_id:
+                    outcome = await self._try_accept_request(client, bj_id, recording_id)
+                    if outcome != "accepted":
+                        logger.warning(
+                            f"[{bj_id}] 인수 전이 실패({outcome}) — 요청 폐기(작업/파일 생성 없음)"
+                        )
+                        continue
                 # 동기적으로 탭 점유 표시 — 태스크 스폰 전에 중복/초과 판정이
                 # 일관되게 이루어져야 한다(비동기 스폰 경로 제거).
                 self._active_tabs.add(bj_id)
@@ -1072,9 +1146,33 @@ class SoopBrowserWorker:
                 with contextlib.suppress(Exception):
                     await client.aclose()
 
+    async def _try_accept_request(self, client: Any, bj_id: str, recording_id: str) -> str:
+        """pending → accepted 원자 전이 — 'accepted'일 때만 녹화를 시작한다.
+
+        반환값: 'accepted'(성공) / 'cancelled'(앱이 취소한 요청) / 'missing'·
+        'corrupt'·'mismatch'(상태 없음·불량 — 오래된 요청) / 'error'(Redis 오류).
+        accepted 외 전부 폐기 대상이다. 녹화 ID가 있는 요청에만 호출한다(구형
+        메시지는 상태 키가 없어 기존 동작을 유지한다 — 티켓 B1 호환).
+        """
+        try:
+            result = await client.eval(
+                STATE_TRANSITION_LUA,
+                1,
+                f"{SOOP_STATE_KEY_PREFIX}{recording_id}",
+                recording_id,
+                "accepted",
+            )
+            # 실 Redis 클라이언트(decode_responses=False)는 bytes로 돌려준다 —
+            # b'accepted'를 그대로 비교하면 유효 요청이 폐기되므로 정규화한다.
+            return result.decode("utf-8") if isinstance(result, bytes) else result
+        except Exception as exc:
+            logger.error(f"[{bj_id}] 인수 전이 Redis 오류 — 요청 폐기: {exc}")
+            return "error"
+
     async def _handle_request(self, client: Any, request: dict) -> None:
         """요청 1건 처리 — 녹화 수행 + 결과 큐 발행(오류도 결과로 통지)."""
         bj_id = request["bj_id"]
+        recording_id = request.get("recording_id")
         try:
             parts = await self.start_recording(
                 bj_id=bj_id,
@@ -1082,19 +1180,41 @@ class SoopBrowserWorker:
                 duration_seconds=request["duration_seconds"],
                 split_size_mb=request.get("split_size_mb"),
                 cookies=request.get("cookies"),
+                recording_id=recording_id,
             )
             # 완료 통지 (Ruling 3) — 앱은 parts 경로에서 base를 파생한다
-            await self._publish(client, {"status": "completed", "bj_id": bj_id, "parts": parts})
+            await self._publish(
+                client,
+                {
+                    "status": "completed",
+                    "bj_id": bj_id,
+                    "parts": parts,
+                    **({"recording_id": recording_id} if recording_id else {}),
+                },
+            )
             logger.info(f"[{bj_id}] 녹화 완료 — 파트 {len(parts)}개")
         except RecordingTimeoutError as exc:
             # 60초 무응답 — 앱이 회복 가능한 표준 오류 통지 (Ruling 9)
             logger.error(f"[{bj_id}] 응답 타임아웃: {exc}")
-            await self._publish(client, {"status": "error", "bj_id": bj_id, "reason": "timeout"})
+            await self._publish(
+                client,
+                {
+                    "status": "error",
+                    "bj_id": bj_id,
+                    "reason": "timeout",
+                    **({"recording_id": recording_id} if recording_id else {}),
+                },
+            )
         except Exception as exc:
             logger.error(f"[{bj_id}] 녹화 실패: {exc}")
             await self._publish(
                 client,
-                {"status": "error", "bj_id": bj_id, "reason": str(exc)[:200]},
+                {
+                    "status": "error",
+                    "bj_id": bj_id,
+                    "reason": str(exc)[:200],
+                    **({"recording_id": recording_id} if recording_id else {}),
+                },
             )
         finally:
             self._active_tabs.discard(bj_id)
@@ -1115,6 +1235,7 @@ class SoopBrowserWorker:
         duration_seconds: float,
         split_size_mb: int | None = None,
         cookies: list[dict] | None = None,
+        recording_id: str | None = None,
     ) -> list[str]:
         """단일 채널 녹화 세션 수행 — 완료된 WebM 파트 경로 목록을 반환한다.
 
@@ -1131,6 +1252,7 @@ class SoopBrowserWorker:
             split_size_mb=split_mb,
             base_name=build_part_base_name(bj_id),
             counter=ByteCounter(mb_to_bytes(split_mb)),
+            recording_id=recording_id,
         )
         os.makedirs(session.output_dir, exist_ok=True)
         self._sessions[bj_id] = session
@@ -1186,12 +1308,26 @@ class SoopBrowserWorker:
             self._sessions.pop(bj_id, None)
             self._completed_parts.pop(bj_id, None)
 
+    async def _pin_stream_quality(self, page: Any, bj_id: str) -> None:
+        """플레이어 화질을 1080p로 고정 — ABR 자동 선택에 의한 저화질 녹화 방지.
+
+        캡처 캔버스가 video.videoWidth를 따르므로 캡처 JS 주입 전에 실행해
+        1080p 전환이 캔버스 설정보다 먼저 끝나도록 한다. 실패해도 녹화는
+        계속해야 하므로 예외를 올리지 않는다.
+        """
+        try:
+            result = await page.evaluate(PIN_QUALITY_JS)
+            logger.info(f"[{bj_id}] 화질 고정 결과: {result}")
+        except Exception as exc:  # 셀렉터 변경 등 — auto 모드로 계속
+            logger.warning(f"[{bj_id}] 화질 고정 실패(자동 모드로 계속): {exc}")
+
     async def _open_channel_and_start(self, page: Any, session: _RecordingSession) -> None:
         """방송 페이지 오픈 → 캡처 JS 주입 → 첫 파트 녹화 개시."""
         url = SOOP_CHANNEL_URL.format(session.bj_id)
         timeout_ms = self.RESPONSE_TIMEOUT_SECONDS * 1000
         await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
         await page.wait_for_selector("video", timeout=timeout_ms)
+        await self._pin_stream_quality(page, session.bj_id)
         await page.evaluate(CAPTURE_JS)
         await self._begin_part(session, _JS_START, propagate=True)
 
@@ -1510,12 +1646,26 @@ class SoopBrowserWorker:
 
     # ── 수동 정지 (Ruling 9 — stop_recording 종료 조건) ────────────────
 
-    async def _handle_stop_request(self, bj_id: str) -> None:
+    async def _handle_stop_request(self, bj_id: str, recording_id: str | None = None) -> None:
         """정지 제어 메시지 처리 (P2) — 녹화 세션에 마감 요청.
 
-        stop_recording은 세션 태스크가 파트 마감·결과 발행까지 수행하게
-        한다(비파괴). 녹화 중이 아니면 False를 반환 — 로그만 남기고 계속 순환.
+        recording_id가 주어지고 활성 세션이 ID를 갖는 경우(티켓 B1), 둘이
+        다르면 무시한다 — 이전 녹화의 늦은 정지가 새 녹화를 끄는 사고를
+        차단한다. 세션이 없거나 ID가 없는 구형 요청은 기존 동작을 유지한다
+        (stop_recording의 False 반환 로그 후 계속 순환).
         """
+        session = self._sessions.get(bj_id)
+        if (
+            session is not None
+            and session.recording_id
+            and recording_id
+            and session.recording_id != recording_id
+        ):
+            logger.info(
+                f"[{bj_id}] 정지 요청 녹화 ID 불일치"
+                f"(요청={recording_id}, 활성={session.recording_id}) — 무시"
+            )
+            return
         handled = await self.stop_recording(bj_id)
         if not handled:
             logger.info(f"[{bj_id}] 녹화 중 아님 — 정지 요청 무시")
