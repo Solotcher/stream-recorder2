@@ -238,6 +238,26 @@ class TestReadinessEndpoint:
         assert resp.status_code == 200
         assert resp.json()["status"] == "healthy"
 
+    def test_readiness_reachable_without_api_key_for_docker_healthcheck(self, client, monkeypatch):
+        """Docker HEALTHCHECK는 키를 실을 수 없다 — 키 설정 환경에서도 무인증 접근을 허용한다.
+
+        2026-12-15 배포 실측: API_KEY가 설정된 운영에서 /api/health/ready가
+        401로 막혀 컨테이너가 unhealthy가 됐다. 준비성 엔드포인트는 상태만
+        반환하므로 대시보드 /api/health와 같은 공개 경계여야 한다.
+        """
+        monkeypatch.setattr("app.core.config.settings.API_KEY", "prod-key-123")
+
+        async def ok_probe():
+            return {
+                "status": "healthy",
+                "components": {"redis": {"status": "ok"}},
+            }
+
+        monkeypatch.setattr("app.api.health.check_system_health", ok_probe)
+        resp = client.get("/api/health/ready")  # X-API-Key 헤더 없음
+        assert resp.status_code == 200, resp.json()
+        assert resp.json()["status"] == "healthy"
+
     def test_readiness_returns_503_when_unhealthy(self, client, monkeypatch):
         async def bad_probe():
             return {
@@ -265,7 +285,6 @@ class TestReadinessEndpoint:
         assert "DB connection failed" not in resp.text
 
     def test_readiness_not_cached(self, client, monkeypatch):
-        import app.api.health as health_mod
 
         states = iter(
             [
@@ -283,6 +302,7 @@ class TestReadinessEndpoint:
 
     def test_dashboard_health_body_unchanged(self, client, monkeypatch):
         """정보용 /api/health는 준비 상태 도입 전 계약을 그대로 유지한다."""
+
         async def bad_probe():
             raise RuntimeError("probe failed")
 

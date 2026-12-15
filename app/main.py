@@ -138,7 +138,7 @@ async def _lifespan_shutdown(app: FastAPI):
 
 # 데이터 엔드포인트가 아닌 공개 경로 (ADR-006 참조)
 # 정적 셸과 브라우저 자동 요청(/favicon.ico)은 키 없이 공개 — 401 노이즈 방지(deferred #20)
-_PUBLIC_PATHS = frozenset({"/", "/api/health", "/favicon.ico"})
+_PUBLIC_PATHS = frozenset({"/", "/api/health", "/api/health/ready", "/favicon.ico"})
 
 
 async def _api_key_auth(request: Request, call_next):
