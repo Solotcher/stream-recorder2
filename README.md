@@ -139,7 +139,10 @@ powershell -File scripts\check_and_record.ps1 -Platform tiktok -User @streamer -
 2. "API Key를 입력하세요" 프롬프트에 키 붙여넣기
 3. 이후 브라우저에 자동 저장 (재입력 불필요)
 
-`API_KEY`가 비어 있으면 인증 없이 바로 사용할 수 있습니다 (개발 모드).
+`API_KEY`가 비어 있으면 앱이 기동을 거부합니다(`config_validator` 검증).
+첫 기동 전 반드시 `data/.env`에 `API_KEY`를 설정하세요. 예시:
+`API_KEY=change-me-to-a-long-random-string` (실제 사용 값 아님 — 긴 무작위
+문자열로 교체). 예시 값을 그대로 쓰지 마세요.
 
 ### 주요 기능
 
@@ -194,7 +197,7 @@ docker compose up -d --build recovery_worker
 
 | 변수 | 기본값 | 설명 |
 |------|--------|------|
-| `API_KEY` | (빈 값) | API 인증 키. 비어 있으면 인증 비활성화 |
+| `API_KEY` | (필수) | API 인증 키. 빈 값이면 앱 기동 실패 — 첫 기동 전 설정 |
 | `TELEGRAM_BOT_TOKEN` | (빈 값) | 텔레그램 봇 토큰 (녹화 시작/종료 알림) |
 | `TELEGRAM_CHAT_ID` | (빈 값) | 텔레그램 채팅 ID |
 | `OUTPUT_DIR` | `./output` | 녹화 파일 저장 경로 |
@@ -414,7 +417,7 @@ SQLite는 backup API로 일관성 있게 스냅샷되며, 런타임 상태(lock/
 
 배포 전 반드시 확인:
 
-- [ ] `API_KEY` 설정 (비어 있으면 인증 없음 = 개발 모드)
+- [ ] `API_KEY` 설정 (빈 값이면 앱 기동 실패 — 배포 전 필수)
 - [ ] `ALLOWED_ORIGINS` 명시적 설정 (기본: 동일출처만)
 - [ ] Redis 내부망만 노출 (compose는 기본 6379 비게시)
 - [ ] 시크릿 암호화 (`enc:` 접두사 확인)

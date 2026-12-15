@@ -196,6 +196,102 @@ class TestSystemHealthEndpoint:
             assert "timestamp" in data
 
 
+class TestReadinessEndpoint:
+    """GET /api/health/ready — Docker HEALTHCHECK용 배포 준비 상태 (티켓 A2).
+
+    대시보드 /api/health는 정보용 200을 유지하고, 준비 실패 시 503을
+    반환해 curl -f 헬스체크가 장애를 정상으로 판정하지 않게 한다.
+    """
+
+    @pytest.fixture(autouse=True)
+    def disable_api_key(self):
+        with patch("app.core.config.settings.API_KEY", ""):
+            yield
+
+    @pytest.fixture(autouse=True)
+    def _reset_health_cache(self):
+        import app.api.health as health_mod
+
+        health_mod._health_cache = None
+        health_mod._health_cached_at = 0.0
+        yield
+        health_mod._health_cache = None
+        health_mod._health_cached_at = 0.0
+
+    @pytest.fixture
+    def client(self):
+        from fastapi.testclient import TestClient
+
+        from app.main import app
+
+        return TestClient(app)
+
+    def test_readiness_returns_200_when_healthy(self, client, monkeypatch):
+        async def ok_probe():
+            return {
+                "status": "healthy",
+                "components": {"redis": {"status": "ok"}},
+            }
+
+        monkeypatch.setattr("app.api.health.check_system_health", ok_probe)
+        resp = client.get("/api/health/ready")
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "healthy"
+
+    def test_readiness_returns_503_when_unhealthy(self, client, monkeypatch):
+        async def bad_probe():
+            return {
+                "status": "unhealthy",
+                "components": {"redis": {"status": "error", "error": "down"}},
+            }
+
+        monkeypatch.setattr("app.api.health.check_system_health", bad_probe)
+        resp = client.get("/api/health/ready")
+        assert resp.status_code == 503
+        data = resp.json()
+        assert data["status"] == "unhealthy"
+        # 예외 원문은 노출하지 않는다 — 상태 필드만 유지
+        assert "error" not in data
+
+    def test_readiness_returns_503_when_probe_raises(self, client, monkeypatch):
+        async def failing_probe():
+            raise RuntimeError("DB connection failed")
+
+        monkeypatch.setattr("app.api.health.check_system_health", failing_probe)
+        resp = client.get("/api/health/ready")
+        assert resp.status_code == 503
+        data = resp.json()
+        assert data["status"] == "unhealthy"
+        assert "DB connection failed" not in resp.text
+
+    def test_readiness_not_cached(self, client, monkeypatch):
+        import app.api.health as health_mod
+
+        states = iter(
+            [
+                {"status": "unhealthy", "components": {"redis": {"status": "error"}}},
+                {"status": "healthy", "components": {"redis": {"status": "ok"}}},
+            ]
+        )
+
+        async def flip_probe():
+            return next(states)
+
+        monkeypatch.setattr("app.api.health.check_system_health", flip_probe)
+        assert client.get("/api/health/ready").status_code == 503
+        assert client.get("/api/health/ready").status_code == 200
+
+    def test_dashboard_health_body_unchanged(self, client, monkeypatch):
+        """정보용 /api/health는 준비 상태 도입 전 계약을 그대로 유지한다."""
+        async def bad_probe():
+            raise RuntimeError("probe failed")
+
+        monkeypatch.setattr("app.api.health.check_system_health", bad_probe)
+        resp = client.get("/api/health")
+        assert resp.status_code == 200  # 대시보드는 200 본문으로 상태 전달
+        assert resp.json()["status"] == "unhealthy"
+
+
 class TestSystemMetricsEndpoint:
     """health.py의 GET /api/api/metrics"""
 

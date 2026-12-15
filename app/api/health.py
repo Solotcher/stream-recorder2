@@ -6,6 +6,7 @@ from datetime import datetime
 from time import monotonic as _monotonic
 
 from fastapi import APIRouter
+from fastapi.responses import JSONResponse
 
 from app.core.config import settings
 from app.core.logger import logger
@@ -50,6 +51,35 @@ def _error_health_response(error: str) -> dict:
         "timestamp": datetime.utcnow().isoformat(),
         "error": error,
     }
+
+
+@router.get("/health/ready")
+async def health_ready():
+    """Docker HEALTHCHECK용 배포 준비 상태 — 준비 실패 시 503 (티켓 A2).
+
+    대시보드 /api/health는 정보용 200 본문을 유지한다(계약 변경 없음).
+    여기서는 판정만 하고 예외 원문은 노출하지 않는다. 응답을 캐시하지
+    않는다 — 컨테이너 복구가 다음 probe로 즉시 반영되어야 한다.
+    """
+    try:
+        health = await check_system_health()
+    except Exception as exc:
+        logger.error(f"Readiness check failed: {exc}")
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unhealthy", "timestamp": datetime.utcnow().isoformat()},
+        )
+
+    overall = health.get("status", "unhealthy")
+    if overall != "healthy":
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": overall,
+                "timestamp": datetime.utcnow().isoformat(),
+            },
+        )
+    return {"status": overall, "timestamp": datetime.utcnow().isoformat()}
 
 
 def _add_websocket_status(health: dict) -> None:
