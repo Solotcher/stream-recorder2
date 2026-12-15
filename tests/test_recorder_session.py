@@ -409,3 +409,207 @@ class TestRecorderStartStop:
             r._handle_record_error("test_ch", ValueError("test error"))
         # 에러 알림은 백그라운드 태스크로 위임된다
         mock_spawn.assert_called_once()
+
+
+# ── 티켓 C — 완료 기록 회수(타임아웃·재시작) 계약 ────────────────────────────
+
+
+def _write_done_record(out_dir: str, recording_id: str, bj_id: str, parts: list[str]) -> str:
+    """테스트용 완료 기록 저장 — 워커의 실제 저장 함수를 사용한다."""
+    from scripts.soop_browser_worker import write_done_record
+
+    path = write_done_record(out_dir, recording_id, bj_id, parts)
+    assert path is not None
+    return path
+
+
+class TestDoneRecordLoader:
+    def test_recovery_rejects_other_request_or_outside_output(self, tmp_path):
+        """다른 녹화 ID의 기록과 출력 경계 밖 파트를 담은 기록은 회수를 거부한다."""
+        from app.services.recorder import load_done_record
+
+        out_dir = str(tmp_path)
+        own_parts = [os.path.join(out_dir, "soop_bj_a_20260101_000000_part1.webm")]
+        _write_done_record(out_dir, "rec-mine", "bj_a", own_parts)
+
+        assert load_done_record(out_dir, "rec-mine") is not None
+        # 다른 녹화 ID 파일은 rec-mine 조회로 회수되지 않는다(파일 경로가 ID별)
+        _write_done_record(out_dir, "rec-other", "bj_a", own_parts)
+        assert load_done_record(out_dir, "rec-missing") is None
+
+        # 경계 밖 파트 — parts가 출력 디렉터리 밖을 가리키면 거부
+        outside = os.path.join(os.path.dirname(out_dir), "outside.webm")
+        _write_done_record(out_dir, "rec-out", "bj_a", [outside])
+        assert load_done_record(out_dir, "rec-out") is None
+
+    def test_recovery_accepts_matching_record_inside_output(self, tmp_path):
+        """녹화 ID가 일치하고 parts가 출력 안이면 기록을 회수한다."""
+        from app.services.recorder import load_done_record
+
+        out_dir = str(tmp_path)
+        parts = [os.path.join(out_dir, "soop_bj_a_20260101_000000_part1.webm")]
+        _write_done_record(out_dir, "rec-ok", "bj_a", parts)
+        record = load_done_record(out_dir, "rec-ok")
+        assert record is not None
+        assert record["parts"] == parts
+        assert record["bj_id"] == "bj_a"
+
+
+class TestRecoveryHandler:
+    @staticmethod
+    def _make_recorder(bj_id: str = "bj_rec") -> RecorderManager:
+        _cleanup()
+        rec = RecorderManager.get_instance(bj_id)
+        rec.session_platform = "soop"
+        rec.session_channel_name = "BJ"
+        return rec
+
+    @pytest.mark.asyncio
+    async def test_recovery_keeps_source_on_conversion_failure(self, tmp_path, monkeypatch):
+        """변환 실패 시 원본 파트와 완료 기록을 남긴다(재회수 근거 보존)."""
+        from scripts.soop_browser_worker import build_done_record_path
+
+        out_root = str(tmp_path)
+        out_dir = os.path.join(out_root, "BJ")
+        os.makedirs(out_dir, exist_ok=True)
+        part = os.path.join(out_dir, "soop_bj_rec_20260101_000000_part1.webm")
+        with open(part, "wb") as f:
+            f.write(b"webm-bytes")
+        recording_id = "rec-fail"
+        _write_done_record(out_dir, recording_id, "bj_rec", [part])
+        rec = self._make_recorder()
+        rec.session_recording_id = recording_id
+
+        with (
+            patch("app.services.recorder.settings.OUTPUT_DIR", out_root),
+            patch("app.services.recorder.convert_webm_to_mp4", return_value=None),
+            patch("app.services.recorder.send_error_alert", new=AsyncMock()) as mock_alert,
+            patch("app.services.recorder.send_telegram_message", new=AsyncMock()),
+        ):
+            await rec._recover_soop_parts_from_record("bj_rec", "BJ")
+
+        # 원본과 완료 기록이 남는다
+        assert os.path.exists(part), "변환 실패 시 원본을 남긴다"
+        assert os.path.exists(build_done_record_path(out_dir, recording_id))
+        mock_alert.assert_awaited()  # 회수했지만 후처리 실패는 기존 알림 경로를 쓴다
+
+    @pytest.mark.asyncio
+    async def test_recovery_retry_does_not_replace_existing_output(self, tmp_path, monkeypatch):
+        """재회수 시 이미 끝난 파트를 재처리하거나 기존 결과물을 덮어쓰지 않는다."""
+        from scripts.soop_browser_worker import build_done_record_path
+
+        out_root = str(tmp_path)
+        out_dir = os.path.join(out_root, "BJ")
+        os.makedirs(out_dir, exist_ok=True)
+        base = os.path.join(out_dir, "soop_bj_rec_20260101_000000")
+        part1, part2 = base + "_part1.webm", base + "_part2.webm"
+        mp4_1 = base + "_part1.mp4"
+        with open(part2, "wb") as f:
+            f.write(b"webm-2")
+        with open(mp4_1, "wb") as f:
+            f.write(b"already-converted")
+        recording_id = "rec-retry"
+        _write_done_record(out_dir, recording_id, "bj_rec", [part1, part2])
+        rec = self._make_recorder()
+        rec.session_recording_id = recording_id
+
+        converted_calls: list[str] = []
+
+        def fake_convert(src):
+            # 실 convert_webm_to_mp4처럼 동기 함수여야 하고 성공 시 원본을 제거한다 —
+            # to_thread로 실행되며 잔여 webm 가드와 같은 계약을 흉내 낸다
+            converted_calls.append(src)
+            dst = os.path.splitext(src)[0] + ".mp4"
+            with open(dst, "wb") as f:
+                f.write(b"converted-" + os.path.basename(src).encode())
+            os.remove(src)
+            return dst
+
+        with (
+            patch("app.services.recorder.settings.OUTPUT_DIR", out_root),
+            patch("app.services.recorder.convert_webm_to_mp4", new=fake_convert),
+            patch("app.services.recorder.process_soop_concat", new=AsyncMock()) as mock_merge,
+            patch("app.services.recorder.should_auto_merge", return_value=True),
+            patch("app.services.recorder.send_telegram_message", new=AsyncMock()),
+        ):
+            await rec._recover_soop_parts_from_record("bj_rec", "BJ")
+
+        # 이미 끝난 파트1은 재처리되지 않는다 — 기존 결과물 보존
+        assert converted_calls == [part2], "변환 완료된 파트는 재처리하지 않는다"
+        with open(mp4_1, "rb") as f:
+            assert f.read() == b"already-converted", "기존 결과물을 덮어쓰지 않는다"
+        # 전 파트가 모이면 같은 병합 경로로 마무리한다
+        mock_merge.assert_awaited_once()
+        # 성공 처리됐으므로 완료 기록은 정리된다
+        assert not os.path.exists(build_done_record_path(out_dir, recording_id))
+
+
+class TestRecoveryWiring:
+    @pytest.mark.asyncio
+    async def test_timeout_recovers_matching_done_record(self, tmp_path, monkeypatch):
+        """대기 시간 초과 시 일치하는 완료 기록만 회수해 같은 후처리 경로로 넘긴다."""
+        _cleanup()
+        out_root = os.path.join(str(tmp_path), "output")
+        channel_dir = os.path.join(out_root, "BJ")
+        os.makedirs(channel_dir, exist_ok=True)
+        part = os.path.join(channel_dir, "soop_bj_to_20260101_000000_part1.webm")
+        recording_id = "rec-timeout"
+        _write_done_record(channel_dir, recording_id, "bj_to", [part])
+        rec = RecorderManager.get_instance("bj_to")
+        rec.session_platform = "soop"
+        rec.session_recording_id = recording_id
+        rec.is_recording = True
+
+        handled: list[tuple] = []
+
+        async def fake_handle(bj_id, channel_name, parts, recording_id=None):
+            handled.append((bj_id, parts, recording_id))
+
+        with (
+            patch("app.services.recorder.settings.OUTPUT_DIR", out_root),
+            patch(
+                "app.services.recorder.await_soop_completion",
+                new=AsyncMock(return_value=None),  # 결과 큐 유실 — 타임아웃
+            ),
+            # AsyncMock은 클래스 속성 패치 시 바인딩되지 않아 self가 섞이지 않는다
+            patch.object(
+                RecorderManager, "_handle_soop_parts", new=AsyncMock(side_effect=fake_handle)
+            ),
+            patch.object(RecorderManager, "_finalize_recording", new=AsyncMock()),
+            patch("app.services.recorder.send_error_alert", new=AsyncMock()) as mock_alert,
+        ):
+            await rec.run_delegated_recording("bj_to", "BJ", 60.0, flag_pre_acquired=True)
+
+        # 기록 회수로 후처리가 진행됐고 오류 알림은 나지 않았다
+        assert handled == [("bj_to", [part], recording_id)]
+        mock_alert.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_restore_recovers_pending_done_records(self, tmp_path, monkeypatch):
+        """앱 재시작 후 미처리 완료 기록을 같은 처리기 경로로 회수한다."""
+        _cleanup()
+        out_root = os.path.join(str(tmp_path), "output")
+        channel_dir = os.path.join(out_root, "BJ")
+        os.makedirs(channel_dir, exist_ok=True)
+        part = os.path.join(channel_dir, "soop_bj_rs_20260101_000000_part1.webm")
+        _write_done_record(channel_dir, "rec-restart", "bj_rs", [part])
+
+        spawned: list[object] = []
+        monkeypatch.setattr(
+            "app.services.recorder.spawn_background_task",
+            lambda coro, **kwargs: spawned.append(coro),
+        )
+        with (
+            patch("app.services.recorder.settings.OUTPUT_DIR", out_root),
+            patch("app.utils.process_state.cleanup_and_get_active_processes", return_value={}),
+            patch.object(RecorderManager, "_handle_soop_parts", new=AsyncMock()) as mock_handle,
+        ):
+            RecorderManager.restore_active_processes()
+            assert len(spawned) == 1, "재시작 회수 태스크가 백그라운드로 기동된다"
+            await spawned[0]
+
+        mock_handle.assert_awaited_once()
+        args = mock_handle.await_args
+        assert args.args[0] == "bj_rs"
+        assert args.args[2] == [part]
+        assert args.kwargs.get("recording_id") == "rec-restart"

@@ -1038,6 +1038,91 @@ def test_accept_transition_targets_state_key_with_recording_id():
     assert f"{SOOP_STATE_KEY_PREFIX}{recording_id}" == f"soop:request:{recording_id}"
 
 
+# ── 티켓 C — Redis 유실 대비 완료 기록(요청별 원자 저장) ─────────────────────
+
+
+@pytest.mark.asyncio
+async def test_publish_failure_preserves_finalized_parts_for_recovery(tmp_path, monkeypatch):
+    """Redis 발행 실패 후에도 완료 기록이 공유 출력 아래 남아 회수 근거가 된다.
+
+    완료 기록은 발행보다 먼저 임시 파일로 쓰고 같은 디렉터리에서 원자 교체한다
+    — 발행이 유실돼도 앱이 대기 시간 초과 후 기록만으로 후처리를 회수한다.
+    """
+    from scripts.soop_browser_worker import build_done_record_path
+
+    worker = SoopBrowserWorker(max_tabs=4)
+    out_dir = str(tmp_path)
+    recording_id = "rec-c1"
+    parts = [os.path.join(out_dir, "soop_bj_c_20260101_000000_part1.webm")]
+    monkeypatch.setattr(worker, "start_recording", AsyncMock(return_value=parts))
+    client = AsyncMock()
+    client.rpush = AsyncMock(side_effect=ConnectionError("redis down"))
+
+    await worker._handle_request(
+        client,
+        {
+            "bj_id": "bj_c",
+            "output_dir": out_dir,
+            "duration_seconds": 60,
+            "recording_id": recording_id,
+        },
+    )
+
+    record_path = build_done_record_path(out_dir, recording_id)
+    assert os.path.exists(record_path), "발행 실패 시에도 완료 기록이 남아야 한다"
+    with open(record_path, encoding="utf-8") as f:
+        record = json.load(f)
+    assert record["recording_id"] == recording_id
+    assert record["bj_id"] == "bj_c"
+    assert record["parts"] == parts
+    # 임시 파일이 남아 있으면 원자 교체가 아니었다
+    assert not os.path.exists(record_path + ".tmp")
+
+
+@pytest.mark.asyncio
+async def test_done_record_written_before_publish(tmp_path, monkeypatch):
+    """완료 기록은 결과 발행보다 먼저 기록된다(계약 순서 — 기록 선내구성)."""
+    from scripts.soop_browser_worker import build_done_record_path
+
+    worker = SoopBrowserWorker(max_tabs=4)
+    out_dir = str(tmp_path)
+    recording_id = "rec-c2"
+    parts = [os.path.join(out_dir, "soop_bj_c_20260101_000000_part1.webm")]
+    monkeypatch.setattr(worker, "start_recording", AsyncMock(return_value=parts))
+    client = AsyncMock()
+    client.rpush = AsyncMock(return_value=1)
+    order: list[str] = []
+    real_rpush = client.rpush.side_effect
+
+    async def tracking_rpush(*args, **kwargs):
+        order.append("publish")
+        return await real_rpush(*args, **kwargs)
+
+    client.rpush = AsyncMock(side_effect=tracking_rpush)
+    real_write = None
+    import scripts.soop_browser_worker as worker_module
+
+    real_write = worker_module.write_done_record
+
+    def tracking_write(*args, **kwargs):
+        order.append("record")
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(worker_module, "write_done_record", tracking_write)
+
+    await worker._handle_request(
+        client,
+        {
+            "bj_id": "bj_c",
+            "output_dir": out_dir,
+            "duration_seconds": 60,
+            "recording_id": recording_id,
+        },
+    )
+    assert os.path.exists(build_done_record_path(out_dir, recording_id))
+    assert order == ["record", "publish"], "기록이 발행보다 먼저여야 한다"
+
+
 # ── 큐 신뢰경계 (검수 I9 — duration 무상한·output_dir 무검증) ────────────────
 
 

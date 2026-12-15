@@ -72,6 +72,41 @@ redis.call('SET', KEYS[1], cjson.encode(state), 'KEEPTTL')
 return ARGV[2]
 """
 
+# ── 완료 기록 (티켓 C — Redis 완료 통지 유실 대비 디스크 근거) ────────────────
+# 녹화 마감 시 공유 출력 아래 요청별 기록을 임시 파일로 쓰고 같은 디렉터리에서
+# 원자 교체한 뒤 결과를 발행한다. 발행이 유실돼도 앱이 기록만으로 후처리를
+# 회수한다. 접두사가 `_part` glob과 겹치지 않도록 숨김파일 형태를 쓴다.
+DONE_RECORD_PREFIX = ".soop_done_"
+
+
+def build_done_record_path(output_dir: str, recording_id: str) -> str:
+    """요청별 완료 기록 경로 — 파일명 추측 없이 녹화 ID로 직접 특정한다."""
+    return os.path.join(output_dir, f"{DONE_RECORD_PREFIX}{recording_id}.json")
+
+
+def write_done_record(
+    output_dir: str, recording_id: str, bj_id: str, parts: list[str]
+) -> str | None:
+    """완료 기록을 임시 파일에 쓰고 같은 디렉터리에서 원자 교체한다.
+
+    담는 것은 요청 ID·채널 ID·정상 마감된 파트 목록뿐이다. 기록 실패는
+    결과 발행을 막지 않는다 — None 반환(경로 없음)과 오류 로그만 남긴다.
+    """
+    record = {"recording_id": recording_id, "bj_id": bj_id, "parts": list(parts)}
+    path = build_done_record_path(output_dir, recording_id)
+    tmp_path = path + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(record, f, ensure_ascii=False)
+        os.replace(tmp_path, path)
+        return path
+    except OSError as exc:
+        logger.error(f"[{bj_id}] 완료 기록 저장 실패({path}): {exc}")
+        with contextlib.suppress(OSError):
+            os.remove(tmp_path)
+        return None
+
+
 # ── Chromium 실행 인자 (Ruling 6) ─────────────────────────────────────────
 # non-root(pwuser) + seccomp 커널 환경이므로 샌드박스 무력화가 필수다.
 # --disable-dev-shm-usage는 불필요: compose가 shm_size 512mb를 할당한다.
@@ -1182,6 +1217,10 @@ class SoopBrowserWorker:
                 cookies=request.get("cookies"),
                 recording_id=recording_id,
             )
+            # 티켓 C — 발행 유실 대비 완료 기록을 먼저 원자 저장한다.
+            # 큐 등록과 달리 디스크 기록은 앱 재시작 후에도 남는 회수 근거다.
+            if recording_id and parts:
+                write_done_record(request["output_dir"], recording_id, bj_id, parts)
             # 완료 통지 (Ruling 3) — 앱은 parts 경로에서 base를 파생한다
             await self._publish(
                 client,
