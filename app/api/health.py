@@ -71,7 +71,7 @@ async def health_ready():
         )
 
     overall = health.get("status", "unhealthy")
-    if overall != "healthy":
+    if _readiness_blocked(health):
         return JSONResponse(
             status_code=503,
             content={
@@ -80,6 +80,25 @@ async def health_ready():
             },
         )
     return {"status": overall, "timestamp": datetime.utcnow().isoformat()}
+
+
+# 전체 라벨(worst wins)로는 원인을 알 수 없다 — redis 오류도 "degraded"가
+# 나온다. 준비성은 구성요소별 실패로 판정한다 (2026-12-15 배포 실측):
+# 디스크 warning(80~95%)은 녹화 서버의 정상 상태이므로 준비성을 유지하고,
+# 필수 구성요소(redis/celery) 실패와 디스크 critical만 실패로 본다.
+_FAILURE_STATUSES = frozenset({"error", "critical", "unhealthy"})
+_REQUIRED_COMPONENTS = ("redis", "celery")
+
+
+def _readiness_blocked(health: dict) -> bool:
+    """필수 구성요소 실패 또는 디스크 critical 시에만 준비성 실패로 본다."""
+    if health.get("status") == "unhealthy":
+        return True
+    components = health.get("components", {})
+    for name in _REQUIRED_COMPONENTS:
+        if components.get(name, {}).get("status") in _FAILURE_STATUSES:
+            return True
+    return components.get("disk", {}).get("status") == "critical"
 
 
 def _add_websocket_status(health: dict) -> None:

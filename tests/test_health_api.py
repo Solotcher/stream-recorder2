@@ -273,6 +273,63 @@ class TestReadinessEndpoint:
         # 예외 원문은 노출하지 않는다 — 상태 필드만 유지
         assert "error" not in data
 
+    def test_readiness_disk_warning_stays_ready(self, client, monkeypatch):
+        """디스크 warning(80~95%)은 녹화 서버의 정상 상태 — 준비성을 유지한다.
+
+        2026-12-15 배포 실측: 디스크 92%가 전체를 degraded로 만들어 503 →
+        Docker 헬스체크 영구 실패. 필수 구성요소(redis/celery)가 살아 있으면
+        degraded여도 준비됐다로 본다.
+        """
+
+        async def degraded_probe():
+            return {
+                "status": "degraded",
+                "components": {
+                    "redis": {"status": "ok"},
+                    "celery": {"status": "ok"},
+                    "disk": {"status": "warning", "percent_used": 92.47},
+                },
+            }
+
+        monkeypatch.setattr("app.api.health.check_system_health", degraded_probe)
+        resp = client.get("/api/health/ready")
+        assert resp.status_code == 200, resp.json()
+
+    def test_readiness_blocks_required_component_error_despite_degraded(self, client, monkeypatch):
+        """필수 구성요소(redis/celery) 오류는 전체가 degraded여도 503이다."""
+
+        async def redis_down_probe():
+            return {
+                "status": "degraded",
+                "components": {
+                    "redis": {"status": "error", "error": "down"},
+                    "celery": {"status": "ok"},
+                    "disk": {"status": "warning"},
+                },
+            }
+
+        monkeypatch.setattr("app.api.health.check_system_health", redis_down_probe)
+        resp = client.get("/api/health/ready")
+        assert resp.status_code == 503
+        assert resp.json()["status"] == "degraded"
+
+    def test_readiness_blocks_disk_critical(self, client, monkeypatch):
+        """디스크 critical(95% 초과)은 곧 녹화 실패 — 503이다."""
+
+        async def disk_critical_probe():
+            return {
+                "status": "degraded",
+                "components": {
+                    "redis": {"status": "ok"},
+                    "celery": {"status": "ok"},
+                    "disk": {"status": "critical", "percent_used": 97.1},
+                },
+            }
+
+        monkeypatch.setattr("app.api.health.check_system_health", disk_critical_probe)
+        resp = client.get("/api/health/ready")
+        assert resp.status_code == 503
+
     def test_readiness_returns_503_when_probe_raises(self, client, monkeypatch):
         async def failing_probe():
             raise RuntimeError("DB connection failed")
