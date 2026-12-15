@@ -12,6 +12,7 @@ __pycache__/
 .gitignore
 
 data/
+backups/
 output/
 bin/
 logs/
