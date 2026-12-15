@@ -301,6 +301,37 @@ async def test_poller_excludes_scheduled_channels():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["ADULT_GATE", "ERROR"])
+async def test_scheduled_soop_reports_indeterminate_detection(clean_sweep_state, status):
+    from app.extractors.soop import SoopExtractor
+    from app.services import scheduler as sch
+
+    with patch.object(
+        SoopExtractor, "get_metadata", new=AsyncMock(return_value={"status": status})
+    ):
+        await sch._run_scheduled_check({"id": "probe_bj", "platform": "soop"})
+
+    state = sch.scheduled_check_state()["probe_bj"]
+    assert state["result"] == "error"
+    assert state["detail"]
+
+
+@pytest.mark.asyncio
+async def test_soop_access_gate_does_not_reset_failure_streak():
+    from app.extractors.soop import SoopExtractor
+    from app.services import scheduler as sch
+    from app.utils.alert_suppressor import soop_failure_gate
+
+    assert soop_failure_gate.should_alert("probe_bj")
+    with patch.object(
+        SoopExtractor, "get_metadata", new=AsyncMock(return_value={"status": "ADULT_GATE"})
+    ):
+        await sch._check_single({"id": "probe_bj", "platform": "soop"})
+
+    assert not soop_failure_gate.should_alert("probe_bj")
+
+
+@pytest.mark.asyncio
 async def test_scheduled_check_records_offline(clean_sweep_state):
     """오프라인 판정 시 결과와 시각이 상태에 기록된다."""
     from app.services import scheduler as sch

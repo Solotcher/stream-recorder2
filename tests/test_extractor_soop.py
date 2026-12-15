@@ -187,8 +187,8 @@ async def test_get_metadata_live_api_offline_then_html_fallback_open(live_extrac
 
 
 @pytest.mark.asyncio
-async def test_get_metadata_live_api_empty_then_html_close(live_extractor):
-    """get_metadata returns CLOSE when API fails and HTML has no broad_no."""
+async def test_get_metadata_live_api_empty_then_html_is_inconclusive(live_extractor):
+    """API 응답 누락과 일반 HTML은 방송 종료의 증거가 아니다."""
     with (
         patch.object(live_extractor, "_fetch_json", new=AsyncMock(return_value={})),
         patch.object(
@@ -196,6 +196,18 @@ async def test_get_metadata_live_api_empty_then_html_close(live_extractor):
             "_fetch_text",
             new=AsyncMock(return_value="<html><body>offline</body></html>"),
         ),
+    ):
+        meta = await live_extractor.get_metadata()
+    assert meta["status"] == "ERROR"
+
+
+@pytest.mark.asyncio
+async def test_get_metadata_confirmed_offline_without_html_broadcast(live_extractor):
+    with (
+        patch.object(
+            live_extractor, "_fetch_json", new=AsyncMock(return_value={"CHANNEL": {"RESULT": 0}})
+        ),
+        patch.object(live_extractor, "_fetch_text", new=AsyncMock(return_value="<html></html>")),
     ):
         meta = await live_extractor.get_metadata()
     assert meta["status"] == "CLOSE"

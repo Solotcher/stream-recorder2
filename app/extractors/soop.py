@@ -68,9 +68,12 @@ class SoopExtractor(BaseExtractor):
             }
 
         metadata = await self._fetch_api_metadata()
-        if metadata:
+        if metadata and metadata["status"] != "CLOSE":
             return metadata
-        return await self._fetch_html_metadata()
+        fallback = await self._fetch_html_metadata()
+        if fallback["status"] == "CLOSE" and metadata is None:
+            return {"status": "ERROR"}
+        return fallback
 
     async def _fetch_api_metadata(self) -> dict[str, Any] | None:
         url = self.BASE_API_URL
@@ -108,7 +111,8 @@ class SoopExtractor(BaseExtractor):
                     # 쿠키 없이 -6, 있고 1). HTML 폴백도 게이트 페이지라
                     # 판별 불가 — API 판정을 그대로 노출한다.
                     return {"status": "ADULT_GATE"}
-                logger.info(f"[SOOP] API 결과 오프라인 ({self.channel_id}) - HTML 폴백 교차 검증")
+                if channel.get("RESULT") == 0:
+                    return {"status": "CLOSE"}
             else:
                 logger.warning(f"[SOOP] API 응답 비정상 ({self.channel_id}) - HTML 폴백")
         except Exception as e:
@@ -134,7 +138,7 @@ class SoopExtractor(BaseExtractor):
                 r'(?:var\s+szBroadNo\s*=\s*|broad_no\s*[:=]\s*)["\']?(\d+)["\']?', html
             )
             if not broad_no_match:
-                logger.info(f"[SOOP] HTML 폴백 broad_no 미검출 -> 방송 종료 ({self.channel_id})")
+                logger.info(f"[SOOP] HTML 폴백 broad_no 미검출 ({self.channel_id})")
                 return {"status": "CLOSE"}
 
             logger.info(f"[SOOP] HTML 폴백 broad_no={broad_no_match.group(1)} ({self.channel_id})")
