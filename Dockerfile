@@ -2,7 +2,7 @@
 # deferred #23: 이동 태그에 digest 핀 — 업스트림 digest 갱신 시 전체 재빌드 폭발(11-16) 방지.
 # 보안 패치는 수동 반영: docker buildx imagetools inspect python:3.14-slim 으로
 # 새 digest 확인 후 아래 값을 갱신한다.
-FROM python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
+FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
 
 # OS의 시간대(Timezone) 설정 및 백그라운드 필수 의존성 추가
 # unzip: Deno 설치 스크립트의 zip 압축 해제에 필요 (slim 이미지에는 미포함)
