@@ -16,7 +16,7 @@ watchdog==6.0.0
 prometheus-client==0.25.0
 websockets==16.0
 curl-cffi==0.17.0
-cryptography==46.0.3
+cryptography==51.0.1
 httpx==0.29.0
 # streamlink 8.x가 urllib3 _PERCENT_RE를 sub() 없는 클래스로 몽키패치하는데
 # urllib3 >= 2.8.0이 .sub()를 호출해 즉사(치지직/트위치/숲 전부 사망).
