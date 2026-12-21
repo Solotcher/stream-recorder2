@@ -59,7 +59,18 @@ class InstagramExtractor(BaseExtractor):
 
         if "broadcast" in data and data["broadcast"]:
             return data["broadcast"]
+        if "broadcast" in data and data["broadcast"] is None and data.get("status") == "ok":
+            return {"broadcast_status": "ended"}
 
+        return {}
+
+    async def recovery_metadata(self) -> dict[str, Any]:
+        """종료가 명시된 응답만 최종 종료로 확정한다."""
+        broadcast = await self._get_broadcast_info()
+        if broadcast.get("broadcast_status") in ("ended", "finished", "stopped"):
+            return {"status": "CLOSE", "confirmed_end": True}
+        if broadcast.get("broadcast_status") == "active":
+            return {"status": "OPEN", "broadcast_id": broadcast.get("id")}
         return {}
 
     async def is_live(self) -> bool:
@@ -88,6 +99,7 @@ class InstagramExtractor(BaseExtractor):
             "title": f"Instagram Live - {channel_name}",
             "channel_name": channel_name,
             "status": "OPEN",
+            "broadcast_id": broadcast.get("id"),
             "stream_url": stream_url,
             "thumbnail_url": broadcast.get("cover_frame_url", ""),
             "viewer_count": broadcast.get("viewer_count", 0),

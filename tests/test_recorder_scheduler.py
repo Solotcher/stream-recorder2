@@ -1460,3 +1460,116 @@ class TestHandleSoopParts:
         mock_alert.assert_awaited_once()
         mock_concat.assert_not_called()
         mock_msg.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_broadcast_not_scheduled_again(monkeypatch):
+    from app.services import scheduler
+
+    manager = RecorderManager("gate")
+    manager.blocked_broadcast = "live-1"
+    monkeypatch.setattr(scheduler.StorageManager, "check_disk_before_recording", lambda **kw: True)
+    assert not await scheduler.trigger_recording(
+        "gate", "chzzk", "gate", None, manager, {"broadcast_id": "live-1"}
+    )
+    assert not manager.is_recording
+
+
+@pytest.mark.asyncio
+async def test_dashboard_recovery_owns_channel_until_manual_stop(tmp_path, monkeypatch):
+    import asyncio
+    from pathlib import Path
+
+    from app.api.recordings import stop_recording_manual
+    from app.services import direct_recovery, scheduler
+
+    manager = RecorderManager.get_instance("retryprobe")
+    tasks = []
+    waiting = asyncio.Event()
+    paths = []
+    meta = {"broadcast_id": "live", "status": "OPEN"}
+    extractor = MagicMock()
+    extractor.get_metadata = AsyncMock(return_value=meta)
+    first = str(tmp_path / "first.ts")
+
+    async def execute(cmd, name):
+        paths.append(cmd[-1])
+        Path(cmd[-1]).write_bytes(b"x" * 8192)
+        if len(paths) == 2:
+            waiting.set()
+        return 0, b""
+
+    monkeypatch.setattr(manager, "_execute_subprocess", execute)
+    monkeypatch.setattr(manager, "_notify_start", AsyncMock())
+    monkeypatch.setattr(manager, "_handle_completion", AsyncMock())
+    monkeypatch.setattr(direct_recovery, "DELAYS", (0, 20, 20))
+    monkeypatch.setattr(
+        scheduler, "_build_recording_cmd", AsyncMock(return_value=([["tool", first]], first))
+    )
+    monkeypatch.setattr(
+        scheduler, "spawn_background_task", lambda coro: tasks.append(asyncio.create_task(coro))
+    )
+    monkeypatch.setattr(scheduler.StorageManager, "check_disk_before_recording", lambda **kw: True)
+    monkeypatch.setattr(
+        scheduler.SessionManager,
+        "start_session",
+        MagicMock(return_value=MagicMock(platform="twitch")),
+    )
+    monkeypatch.setattr(scheduler.SessionManager, "end_session", MagicMock())
+    with patch("app.api.recordings.dispatch_soop_stop", new=AsyncMock()) as delegated:
+        assert await scheduler.trigger_recording(
+            "retryprobe", "twitch", "test", extractor, manager, meta
+        )
+        await asyncio.wait_for(waiting.wait(), 2)
+        assert not manager.try_mark_recording()
+        assert (await stop_recording_manual("retryprobe"))["status"] == "stop_requested"
+        await asyncio.wait_for(tasks[0], 3)
+        delegated.assert_not_awaited()
+    assert len(set(paths)) == 2 and all(Path(p).exists() for p in paths)
+    assert not manager.is_recording and manager.recovery is None
+    manager._handle_completion.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_user_restart_of_blocked_registered_channel(monkeypatch, tmp_path):
+    from app.api.recordings import _execute_recording
+    from app.services import scheduler
+
+    manager = RecorderManager("restart")
+    manager.blocked_broadcast = "current"
+    extractor = MagicMock()
+    extractor.is_live = AsyncMock(return_value=True)
+    extractor.get_metadata = AsyncMock(return_value={"broadcast_id": "current"})
+    path = str(tmp_path / "new.ts")
+    monkeypatch.setattr(scheduler.StorageManager, "check_disk_before_recording", lambda **kw: True)
+    monkeypatch.setattr(
+        scheduler.SessionManager,
+        "start_session",
+        MagicMock(return_value=MagicMock(platform="twitch")),
+    )
+    monkeypatch.setattr(
+        scheduler, "_build_recording_cmd", AsyncMock(return_value=([["tool", path]], path))
+    )
+    monkeypatch.setattr(scheduler, "spawn_background_task", lambda coro: coro.close())
+    result = await _execute_recording(
+        "restart", "twitch", "channel", "best", "scheduled", extractor, manager
+    )
+    assert result["code"] == "started" and manager.is_recording
+    assert manager.session_record_type == "scheduled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["kick", "instagram", "tiktok", "soop"])
+async def test_confirmed_offline_not_lookup_failure(platform, monkeypatch):
+    from app.services.scheduler import EXTRACTOR_MAP
+
+    extractor = EXTRACTOR_MAP[platform]("testuser")
+    method, ended, unknown = {
+        "kick": ("_fetch_via_curl_cffi", {"livestream": None}, None),
+        "instagram": ("_get_broadcast_info", {"broadcast_status": "ended"}, {}),
+        "tiktok": ("_api_live_user_room", False, None),
+        "soop": ("_fetch_api_metadata", {"status": "CLOSE"}, None),
+    }[platform]
+    monkeypatch.setattr(extractor, method, AsyncMock(side_effect=[ended, unknown]))
+    assert (await extractor.recovery_metadata())["confirmed_end"]
+    assert not (await extractor.recovery_metadata()).get("confirmed_end")

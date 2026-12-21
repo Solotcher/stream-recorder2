@@ -9,6 +9,13 @@ from app.utils.safe_id import validate_channel_id
 
 def _parse_twitch_gql_response(data: dict, channel_id: str) -> dict:
     user_data = data.get("data", {}).get("user")
+    if (
+        user_data
+        and "stream" in user_data
+        and user_data["stream"] is None
+        and not data.get("errors")
+    ):
+        return {"status": "CLOSE", "confirmed_end": True}
     if not user_data or not user_data.get("stream"):
         return {"status": "CLOSE"}
     stream_info = user_data["stream"]

@@ -18,10 +18,14 @@ ffprobe 2560x1440 확인). 프록시가 없거나 실패해도 540p로라도 녹
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import subprocess
+import sys
 import urllib.parse
+from pathlib import Path
+from uuid import uuid4
 
 logger = logging.getLogger("soop_hls_recorder")
 
@@ -239,11 +243,127 @@ async def record_hls(
     proxy_url: str | None = None,
 ) -> dict:
     """HLS를 MPEG-TS로 copy 녹화한다. 부분 데이터도 회수한다(방송 종료 대응)."""
+    if not math.isfinite(duration_seconds) or duration_seconds <= 0:
+        raise ValueError("녹화 시간은 양수여야 합니다")
+    parts = []
     info = await resolve_recording_stream(bj_id, proxy_url)
+    try:
+        async with asyncio.timeout(duration_seconds + 90):
+            status = await _collect(info, bj_id, proxy_url, output_path, duration_seconds, parts)
+    except TimeoutError:
+        if not parts:
+            raise
+        status = "partial"
+    if not parts:
+        raise RuntimeError("ffmpeg 출력 없음")
+    result_path = parts[0]
+    if len(parts) > 1:
+        if not __package__:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from app.utils.recovery_parts import merge_recovery_parts
+
+        target = str(Path(output_path).with_name(f"recovered-{uuid4().hex}.ts"))
+        if await asyncio.to_thread(merge_recovery_parts, parts, target):
+            result_path = target
+        else:
+            status = "partial"
+    return dict(
+        info,
+        output_path=result_path,
+        bytes=os.path.getsize(result_path),
+        parts=parts,
+        status=status,
+    )
+
+
+def _duration(path):
+    """측정 불가 시 완료를 추정하지 않는다."""
+    try:
+        raw = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        value = float(raw)
+        return value if math.isfinite(value) and value > 0 else 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+async def _collect(first, bj_id, proxy, output, remaining, parts):
+    from aiohttp import ClientError
+
+    info = first
+    for delay in (0, 1, 2, 4):
+        if delay:
+            await asyncio.sleep(delay)
+            try:
+                info = await resolve_recording_stream(bj_id, proxy)
+            except (OSError, ClientError):
+                continue
+            except RuntimeError:
+                return "partial"
+            if not first.get("bno") or info.get("bno") != first["bno"]:
+                return "partial"
+        target = Path(output)
+        if delay or os.path.lexists(target):
+            target = target.with_name(f"{target.stem}.retry-{uuid4().hex}{target.suffix}")
+        status, remaining = await _take(info, str(target), remaining, parts)
+        if status != "retry":
+            return status
+    return "partial"
+
+
+async def _take(info, path, remaining, parts):
+    try:
+        code, error = await _capture(info, path, remaining)
+    finally:
+        if os.path.isfile(path) and os.path.getsize(path):
+            parts.append(path)
+    if re.search(rb"\b(?:401|403)\b|Permission denied|No space left|Error writing", error):
+        return "partial", remaining
+    if not parts or parts[-1] != path:
+        return ("retry" if parts else "failed"), remaining
+    seconds = await asyncio.to_thread(_duration, path)
+    if not seconds:
+        return "partial", remaining
+    remaining -= seconds
+    if remaining <= 0.25:
+        return ("completed" if not code and remaining >= -1 else "partial"), remaining
+    if b"#EXT-X-ENDLIST" in error or await _ended(info.get("url")):
+        return "ended", remaining
+    return "retry", remaining
+
+
+async def _ended(url):
+    """조기 종료 시에만 동일 미디어 목록에서 명시적 종료를 확인한다."""
+    import aiohttp
+
+    if not url:
+        return False
+    try:
+        async with (
+            aiohttp.ClientSession() as session,
+            session.get(
+                url,
+                headers={"Referer": PAGE_REFERER, "User-Agent": USER_AGENT},
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=3),
+            ) as response,
+        ):
+            if response.status != 200:
+                return False
+            data = await response.content.read(256 * 1024)
+            return b"#EXT-X-ENDLIST" in data.splitlines()
+    except (aiohttp.ClientError, OSError):
+        return False
+
+
+async def _capture(info, output_path, duration_seconds):
     command = [
         FFMPEG_BIN,
         "-nostdin",
-        "-y",
+        "-n",
         "-loglevel",
         "error",
         "-user_agent",
@@ -256,17 +376,24 @@ async def record_hls(
         "1",
         "-reconnect_delay_max",
         "5",
+        "-reconnect_on_network_error",
+        "1",
+        "-reconnect_on_http_error",
+        "5xx",
+        "-copyts",
+        "-t",
+        str(duration_seconds),
         "-i",
         info["url"],
-        "-t",
-        str(int(duration_seconds)),
         "-c",
         "copy",
+        "-mpegts_copyts",
+        "1",
         "-f",
         "mpegts",
         output_path,
     ]
-    logger.info(f"[{bj_id}] ffmpeg 녹화 시작 — {duration_seconds}초, TS copy")
+    logger.info(f"ffmpeg 녹화 시작 — {duration_seconds}초, TS copy")
     process = await asyncio.create_subprocess_exec(
         *command,
         stdout=asyncio.subprocess.DEVNULL,
@@ -285,18 +412,7 @@ async def record_hls(
         await process.wait()
         raise
 
-    error_text = (stderr or b"").decode(errors="replace").strip()
-    recorded = os.path.exists(output_path) and os.path.getsize(output_path) > 0
-    if process.returncode != 0:
-        if not recorded:
-            raise RuntimeError(f"ffmpeg 녹화 실패 rc={process.returncode}: {error_text[-300:]}")
-        logger.warning(
-            f"[{bj_id}] ffmpeg 비정상 종료({process.returncode}) — 부분 데이터 회수: {error_text[-200:]}"
-        )
-    if not recorded:
-        raise RuntimeError("ffmpeg 출력 없음")
-    info.update({"output_path": output_path, "bytes": os.path.getsize(output_path)})
-    return info
+    return process.returncode, stderr or b""
 
 
 def remux_ts_to_mp4(ts_path: str, delete_source: bool = True) -> str | None:
@@ -309,7 +425,7 @@ def remux_ts_to_mp4(ts_path: str, delete_source: bool = True) -> str | None:
         [
             FFMPEG_BIN,
             "-nostdin",
-            "-y",
+            "-n",
             "-loglevel",
             "error",
             "-i",

@@ -671,3 +671,77 @@ class TestRecoveryWiring:
         assert args.args[0] == "bj_rs"
         assert args.args[2] == [part]
         assert args.kwargs.get("recording_id") == "rec-restart"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["changed", "stopped", "expired", "persistent", "ended"])
+async def test_direct_recovery_budget_and_stop(case, tmp_path, monkeypatch):
+    import asyncio
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+
+    from app.services import direct_recovery as dr
+    from app.services.recorder import RecorderManager
+
+    manager = RecorderManager("probe")
+    assert manager.try_mark_recording()
+    first = tmp_path / "first.ts"
+    first.write_bytes(b"x" * 8192)
+    manager.output_path = str(first)
+    calls = []
+
+    async def execute(cmd, name):
+        assert not manager.try_mark_recording()
+        calls.append(cmd[-1])
+        Path(cmd[-1]).write_bytes(b"y" * 8192)
+        return 0, b""
+
+    async def refresh():
+        if case == "ended" and calls:
+            return {"status": "CLOSE", "confirmed_end": True}
+        return {"status": "OPEN", "broadcast_id": "b" if case == "changed" else "a"}
+
+    manager._execute_subprocess = execute
+    manager._handle_completion = AsyncMock()
+    monkeypatch.setattr(dr, "DELAYS", (0, 0, 0) if case != "stopped" else (10,))
+    monkeypatch.setattr(dr, "merge_recovery_parts", lambda *args: case == "ended")
+    recovery = dr.DirectRecovery("a", refresh, None)
+    manager.recovery = recovery
+    if case == "expired":
+        recovery.deadline = 0
+    task = asyncio.create_task(recovery.finish(manager, ["tool", str(first)], "test", 0, b""))
+    if case == "stopped":
+        await asyncio.sleep(0)
+        await manager.stop_record("test")
+    await asyncio.wait_for(task, 2)
+    assert len(set(calls)) == len(calls) == {"persistent": 3, "ended": 1}.get(case, 0)
+    assert first.read_bytes() == b"x" * 8192
+    assert manager._handle_completion.await_count == int(case in ("stopped", "expired", "ended"))
+    if case == "persistent":
+        assert manager.blocked_broadcast == "a"
+
+
+@pytest.mark.asyncio
+async def test_direct_stop_blocks_same_broadcast_and_does_not_restart(tmp_path):
+    from app.services.direct_recovery import DirectRecovery
+    from app.services.recorder import RecorderManager
+
+    manager = RecorderManager("probe")
+    manager.try_mark_recording()
+    manager.output_path = str(tmp_path / "part.ts")
+    manager.recovery = DirectRecovery("live", None, None)
+    await manager.stop_record("test")
+    assert manager.blocked_broadcast == "live"
+    assert manager.recovery.stop.is_set()
+
+
+def test_retry_uses_remaining_deadline_not_original_duration():
+    from app.services.direct_recovery import DirectRecovery
+
+    recovery = DirectRecovery("live", None, 5)
+    original = ["ffmpeg", "-i", "stream", "-t", "60", "-y", "a.mp4"]
+    cmd = recovery.retry_command(original, "a.mp4", "b.mp4")
+    assert 0 < float(cmd[4]) <= 5 and cmd[-2:] == ["-n", "b.mp4"]
+    assert original[-3:] == ["60", "-y", "a.mp4"]
+    recovery.deadline = 0
+    assert recovery.retry_command(original, "a.mp4", "b.mp4") is None

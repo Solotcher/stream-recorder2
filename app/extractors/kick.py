@@ -85,6 +85,18 @@ class KickExtractor(BaseExtractor):
 
         return await asyncio.to_thread(extract)
 
+    async def recovery_metadata(self) -> dict[str, Any]:
+        """명시적인 오프라인 응답과 조회 실패를 분리한다."""
+        data = await self._fetch_via_curl_cffi()
+        if not data or "livestream" not in data:
+            return {}
+        live = data["livestream"]
+        if live is None or live.get("is_live") is False:
+            return {"status": "CLOSE", "confirmed_end": True}
+        if self._check_curl_cffi_result(data):
+            return await self.get_metadata()
+        return {}
+
     async def is_live(self) -> bool:
         api_data = await self._fetch_via_curl_cffi()
         if api_data:
@@ -98,6 +110,7 @@ class KickExtractor(BaseExtractor):
             self.stream_url = api_data.get("playback_url") or livestream.get("playback_url")
             self._cached_info = {
                 "is_live": True,
+                "broadcast_id": livestream.get("id"),
                 "title": livestream.get("session_title", "제목 없음"),
                 "uploader": api_data.get("user", {}).get("username", self.channel_id),
                 "uploader_id": self.channel_id,
@@ -132,6 +145,7 @@ class KickExtractor(BaseExtractor):
 
         return {
             "status": "OPEN",
+            "broadcast_id": info.get("broadcast_id") or info.get("id"),
             "title": info.get("title", f"{self.channel_id} Kick Live"),
             "channel_name": info.get("uploader_id") or info.get("uploader") or self.channel_id,
             "nickname": info.get("uploader", self.channel_id),

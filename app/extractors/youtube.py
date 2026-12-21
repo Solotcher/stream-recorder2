@@ -212,6 +212,8 @@ class YouTubeExtractor(BaseExtractor):
             "title": meta.get("title", "제목 없음"),
             "channel_name": channel_name,
             "category": category,
+            "broadcast_id": meta.get("id"),
+            "confirmed_end": meta.get("live_status") in ("was_live", "post_live"),
             "status": "OPEN" if is_live else "CLOSE",
             "thumbnail": meta.get("thumbnail", ""),
             "stream_url": meta.get("webpage_url", url),

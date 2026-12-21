@@ -130,6 +130,7 @@ async def _execute_recording(
         record_type=record_type,
         resolution=resolution,
         duration_seconds=duration_seconds,
+        user_requested=True,
     )
     if not started:
         # 디스크 게이트 등으로 미기동 — 성공으로 포장하지 않고 400으로 안내한다.
@@ -195,6 +196,13 @@ async def stop_recording_manual(channel_id: str) -> dict[str, str]:
 
     recorder = RecorderManager.get_instance(channel_id)
     if recorder.is_recording:
+        if (
+            recorder.process is None
+            and getattr(recorder, "recovery", None) is not None
+            and not recorder.session_recording_id
+        ):
+            await recorder.stop_record("사용자 수동 정지")
+            return {"status": "stop_requested", "detail": "재연결 중지"}
         if recorder.process is None:
             if getattr(recorder, "restore_pending", False) is True:
                 return {"status": "unsupported", "detail": "프로세스 권한 확인 중 — 정지 보류"}

@@ -230,6 +230,9 @@ class RecorderManager:
         self.channel_id = channel_id
         self.restore_pending = self._restored = False
         self.process: Any = None
+        self.recovery = None
+        self.blocked_broadcast = None
+        self.session_owner = None
         self.is_recording = False
         self.output_path = ""
         # 사용자/와치독 정지 의도 플래그 — stop_record()가 세팅하고 새 세션
@@ -267,6 +270,7 @@ class RecorderManager:
         if self.is_recording:
             return False
         self.is_recording = True
+        self.session_owner = object()
         # 새 세션 시작 — 이전 세션의 정지 의도 플래그를 해제한다.
         self._stop_requested = False
         return True
@@ -301,7 +305,10 @@ class RecorderManager:
 
             await self._notify_start(channel_name, record_type)
             returncode, stderr_bytes = await self._execute_subprocess(cmd, channel_name)
-            await self._handle_completion(returncode, stderr_bytes, channel_name)
+            if self.recovery and _is_valid_recording(output_path):
+                await self.recovery.finish(self, cmd, channel_name, returncode, stderr_bytes)
+            else:
+                await self._handle_completion(returncode, stderr_bytes, channel_name)
 
         except asyncio.CancelledError:
             logger.info(f"[{channel_name}] 강제 종료(Cancelled) 요청 받음.")
@@ -340,10 +347,15 @@ class RecorderManager:
         """
         recorded = False
         for index, cmd in enumerate(cmds, start=1):
+            if self._stop_requested:
+                break
             returncode, stderr_bytes = await self._execute_subprocess(cmd, channel_name)
             if _is_valid_recording(output_path):
                 recorded = True
-                await self._handle_completion(returncode, stderr_bytes, channel_name)
+                if self.recovery:
+                    await self.recovery.finish(self, cmd, channel_name, returncode, stderr_bytes)
+                else:
+                    await self._handle_completion(returncode, stderr_bytes, channel_name)
                 break
             if should_continue is not None and not should_continue(returncode, stderr_bytes):
                 # 게이트 중단: 재시도 불가 오류 — 세션을 종료하고 찌꺼기만 정리
@@ -628,7 +640,13 @@ class RecorderManager:
         self.is_recording = False
         self.process = None
         self._reset_session_state()
-        await broadcast_event("recording_stopped", {"id": self.channel_id, "name": channel_name})
+        event = {"id": self.channel_id, "name": channel_name}
+        if self.recovery:
+            event["status"] = (
+                "failed" if self.recovery.status == "recording" else self.recovery.status
+            )
+            self.recovery = None
+        await broadcast_event("recording_stopped", event)
         reset_trace_id(token)
 
     async def _notify_start(self, channel_name: str, record_type: str) -> None:
@@ -652,6 +670,8 @@ class RecorderManager:
             f"{' '.join(shlex.quote(x) for x in self._mask_sensitive_args(cmd))}"
         )
 
+        if self._stop_requested:
+            return -1, b""
         self.process = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.DEVNULL,
@@ -667,8 +687,16 @@ class RecorderManager:
             "part": self.session_part,
         }
         register_process(self.channel_id, self.process.pid, meta_info)
+        if self._stop_requested and self.process.returncode is None:
+            await self._kill_process_tree(channel_name)
 
-        _, stderr_bytes = await self.process.communicate()
+        try:
+            _, stderr_bytes = await self.process.communicate()
+        except asyncio.CancelledError:
+            if self.process.returncode is None:
+                await self._kill_process_tree(channel_name)
+                await self.process.wait()
+            raise
         returncode = self.process.returncode
         logger.info(f"[{channel_name}] 프로세스 종료. Return Code: {returncode}")
         return returncode, stderr_bytes
@@ -722,6 +750,9 @@ class RecorderManager:
         # stderr tail의 우연한 재시도 문구(403 등)로 재시작하지 못하게 막는다
         # (T3 보강 — '_SIGTERM received' 마커는 SIGKILL에서 남지 않음, Task 8 실측).
         self._stop_requested = True
+        if self.recovery:
+            self.recovery.stop.set()
+            self.blocked_broadcast = self.recovery.key
 
         new_trace_id = f"REC-{self.session_platform.upper()}-{channel_name}-STOP"
         token = set_trace_id(new_trace_id)

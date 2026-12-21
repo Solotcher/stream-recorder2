@@ -75,6 +75,13 @@ class SoopExtractor(BaseExtractor):
             return {"status": "ERROR"}
         return fallback
 
+    async def recovery_metadata(self) -> dict[str, Any]:
+        """HTML 파싱 실패가 아닌 API의 종료 판정만 신뢰한다."""
+        result = await self._fetch_api_metadata()
+        if result and result.get("status") == "CLOSE":
+            return {"status": "CLOSE", "confirmed_end": True}
+        return result or {}
+
     async def _fetch_api_metadata(self) -> dict[str, Any] | None:
         url = self.BASE_API_URL
         try:
@@ -102,6 +109,7 @@ class SoopExtractor(BaseExtractor):
                         "title": channel.get("TITLE", "제목 없음"),
                         "channel_name": channel.get("BJNICK", self.channel_id),
                         "category": channel.get("CATE", ""),
+                        "broadcast_id": channel.get("BNO"),
                         "status": "OPEN",
                         "stream_url": f"https://play.sooplive.co.kr/{self.channel_id}",
                     }

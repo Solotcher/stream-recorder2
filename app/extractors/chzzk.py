@@ -37,6 +37,8 @@ class ChzzkExtractor(BaseExtractor):
             "title": content.get("liveTitle", "제목 없음"),
             "channel_name": channel_name,
             "category": content.get("liveCategoryValue", ""),
+            "broadcast_id": content.get("liveId") or content.get("openDate"),
+            "confirmed_end": content.get("status") == "CLOSE",
             "status": content.get("status", "CLOSE"),
             "thumbnail": content.get("liveImageUrl", ""),
             "stream_url": f"https://chzzk.naver.com/live/{self.channel_id}",
