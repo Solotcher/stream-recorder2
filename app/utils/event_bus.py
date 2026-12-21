@@ -26,6 +26,10 @@ class ConnectionManager:
     async def connect(self, websocket: WebSocket) -> None:
         """새 WebSocket 연결 수립"""
         await websocket.accept()
+        self.register(websocket)
+
+    def register(self, websocket: WebSocket) -> None:
+        """인증이 끝난 연결만 방송 대상에 포함한다."""
         self._connections.append(websocket)
         self._last_activity[id(websocket)] = time.time()
         logger.debug(f"WebSocket 클라이언트 연결됨 (총 {len(self._connections)}개)")

@@ -22,6 +22,18 @@ from app.services.scheduler import (
 from app.services.session_manager import SessionManager
 
 
+@pytest.fixture(autouse=True)
+def _isolate_webm_tools(monkeypatch):
+    """후처리 흐름만 검증한다. 영상 유효성 자체는 test_webm_converter에서 다룬다."""
+    monkeypatch.setattr(
+        "app.services.webm_converter._valid_video", lambda p: p.stat().st_size >= 1024
+    )
+    monkeypatch.setattr("app.services.webm_converter._probe_video_codec", lambda p: "vp9")
+    monkeypatch.setattr("app.services.webm_converter.resolve_ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr("app.services.webm_converter.report_job", lambda *a, **kw: None)
+    monkeypatch.setattr("app.services.webm_converter.start_job_heartbeat", lambda *a: lambda: None)
+
+
 def _cleanup():
     SessionManager._sessions.clear()
     RecorderManager._instances.clear()
@@ -987,7 +999,7 @@ class TestDelegatedRecordingRunner:
         ):
             await rec.run_delegated_recording("bj_run", "BJ", 1800, flag_pre_acquired=True)
 
-        mock_seam.assert_called_once_with("bj_run", "BJ", result["parts"])
+        mock_seam.assert_called_once_with("bj_run", "BJ", result["parts"], recording_id=None)
         mock_alert.assert_not_called()
         # 세션 종료: 플래그 반납 + recording_stopped 브로드캐스트
         assert rec.is_recording is False
@@ -1158,8 +1170,7 @@ class TestDelegatedRecordingRunner:
             alerts.append(name)
 
         async def fake_ffmpeg_ok(cmd, **kw):
-            mp4 = str(cmd[cmd.index("-i") + 1]).replace(".webm", ".mp4")
-            Path(mp4).write_bytes(b"\x00" * 32)
+            Path(cmd[-1]).write_bytes(b"\x00" * 2048)
             return 0, b""
 
         with (
@@ -1213,7 +1224,7 @@ class TestHandleSoopParts:
 
         async def fake_run(cmd, **kw):
             with open(cmd[-1], "wb") as f:
-                f.write(b"\x00" * 32)
+                f.write(b"\x00" * 2048)
             return 0, b""
 
         return fake_run
@@ -1263,7 +1274,7 @@ class TestHandleSoopParts:
             if webm_in == str(webm2):  # part2만 변환 실패
                 return 1, b"error"
             with open(cmd[-1], "wb") as f:
-                f.write(b"\x00" * 32)
+                f.write(b"\x00" * 2048)
             return 0, b""
 
         with (

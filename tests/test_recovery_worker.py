@@ -664,6 +664,41 @@ def test_scan_once_notifies_failure_with_reason(tmp_path):
     assert report["skipped"][0]["reason"] in sent[0]
 
 
+def test_finalize_race_postpones_without_consuming_budget(tmp_path):
+    victim, probes = _plant_victim(tmp_path, probe={"ok": True, "duration": None})
+    sent = []
+
+    def write_during_recovery(cmd):
+        Path(cmd[-2]).write_bytes(b"normalized")
+        victim.touch()
+        return 0
+
+    worker = _make_orchestration_worker(
+        tmp_path, probes, write_during_recovery, notifier=sent.append
+    )
+    for _ in range(10):
+        _old_mtime(victim)
+        result = worker.scan_once({})
+        assert "최근" in result["skipped"][0]["reason"]
+        assert not worker._attempts and not result["exhausted"]
+    assert victim.read_bytes() == b"x"
+    assert "보류" in sent[-1]
+
+
+def test_failure_cap_notifies_once_even_across_restart(tmp_path):
+    victim, probes = _plant_victim(tmp_path, probe={"ok": True, "duration": None})
+    sent = []
+    for _ in range(5):
+        worker = _make_orchestration_worker(tmp_path, probes, lambda cmd: 1, notifier=sent.append)
+        worker.scan_once({})
+    assert "3/5" in sent[2]
+    assert "자동 복구 중단" in sent[4] and "수동" in sent[4]
+    assert "자동 재시도" not in sent[4]
+    again = _make_orchestration_worker(tmp_path, probes, lambda cmd: 1, notifier=sent.append)
+    assert again.scan_once({})["exhausted"] == [str(victim)]
+    assert len(sent) == 5
+
+
 def test_no_notify_when_all_healthy(tmp_path):
     """healthy뿐이면 notifier 미호출 — 노이즈 금지."""
     victim, probes = _plant_victim(

@@ -11,16 +11,16 @@ const getApiKey = () => localStorage.getItem('sr2_api_key') || '';
 
 let authErrorShown = false;
 
-export async function apiFetch(path, options = {}) {
+export async function apiFetch(path, { promptForKey = true, ...options } = {}) {
     const res = await fetch(path, {
         ...options,
         headers: { ...(options.headers || {}), 'X-API-Key': getApiKey() }
     });
-    if (res.status === 401) {
+    if (res.status === 401 && promptForKey) {
         const key = prompt('API Key를 입력하세요:');
         if (key !== null && key.trim()) {
             localStorage.setItem('sr2_api_key', key.trim());
-            const retry = await apiFetch(path, options);
+            const retry = await apiFetch(path, { ...options, promptForKey: false });
             if (retry.status === 401 && !authErrorShown) {
                 authErrorShown = true;
                 showToast('API 키가 올바르지 않습니다. 관리자에게 문의하세요.', 'error');

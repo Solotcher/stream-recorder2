@@ -30,6 +30,7 @@ from app.extractors.twitch import TwitchExtractor
 from app.extractors.youtube import YouTubeExtractor
 from app.services.recorder import RecorderManager
 from app.services.session_manager import SessionManager
+from app.services.storage_manager import StorageManager
 from app.services.uploader import upload_file
 from app.utils.async_tasks import spawn_background_task
 from app.utils.channel_db import get_all_channels
@@ -208,6 +209,11 @@ async def trigger_recording(
     resolution: str = "best",
     duration_seconds: int | None = None,
 ) -> bool:
+    # 티켓 ①(디스크 게이트): 플래그·세션 선점 전에 차단 — 차단 시 상태가 남지
+    # 않아 누수가 없고, 회복 후 다음 트리거가 정상 시작된다.
+    if not StorageManager.check_disk_before_recording(channel_name=ch_name):
+        return False
+
     # 세션 생성 전에 플래그를 먼저 선점해 30초 폴러의 중복 트리거를 원천 차단한다.
     if not recorder.try_mark_recording():
         logger.info(f"[{ch_name}] 녹화 플래그 선점됨. 중복 트리거 스킵.")
@@ -473,7 +479,7 @@ async def _run_scheduled_check(ch: dict) -> None:
             _record_scheduled_result(ch_id, "recording")
             return
         meta = await extractor.get_metadata()
-        await trigger_recording(
+        started = await trigger_recording(
             ch_id,
             platform,
             meta.get("channel_name", ch_name),
@@ -484,7 +490,10 @@ async def _run_scheduled_check(ch: dict) -> None:
             resolution=ch.get("resolution", "best"),
             duration_seconds=ch.get("duration_seconds") or None,
         )
-        _record_scheduled_result(ch_id, "live")
+        if started:
+            _record_scheduled_result(ch_id, "live")
+        else:
+            _record_scheduled_result(ch_id, "error", "녹화 시작 실패 — 서버 로그 확인")
     except Exception as e:
         logger.error(f"[{ch_name}] 예약 체크 중 오류: {e}")
         _record_scheduled_result(ch_id, "error", str(e))

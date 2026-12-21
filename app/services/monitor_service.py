@@ -181,7 +181,9 @@ async def get_metrics() -> dict[str, Any]:
     from app.services.recorder import RecorderManager
     from app.services.session_manager import SessionManager
 
-    active_recordings = sum(1 for m in RecorderManager._instances.values() if m.is_recording)
+    active_recordings = sum(
+        1 for m in RecorderManager.get_all_instances().values() if m.is_recording
+    )
     active_sessions = len(SessionManager.get_all_active_sessions())
 
     disk = await check_disk_health()

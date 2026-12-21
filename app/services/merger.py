@@ -206,11 +206,12 @@ async def process_remuxing(input_path: str, channel_name: str) -> None:
         stop_heartbeat()  # 멱등 안전망 — 명시적 stop이 없는 예상 밖 경로의 스레드 누수 방지
 
 
-async def process_soop_concat(chunks_dir: str, base_filename: str, channel_name: str) -> None:
+async def process_soop_concat(chunks_dir: str, base_filename: str, channel_name: str) -> bool:
+    """이번 호출에서 병합을 완료한 경우만 True를 반환한다."""
     logger.info(f"[{channel_name}] SOOP 조각 병합 검토 (Target: {base_filename})")
     parts = _gather_soop_parts(chunks_dir, base_filename)
     if not parts:
-        return
+        return False
     ext = os.path.splitext(parts[0])[1]
     final_output = os.path.join(chunks_dir, f"{base_filename}{ext}")
 
@@ -220,13 +221,13 @@ async def process_soop_concat(chunks_dir: str, base_filename: str, channel_name:
     marker = final_output + ".merging"
     if os.path.exists(final_output):
         logger.info(f"[{channel_name}] 최종 파일 이미 존재 — 병합 스킵: {final_output}")
-        return
+        return False
     try:
         fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.close(fd)
     except FileExistsError:
         logger.info(f"[{channel_name}] 병합이 이미 진행 중 — 스킵: {base_filename}")
-        return
+        return False
 
     try:
         if len(parts) == 1:
@@ -235,9 +236,11 @@ async def process_soop_concat(chunks_dir: str, base_filename: str, channel_name:
             from app.services.uploader import upload_file
 
             spawn_background_task(upload_file(final_output, channel_name))
-            return
+            return True
 
-        await _concat_soop_parts(parts, final_output, channel_name, base_filename, chunks_dir)
+        return await _concat_soop_parts(
+            parts, final_output, channel_name, base_filename, chunks_dir
+        )
     finally:
         with contextlib.suppress(Exception):
             os.remove(marker)
@@ -261,7 +264,7 @@ def _gather_soop_parts(chunks_dir: str, base_filename: str) -> list:
 
 async def _concat_soop_parts(
     parts: list, final_output: str, channel_name: str, base_filename: str, chunks_dir: str
-) -> None:
+) -> bool:
     list_txt = os.path.join(chunks_dir, f"concat_list_{base_filename.replace(' ', '_')}.txt")
     try:
         _write_concat_list(list_txt, parts)
@@ -297,6 +300,7 @@ async def _concat_soop_parts(
                 from app.services.uploader import upload_file
 
                 spawn_background_task(upload_file(final_output, channel_name))
+                return True
         else:
             await _handle_ffmpeg_error(channel_name, rc, err, "병합(Concat)", "SOOP FFmpeg Concat")
     except Exception as e:
@@ -306,6 +310,7 @@ async def _concat_soop_parts(
         if os.path.exists(list_txt):
             with contextlib.suppress(Exception):
                 os.remove(list_txt)
+    return False
 
 
 def _write_concat_list(list_txt: str, parts: list) -> None:

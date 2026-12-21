@@ -50,7 +50,7 @@ async def test_old_result_cannot_complete_new_recording(monkeypatch):
     """같은 채널의 이전 요청 결과는 새 요청의 회수자가 소비하지 않는다.
 
     큐에 이전(A)·새(B) 결과가 순서대로 있을 때 B의 회수자는 A를 되돌리고
-    다음 폴링에서 B만 가져간다 — 한 번의 LPOP-RPUSH 사이클이므로 결과는
+    다음 폴링에서 B만 가져간다 — 원자적 회전이므로 결과는
     소실되지 않고 순서가 보존된다.
     """
     client = _FakeRedisClient(
@@ -62,8 +62,7 @@ async def test_old_result_cannot_complete_new_recording(monkeypatch):
     with _patch_redis(client):
         first = await get_soop_recording_status("test_bj", recording_id="rec-B")
         # A는 큐 끝으로 되돌려져 소실되지 않는다
-        rpushed = [op[2] for op in client.operations if op[0] == "rpush"]
-        assert len(rpushed) == 1 and b"rec-A" in rpushed[0]
+        assert b"rec-A" in client._lpop_values[-1]
         # 다음 폴링에서 B를 회수한다
         second = await get_soop_recording_status("test_bj", recording_id="rec-B")
     assert first is None
@@ -80,7 +79,7 @@ async def test_mismatched_result_is_returned_not_discarded(monkeypatch):
     with _patch_redis(client):
         result = await get_soop_recording_status("test_bj", recording_id="rec-B")
     assert result is None
-    assert any(op[0] == "rpush" for op in client.operations)
+    assert b"rec-A" in client._lpop_values[0]
 
 
 @pytest.mark.asyncio
@@ -96,7 +95,7 @@ async def test_result_without_recording_id_is_returned_when_matching_required(mo
     with _patch_redis(client):
         result = await get_soop_recording_status("test_bj", recording_id="rec-B")
     assert result is None
-    assert any(op[0] == "rpush" for op in client.operations)
+    assert len(client._lpop_values) == 1
 
 
 @pytest.mark.asyncio
@@ -116,6 +115,7 @@ async def test_dispatch_carries_recording_id_and_parses(monkeypatch):
     parsed = parse_request(json.dumps(payload, ensure_ascii=False))
     assert parsed is not None
     assert parsed["recording_id"] == "rec-123"
+    assert parsed["keyed_result"] is True
 
 
 @pytest.mark.asyncio
@@ -218,12 +218,34 @@ async def test_dispatch_message_bytes_form_parses_with_worker_parser(monkeypatch
 
 
 class _FakeRedisClient:
-    """테스트용 redis 클라이언트 — lpop/rpush/aclose 호출을 기록한다."""
+    """녹화별 결과와 구형 공용 큐를 함께 모의한다."""
 
     def __init__(self, lpop_values: list | None = None, lpop_error: Exception | None = None):
         self._lpop_values = list(lpop_values or [])
         self._lpop_error = lpop_error
         self.operations: list[tuple] = []
+        self.keys = {}
+
+    async def set(self, key, value, *, ex, nx):
+        assert ex > 0 and nx
+        self.keys.setdefault(key, value)
+
+    async def getdel(self, key):
+        return self.keys.pop(key, None)
+
+    async def lmove(self, src, dst, start, end):
+        assert src == dst == RESULT_QUEUE and (start, end) == ("LEFT", "RIGHT")
+        raw = await self.lpop(src)
+        if raw is not None:
+            self._lpop_values.append(raw)
+        return raw
+
+    async def lrem(self, queue, count, value):
+        assert count == 1 and queue == RESULT_QUEUE
+        if value not in self._lpop_values:
+            return 0
+        self._lpop_values.remove(value)
+        return 1
 
     async def lpop(self, queue: str):
         self.operations.append(("lpop", queue))
@@ -241,6 +263,43 @@ class _FakeRedisClient:
 def _patch_redis(client: _FakeRedisClient):
     """dispatcher의 지연 임포트(redis.asyncio.from_url)를 가짜 클라이언트로 교체."""
     return patch("redis.asyncio.from_url", return_value=client)
+
+
+async def test_keyed_worker_results_isolated_one_shot(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    worker = SoopBrowserWorker(max_tabs=2)
+    client = _FakeRedisClient()
+    monkeypatch.setattr(worker, "start_recording", AsyncMock(return_value=["part.webm"]))
+    for rid in ("old", "new"):
+        await worker._handle_request(
+            client,
+            {
+                "bj_id": "bj",
+                "output_dir": str(tmp_path),
+                "duration_seconds": 60,
+                "recording_id": rid,
+                "keyed_result": True,
+            },
+        )
+    assert len(client.keys) == 2
+    with _patch_redis(client):
+        assert await get_soop_recording_status("other", "new") is None
+        assert (await get_soop_recording_status("bj", "new"))["recording_id"] == "new"
+        assert await get_soop_recording_status("bj", "new") is None
+        assert (await get_soop_recording_status("bj", "old"))["recording_id"] == "old"
+    assert not client.keys
+
+
+async def test_legacy_claim_failure_leaves_message_in_queue(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    raw = _worker_result("bj", "id").encode()
+    client = _FakeRedisClient([raw])
+    monkeypatch.setattr(client, "lrem", AsyncMock(side_effect=ConnectionError()))
+    with _patch_redis(client):
+        assert await get_soop_recording_status("bj", "id") is None
+    assert client._lpop_values == [raw]
 
 
 class TestGetSoopRecordingStatus:
@@ -279,10 +338,7 @@ class TestGetSoopRecordingStatus:
             result = await get_soop_recording_status("test_bj")
 
         assert result is None
-        # 꺼낸 원본 bytes를 그대로 되돌렸다
-        requeues = [op for op in client.operations if op[0] == "rpush"]
-        assert len(requeues) == 1
-        assert requeues[0] == ("rpush", RESULT_QUEUE, raw)
+        assert client._lpop_values == [raw]
 
     @pytest.mark.asyncio
     async def test_empty_queue_returns_none(self):

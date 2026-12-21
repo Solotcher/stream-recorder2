@@ -601,13 +601,14 @@ class TestConcatSoopParts:
             patch("app.services.merger.os.path.exists", return_value=True),
             patch("app.services.merger.os.remove"),
         ):
-            await _concat_soop_parts(
+            merged = await _concat_soop_parts(
                 ["/tmp/base_part1.mp4"],
                 "/tmp/base.mp4",
                 "ch1",
                 "base",
                 "/tmp",
             )
+            assert merged is True
 
     @pytest.mark.asyncio
     async def test_ffmpeg_failure(self):
@@ -622,7 +623,8 @@ class TestConcatSoopParts:
             patch("app.services.merger.os.path.exists", return_value=True),
             patch("app.services.merger.os.remove"),
         ):
-            await _concat_soop_parts(["/tmp/p1.ts"], "/tmp/out.ts", "ch1", "base", "/tmp")
+            merged = await _concat_soop_parts(["/tmp/p1.ts"], "/tmp/out.ts", "ch1", "base", "/tmp")
+            assert merged is False
         mock_err.assert_awaited_once()
 
     @pytest.mark.asyncio

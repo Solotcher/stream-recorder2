@@ -545,6 +545,60 @@ class TestRecoveryHandler:
 
 
 class TestRecoveryWiring:
+    async def test_timeout_does_not_claim_another_channel(self, tmp_path):
+        out = tmp_path / "BJ"
+        out.mkdir()
+        done = _write_done_record(str(out), "rec", "other", [str(out / "part.webm")])
+        rec = RecorderManager("bj")
+        rec.session_recording_id = "rec"
+        with (
+            patch("app.services.recorder.settings.OUTPUT_DIR", str(tmp_path)),
+            patch.object(rec, "_handle_soop_parts", AsyncMock()) as handle,
+        ):
+            assert not await rec._recover_soop_parts_from_record("bj", "BJ")
+        handle.assert_not_awaited()
+        assert os.path.exists(done)
+
+    @pytest.mark.parametrize("success", [True, False])
+    async def test_redis_completion_discards_record_only_after_merge(self, tmp_path, success):
+        parts = [str(tmp_path / f"video_part{i}.webm") for i in (1, 2)]
+        for i in (1, 2):
+            (tmp_path / f"video_part{i}.mp4").write_bytes(b"converted")
+        done = _write_done_record(str(tmp_path), "rec-id", "bj", parts)
+        rec = RecorderManager("bj")
+        result = {"status": "completed", "bj_id": "bj", "recording_id": "rec-id", "parts": parts}
+        with (
+            patch.object(rec, "_notify_start", AsyncMock()),
+            patch.object(rec, "_reset_session_state"),
+            patch("app.services.recorder.broadcast_event", AsyncMock()),
+            patch("app.services.recorder.await_soop_completion", AsyncMock(return_value=result)),
+            patch("app.services.recorder.should_auto_merge", return_value=True),
+            patch(
+                "app.services.merger._concat_soop_parts", AsyncMock(return_value=success)
+            ) as merge,
+        ):
+            await rec.run_delegated_recording("bj", "BJ", 60, recording_id="rec-id")
+        merge.assert_awaited_once()
+        assert os.path.exists(done) is not success
+
+    async def test_restart_scan_does_not_claim_live_result(self, tmp_path, monkeypatch):
+        from app.services.recorder import _recover_pending_done_records
+
+        rec = RecorderManager("bj")
+        rec.is_recording = True
+        rec.session_recording_id = "live"
+        monkeypatch.setattr(RecorderManager, "_instances", {"bj": rec})
+        for rid in ("old", "live"):
+            _write_done_record(str(tmp_path), rid, "bj", [str(tmp_path / f"{rid}.webm")])
+        with (
+            patch("app.services.recorder.settings.OUTPUT_DIR", str(tmp_path)),
+            patch.object(rec, "_handle_soop_parts", AsyncMock()) as handle,
+        ):
+            await _recover_pending_done_records()
+        assert rec.session_recording_id == "live"
+        handle.assert_awaited_once()
+        assert handle.await_args.kwargs["recording_id"] == "old"
+
     @pytest.mark.asyncio
     async def test_timeout_recovers_matching_done_record(self, tmp_path, monkeypatch):
         """대기 시간 초과 시 일치하는 완료 기록만 회수해 같은 후처리 경로로 넘긴다."""

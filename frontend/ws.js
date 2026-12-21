@@ -1,43 +1,44 @@
 import { CONFIG } from './config.js';
-import { fetchActiveJobs, fetchChannels, fetchSummary } from './api.js';
+import { apiFetch, fetchActiveJobs, fetchChannels, fetchSummary } from './api.js';
 
-let ws = null;
 let wsReconnectDelay = CONFIG.WS_INITIAL_RECONNECT_DELAY;
 
-export function initWebSocket() {
-    const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${location.host}/ws`;
-    const apiKey = localStorage.getItem('sr2_api_key') || '';
-    const authSuffix = apiKey ? `?api_key=${encodeURIComponent(apiKey)}` : '';
+function reconnect() {
+    setTimeout(initWebSocket, wsReconnectDelay);
+    wsReconnectDelay = Math.min(wsReconnectDelay * 2, CONFIG.WS_MAX_RECONNECT_DELAY);
+}
 
-    ws = new WebSocket(wsUrl + authSuffix);
+export async function initWebSocket() {
+    try {
+        const res = await apiFetch(`${CONFIG.API_BASE}/ws-ticket`, {
+            method: 'POST', promptForKey: false, signal: AbortSignal.timeout(10000)
+        });
+        if (!res.ok) return reconnect();
+        const { ticket } = await res.json();
+        if (!ticket) return reconnect();
+        const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(`${protocol}//${location.host}/ws`);
+        ws.onopen = () => ws.send(ticket);
+        ws.onclose = reconnect;
+        ws.onmessage = onMessage;
+    } catch {
+        reconnect();
+    }
+}
 
-    ws.onopen = () => {
-        console.log('[WS] 실시간 연결 수립됨');
-        wsReconnectDelay = CONFIG.WS_INITIAL_RECONNECT_DELAY;
-    };
-
-    ws.onmessage = (event) => {
-        try {
-            const msg = JSON.parse(event.data);
+function onMessage(event) {
+    try {
+        const msg = JSON.parse(event.data);
+        if (msg.event === 'ready') {
+            wsReconnectDelay = CONFIG.WS_INITIAL_RECONNECT_DELAY;
+        } else if (msg.event === 'ping') {
+            event.target.send('pong');
+        } else {
             handleWsEvent(msg.event, msg.data);
-        } catch (e) {
-            console.error('[WS] 메시지 파싱 실패:', e);
         }
-    };
-
-    ws.onclose = () => {
-        console.log(`[WS] 연결 해제됨. ${wsReconnectDelay / 1000}초 후 재연결 시도...`);
-        setTimeout(() => {
-            wsReconnectDelay = Math.min(wsReconnectDelay * 2, CONFIG.WS_MAX_RECONNECT_DELAY);
-            initWebSocket();
-        }, wsReconnectDelay);
-    };
-
-    ws.onerror = (err) => {
-        console.error('[WS] 에러 발생:', err);
-        ws.close();
-    };
+    } catch {
+        console.error('[WS] 메시지 처리 실패');
+    }
 }
 
 function handleWsEvent(eventType, data) {

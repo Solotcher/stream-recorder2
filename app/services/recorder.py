@@ -95,7 +95,8 @@ async def _recover_pending_done_records() -> None:
             continue
         channel_name = os.path.basename(record_dir)
         manager = RecorderManager.get_instance(record["bj_id"])
-        manager.session_recording_id = record["recording_id"]
+        if manager.is_recording and manager.session_recording_id == record["recording_id"]:
+            continue
         logger.info(f"[{channel_name}] 재시작 완료 기록 회수 — 파트 {len(record['parts'])}개")
         await manager._handle_soop_parts(
             record["bj_id"],
@@ -160,9 +161,11 @@ class RecorderManager:
             pid = info.get("pid")
             meta = info.get("metadata", {})
             try:
-                proc = psutil.Process(pid)
+                proc = info["process"] if "process" in info else psutil.Process(pid)
                 manager = cls.get_instance(ch_id)
                 manager.is_recording = True
+                manager.restore_pending = proc is None
+                manager._restored = True
                 manager.process = proc
                 manager.session_platform = meta.get("platform", "unknown")
                 manager.session_channel_name = meta.get("name", ch_id)
@@ -171,9 +174,13 @@ class RecorderManager:
                 manager.output_path = meta.get("output_path", "")
                 manager.session_part = meta.get("part", 0)
 
-                logger.info(
-                    f"복구됨(Re-attached): [{ch_id}] PID={pid} ({manager.session_channel_name})"
-                )
+                if proc is not None:
+                    logger.info(f"재부착: [{ch_id}] PID={pid} ({manager.session_channel_name})")
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    continue
+                spawn_background_task(manager._watch_restored(info), name=f"restore-{ch_id}")
             except psutil.NoSuchProcess:
                 pass
 
@@ -186,8 +193,42 @@ class RecorderManager:
         else:
             spawn_background_task(_recover_pending_done_records(), name="soop-done-recovery")
 
+    async def _watch_restored(self, info: dict) -> None:
+        """권한 보류를 재확인하고, 원래 녹화 태스크가 없는 재부착 세션을 정리한다."""
+        from app.utils.process_state import verified_process
+
+        while self._restored:
+            await asyncio.sleep(15)
+            try:
+                if self.restore_pending:
+                    self.process = verified_process(info)
+                    self.restore_pending = False
+                if self.process is not None and self.process.is_running():
+                    continue
+            except psutil.AccessDenied:
+                continue
+            except psutil.NoSuchProcess:
+                logger.info(f"[{self.channel_id}] 재부착 프로세스 종료")
+            await self._finish_restored()
+
+    async def _finish_restored(self) -> None:
+        """재부착이 확인된 녹화만 후처리한다. 재시작 전 종료 코드는 알 수 없다."""
+        from app.core.logger import set_trace_id
+
+        name = self.session_channel_name
+        token = set_trace_id(f"REC-{self.channel_id}-RESTORED")
+        try:
+            if self.process is not None and _is_valid_recording(self.output_path):
+                await self._handle_completion(None, b"", name)
+        except Exception as exc:
+            self._handle_record_error(name, exc)
+        finally:
+            self.restore_pending = self._restored = False
+            await self._finalize_recording(name, token)
+
     def __init__(self, channel_id: str) -> None:
         self.channel_id = channel_id
+        self.restore_pending = self._restored = False
         self.process: Any = None
         self.is_recording = False
         self.output_path = ""
@@ -420,7 +461,9 @@ class RecorderManager:
                     )
             elif result.get("status") == "completed":
                 parts = result.get("parts") or []
-                await self._handle_soop_parts(bj_id, channel_name, parts)
+                await self._handle_soop_parts(
+                    bj_id, channel_name, parts, recording_id=self.session_recording_id
+                )
             else:
                 reason = str(result.get("reason", "알 수 없는 오류"))
                 logger.error(f"[{channel_name}]({bj_id}) 워커 녹화 오류: {reason}")
@@ -451,7 +494,7 @@ class RecorderManager:
             return False
         output_dir = os.path.join(settings.OUTPUT_DIR, safe_text(channel_name))
         record = load_done_record(output_dir, self.session_recording_id)
-        if record is None:
+        if record is None or record["bj_id"] != bj_id:
             return False
         logger.info(
             f"[{channel_name}]({bj_id}) SOOP 완료 기록 회수 — 파트 {len(record['parts'])}개 후처리"
@@ -568,7 +611,8 @@ class RecorderManager:
             return
 
         try:
-            await process_soop_concat(output_dir, base_filename, channel_name)
+            if not await process_soop_concat(output_dir, base_filename, channel_name):
+                return
             # 병합까지 성공 — 녹화 성공으로 실패 streak 초기화 (P1)
             soop_failure_gate.reset(bj_id)
             # 티켓 C — 최종 산출물까지 확인됐으므로 완료 기록을 정리한다
@@ -655,7 +699,7 @@ class RecorderManager:
         return masked
 
     async def _handle_completion(
-        self, returncode: int, stderr_bytes: bytes, channel_name: str
+        self, returncode: int | None, stderr_bytes: bytes, channel_name: str
     ) -> None:
         """프로세스 종료 후 상태 로깅 및 후처리를 디스패치한다."""
         if returncode != 0 and stderr_bytes:
@@ -688,15 +732,20 @@ class RecorderManager:
                 return
 
             logger.info(f"[{channel_name}] 녹화 프로세스 트리를 강제 종료합니다.")
+            process = self.process
             await self._kill_process_tree(channel_name)
-            await self._async_safe_kill(channel_name)
+            if self.process is process:
+                await self._async_safe_kill(channel_name)
         finally:
             reset_trace_id(token)
 
     async def _kill_process_tree(self, channel_name: str) -> None:
+        process = self.process
+        restored = self._restored
+
         def _graceful_then_force() -> None:
             try:
-                parent = psutil.Process(self.process.pid)
+                parent = process if restored else psutil.Process(process.pid)
                 targets = [parent, *parent.children(recursive=True)]
             except psutil.NoSuchProcess:
                 return

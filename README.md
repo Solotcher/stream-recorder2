@@ -144,6 +144,17 @@ powershell -File scripts\check_and_record.ps1 -Platform tiktok -User @streamer -
 `API_KEY=change-me-to-a-long-random-string` (실제 사용 값 아님 — 긴 무작위
 문자열로 교체). 예시 값을 그대로 쓰지 마세요.
 
+대시보드는 `POST /api/ws-ticket`에 `X-API-Key` 헤더를 보내 30초짜리 일회용 티켓을 받습니다.
+`/ws`에 연결한 뒤 5초 이내에 첫 메시지로 티켓을 보내며, 재연결할 때마다 새로 발급받습니다.
+기존 `?api_key=...` 연결은 거부되므로 서버와 대시보드를 함께 업데이트하세요.
+
+HTTPS 역프록시 뒤에서 서버가 보는 주소나 프로토콜이 브라우저와 다르면 `data/.env`에
+`ALLOWED_ORIGINS=https://recorder.example.com`처럼 실제 공개 출처를 등록하세요.
+기본 포트가 아니면 포트까지 포함하고 끝에 `/`를 붙이지 않습니다. `*`는 WebSocket 출처를 허용하지 않습니다.
+
+SOOP WebM 자동 변환에는 하드링크를 지원하는 출력 볼륨이 필요합니다. 지원하지 않으면
+기존 MP4를 덮거나 복사 중인 파일을 노출하지 않도록 변환을 중단하고 WebM 원본을 보존합니다.
+
 ### 주요 기능
 
 상단 헤더의 탭 2개와 ☀/🌙 테마 토글, ⚙️ 설정 버튼으로 구성됩니다.

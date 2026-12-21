@@ -1041,8 +1041,9 @@ def test_accept_transition_targets_state_key_with_recording_id():
 # ── 티켓 C — Redis 유실 대비 완료 기록(요청별 원자 저장) ─────────────────────
 
 
+@pytest.mark.parametrize("keyed", [True, False])
 @pytest.mark.asyncio
-async def test_publish_failure_preserves_finalized_parts_for_recovery(tmp_path, monkeypatch):
+async def test_publish_failure_preserves_finalized_parts_for_recovery(tmp_path, monkeypatch, keyed):
     """Redis 발행 실패 후에도 완료 기록이 공유 출력 아래 남아 회수 근거가 된다.
 
     완료 기록은 발행보다 먼저 임시 파일로 쓰고 같은 디렉터리에서 원자 교체한다
@@ -1057,6 +1058,7 @@ async def test_publish_failure_preserves_finalized_parts_for_recovery(tmp_path, 
     monkeypatch.setattr(worker, "start_recording", AsyncMock(return_value=parts))
     client = AsyncMock()
     client.rpush = AsyncMock(side_effect=ConnectionError("redis down"))
+    client.set = AsyncMock(side_effect=ConnectionError("redis down"))
 
     await worker._handle_request(
         client,
@@ -1065,9 +1067,16 @@ async def test_publish_failure_preserves_finalized_parts_for_recovery(tmp_path, 
             "output_dir": out_dir,
             "duration_seconds": 60,
             "recording_id": recording_id,
+            "keyed_result": keyed,
         },
     )
 
+    if keyed:
+        client.set.assert_awaited_once()
+        client.rpush.assert_not_called()
+    else:
+        client.rpush.assert_awaited_once()
+        client.set.assert_not_called()
     record_path = build_done_record_path(out_dir, recording_id)
     assert os.path.exists(record_path), "발행 실패 시에도 완료 기록이 남아야 한다"
     with open(record_path, encoding="utf-8") as f:

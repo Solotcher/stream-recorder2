@@ -26,7 +26,7 @@ router = APIRouter()
 async def get_active_records() -> dict[str, Any]:
     """현재 녹화 중인 세션 목록 반환 (SessionManager + RecorderManager 조합)"""
     active_jobs = []
-    for ch_id, recorder in RecorderManager._instances.items():
+    for ch_id, recorder in RecorderManager.get_all_instances().items():
         if recorder.is_recording:
             session = SessionManager.get_session(ch_id)
             started_at = session.started_at.isoformat() if session and session.started_at else None
@@ -120,7 +120,7 @@ async def _execute_recording(
         )
     meta = await extractor.get_metadata()
     final_ch_name = meta.get("channel_name", ch_name)
-    await trigger_recording(
+    started = await trigger_recording(
         channel_id,
         platform,
         final_ch_name,
@@ -131,6 +131,12 @@ async def _execute_recording(
         resolution=resolution,
         duration_seconds=duration_seconds,
     )
+    if not started:
+        # 디스크 게이트 등으로 미기동 — 성공으로 포장하지 않고 400으로 안내한다.
+        raise HTTPException(
+            status_code=400,
+            detail="녹화를 시작하지 못했습니다. 디스크 여유 공간(최소 5GB) 또는 서버 로그를 확인하세요.",
+        )
     if record_type == "manual":
         await broadcast_event(
             "recording_started",
@@ -190,6 +196,8 @@ async def stop_recording_manual(channel_id: str) -> dict[str, str]:
     recorder = RecorderManager.get_instance(channel_id)
     if recorder.is_recording:
         if recorder.process is None:
+            if getattr(recorder, "restore_pending", False) is True:
+                return {"status": "unsupported", "detail": "프로세스 권한 확인 중 — 정지 보류"}
             # 위임 녹화(SOOP 브라우저 워커) — 앱→워커 정지 프로토콜 (P2):
             # 요청 큐에 정지 제어 메시지를 발행한다. 발행은 비동기 요청이며
             # 워커가 마감·변환·병합·텔레그램까지 기존 파이프라인으로 처리한다.
