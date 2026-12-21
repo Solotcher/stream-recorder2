@@ -37,6 +37,11 @@ class TestConstants:
 # ── 병합 재진입 멱등성 (검수 I7 — 동시 디스패치/재진입이 완성본을 덮어쓰는 문제) ──
 
 
+def _mock_background_task():
+    """예약만 검증하는 테스트에서는 실행하지 않는 코루틴을 닫는다."""
+    return patch("app.services.merger.spawn_background_task", side_effect=lambda coro: coro.close())
+
+
 @pytest.mark.asyncio
 async def test_concat_skips_when_final_exists(tmp_path):
     """최종 파일이 이미 있으면 파트를 건드리지 않고 끝낸다."""
@@ -91,7 +96,7 @@ async def test_concat_removes_own_marker_on_success(tmp_path):
 
     with (
         patch("app.services.merger.send_telegram_message", new=AsyncMock()),
-        patch("app.services.merger.spawn_background_task"),
+        _mock_background_task(),
         patch.object(merger, "_run_ffmpeg_async", new=AsyncMock(return_value=(0, ""))),
         patch.object(merger, "_verify_output_or_revert", new=AsyncMock(return_value=8192)),
     ):
@@ -356,10 +361,11 @@ class TestWaitFfmpegProc:
         mock_proc = MagicMock()
         mock_proc.poll.return_value = None
 
-        with patch(
-            "app.services.merger.asyncio.wait_for",
-            side_effect=TimeoutError("Timeout!"),
-        ):
+        async def timeout_task(coro, timeout):
+            coro.close()
+            raise TimeoutError("Timeout!")
+
+        with patch("app.services.merger.asyncio.wait_for", new=timeout_task):
             rc, err = await _wait_ffmpeg_proc(mock_proc, 1)
         assert rc == -1
         assert err == b""
@@ -445,7 +451,7 @@ class TestNotifyConcatSuccess:
     def test_sends_telegram_message(self):
 
         with (
-            patch("app.services.merger.asyncio.create_task"),
+            _mock_background_task(),
             patch("app.services.merger.send_telegram_message") as mock_send,
         ):
             _notify_concat_success("ch1", 5, 10485760, "output.mp4")
@@ -495,7 +501,7 @@ class TestProcessRemuxing:
             ),
             patch("app.services.merger.send_telegram_message", new=AsyncMock()),
             patch("app.services.uploader.upload_file") as mock_upload,
-            patch("app.services.merger.asyncio.create_task"),
+            _mock_background_task(),
         ):
             await process_remuxing("/tmp/input.ts", "ch1")
         mock_upload.assert_called_once()
@@ -536,7 +542,7 @@ class TestProcessSoopConcat:
             patch("app.services.merger.os.rename") as mock_rename,
             patch("app.services.merger.send_telegram_message", new=AsyncMock()),
             patch("app.services.uploader.upload_file"),
-            patch("app.services.merger.asyncio.create_task"),
+            _mock_background_task(),
         ):
             await process_soop_concat("/tmp", "base", "ch1")
         mock_rename.assert_called_once_with("/tmp/base_part1.ts", os.path.join("/tmp", "base.ts"))
@@ -572,7 +578,7 @@ class TestConcatSoopParts:
             ),
             patch("app.services.merger._notify_concat_success"),
             patch("app.services.uploader.upload_file"),
-            patch("app.services.merger.asyncio.create_task"),
+            _mock_background_task(),
             patch("app.services.merger.os.path.exists", return_value=True),
             patch("app.services.merger.os.remove"),
         ):
@@ -597,7 +603,7 @@ class TestConcatSoopParts:
             ),
             patch("app.services.merger._notify_concat_success"),
             patch("app.services.uploader.upload_file"),
-            patch("app.services.merger.asyncio.create_task"),
+            _mock_background_task(),
             patch("app.services.merger.os.path.exists", return_value=True),
             patch("app.services.merger.os.remove"),
         ):

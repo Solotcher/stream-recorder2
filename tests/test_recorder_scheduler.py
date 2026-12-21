@@ -205,7 +205,10 @@ class TestTriggerRecording:
             patch("app.services.scheduler.generate_filename", return_value="test.mp4"),
             patch("app.services.scheduler.build_output_path", return_value="/tmp/test.mp4"),
             patch("app.services.scheduler.StreamlinkCommandBuilder") as mock_builder_cls,
-            patch("app.services.scheduler.spawn_background_task") as mock_spawn,
+            patch(
+                "app.services.scheduler.spawn_background_task",
+                side_effect=lambda coro: coro.close(),
+            ) as mock_spawn,
         ):
             mock_session = MagicMock()
             mock_session.started_at = "now"
@@ -608,7 +611,10 @@ class TestDispatchSoopConcat:
             patch("app.worker.tasks.process_soop_concat_celery_task") as mock_task,
             patch("app.services.scheduler.settings.OUTPUT_DIR", "/tmp"),
             patch("app.services.merger.process_soop_concat", new=AsyncMock()) as mock_local,
-            patch("app.services.scheduler.asyncio.create_task"),
+            patch(
+                "app.services.scheduler.spawn_background_task",
+                side_effect=lambda coro: coro.close(),
+            ),
         ):
             mock_task.apply_async.side_effect = RuntimeError("Celery down")
             _dispatch_soop_concat(mock_session)

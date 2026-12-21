@@ -2,7 +2,6 @@
 시스템 상태 조회(Health Check) 및 메트릭 API 엔드포인트.
 """
 
-from datetime import datetime
 from time import monotonic as _monotonic
 
 from fastapi import APIRouter
@@ -10,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from app.core.config import settings
 from app.core.logger import logger
-from app.services.monitor_service import check_system_health, get_metrics
+from app.services.monitor_service import check_system_health, get_metrics, utc_timestamp
 from app.utils.event_bus import ws_manager
 
 router = APIRouter(tags=["Monitoring"])
@@ -48,7 +47,7 @@ async def health_check():
 def _error_health_response(error: str) -> dict:
     return {
         "status": "unhealthy",
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": utc_timestamp(),
         "error": error,
     }
 
@@ -67,7 +66,7 @@ async def health_ready():
         logger.error(f"Readiness check failed: {exc}")
         return JSONResponse(
             status_code=503,
-            content={"status": "unhealthy", "timestamp": datetime.utcnow().isoformat()},
+            content={"status": "unhealthy", "timestamp": utc_timestamp()},
         )
 
     overall = health.get("status", "unhealthy")
@@ -76,10 +75,10 @@ async def health_ready():
             status_code=503,
             content={
                 "status": overall,
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": utc_timestamp(),
             },
         )
-    return {"status": overall, "timestamp": datetime.utcnow().isoformat()}
+    return {"status": overall, "timestamp": utc_timestamp()}
 
 
 # 전체 라벨(worst wins)로는 원인을 알 수 없다 — redis 오류도 "degraded"가

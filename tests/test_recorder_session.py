@@ -226,7 +226,9 @@ class TestRecorderStartStop:
             patch("app.services.recorder.broadcast_event", new=AsyncMock()),
             patch("app.services.session_manager.SessionManager.end_session"),
             patch("app.services.recorder.unregister_process"),
-            patch("app.services.recorder.spawn_background_task") as mock_spawn,
+            patch(
+                "app.services.recorder.spawn_background_task", side_effect=lambda coro: coro.close()
+            ) as mock_spawn,
         ):
             await r.start_record(["cmd"], "/tmp/out.ts", "test_ch")
         # 실행 예외는 에러 알림 태스크로 위임되고, 종료 상태도 정리된다
@@ -404,7 +406,9 @@ class TestRecorderStartStop:
         r = RecorderManager.get_instance("ch_test")
         with (
             patch("app.services.recorder.send_error_alert", new=AsyncMock()),
-            patch("app.services.recorder.spawn_background_task") as mock_spawn,
+            patch(
+                "app.services.recorder.spawn_background_task", side_effect=lambda coro: coro.close()
+            ) as mock_spawn,
         ):
             r._handle_record_error("test_ch", ValueError("test error"))
         # 에러 알림은 백그라운드 태스크로 위임된다

@@ -332,7 +332,10 @@ class TestBackgroundUpdates:
         from app.utils.dependency_manager import schedule_background_updates_async
 
         with (
-            patch("app.utils.dependency_manager.asyncio.create_task") as mock_task,
+            patch(
+                "app.utils.dependency_manager.spawn_background_task",
+                side_effect=lambda coro: coro.close(),
+            ) as mock_task,
             patch("app.utils.dependency_manager.settings.YTDLP_PATH", "/usr/bin/yt-dlp"),
         ):
             await schedule_background_updates_async()

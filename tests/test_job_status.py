@@ -167,7 +167,7 @@ class TestHeartbeatWiring:
             patch.object(merger, "_run_ffmpeg_async", new=AsyncMock(return_value=(0, ""))),
             patch.object(merger, "_verify_output_or_revert", new=AsyncMock(return_value=1024)),
             patch.object(merger, "send_telegram_message", new=AsyncMock()),
-            patch.object(merger, "spawn_background_task"),
+            patch.object(merger, "spawn_background_task", side_effect=lambda coro: coro.close()),
         ):
             asyncio.run(merger.process_remuxing(str(ts_file), "chan"))
 

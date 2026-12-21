@@ -1,10 +1,9 @@
 import asyncio
 import os
 import secrets
-import sys
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from time import monotonic
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -20,10 +19,6 @@ from app.services.scheduler import init_scheduler, shutdown_scheduler
 from app.services.worker_monitor import CeleryWorkerMonitor
 from app.utils.event_bus import ws_manager
 
-# Windows ─ ProactorEventLoop 강제 설정 (subprocess 비동기 실행 대응)
-if sys.platform == "win32":
-    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -35,7 +30,7 @@ async def lifespan(app: FastAPI):
 async def _lifespan_startup(app: FastAPI):
     logger.info(f"{settings.APP_NAME} {settings.VERSION} 가 시작되었습니다.")
     set_startup_time()
-    app.state.startup_time = datetime.utcnow()
+    app.state.startup_time = datetime.now(UTC).replace(tzinfo=None)
 
     from app.utils.runtime_guard import RuntimeAlreadyRunningError, RuntimeGuard
 

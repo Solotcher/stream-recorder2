@@ -1,7 +1,7 @@
 import asyncio
 import shutil
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from app.core.config import settings
@@ -21,6 +21,11 @@ _startup_time: float = time.time()
 _disk_alert_gate = FailureStreakGate()
 
 _COOKIE_VALIDATORS = {"soop": validate_soop_cookie, "chzzk": validate_chzzk_cookie}
+
+
+def utc_timestamp() -> str:
+    """기존 상태 API의 오프셋 없는 UTC 문자열 형식을 유지한다."""
+    return datetime.now(UTC).replace(tzinfo=None).isoformat()
 
 
 def set_startup_time() -> None:
@@ -168,7 +173,7 @@ async def check_system_health() -> dict[str, Any]:
 
     return {
         "status": overall,
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": utc_timestamp(),
         "uptime_seconds": get_uptime(),
         "components": components,
     }
