@@ -67,6 +67,7 @@ class StorageManager:
 
         try:
             for root, _dirs, files in os.walk(base_dir):
+                _dirs[:] = [d for d in _dirs if d != ".integrity"]
                 for f in files:
                     file_path = os.path.join(root, f)
                     if StorageManager._is_protected(file_path):
@@ -108,13 +109,16 @@ class StorageManager:
 
     @staticmethod
     def _delete_candidate_files(candidates: list[str]) -> tuple[int, int, list[str]]:
+        from scripts.media_integrity import remove_verified
+
         deleted_count = 0
         freed_bytes = 0
         errors = []
         for file_path in candidates:
             try:
                 size = os.path.getsize(file_path)
-                os.remove(file_path)
+                if not remove_verified(settings.OUTPUT_DIR, file_path):
+                    continue
                 deleted_count += 1
                 freed_bytes += size
                 logger.info(f"정리 완료: {file_path} ({size // (1024 * 1024)}MB)")

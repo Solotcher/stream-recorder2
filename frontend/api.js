@@ -160,6 +160,59 @@ export async function fetchChannels() {
     }
 }
 
+const inspectionLabels = new Map([
+    ['ok', '정상'], ['pending', '검사 대기'], ['checking', '검사 중'],
+    ['partial', '부분 녹화'], ['damaged', '손상'], ['failed', '검사 실패']
+]);
+
+function storageText(bytes) {
+    if (!Number.isFinite(bytes)) return '—';
+    const unit = bytes >= 1e9 ? 3 : bytes >= 1e6 ? 2 : bytes >= 1e3 ? 1 : 0;
+    return `${+(bytes / 1000 ** unit).toFixed(2)} ${['B', 'KB', 'MB', 'GB'][unit]}`;
+}
+
+function recoveryText(job) {
+    if (!Number.isInteger(job.reconnects)) return '재연결 정보 없음';
+    const seconds = n => Number.isFinite(n) ? `${+n.toFixed(2)}초` : '미상';
+    return `재연결 ${job.reconnects}회 · 누락 ${seconds(job.missing_seconds)} · 복구 ${seconds(job.recovered_seconds)} · 미복구 ${seconds(job.remaining_seconds)}`;
+}
+
+function renderHistory(rows, seconds) {
+    let estimate = '—';
+    if (Number.isFinite(seconds)) {
+        const hours = Math.floor(seconds / 3600);
+        const mins = Math.floor(seconds % 3600 / 60);
+        estimate = seconds < 60 ? '1분 미만' : `${hours ? hours + '시간 ' : ''}${mins}분`;
+    }
+    _setText('diskEstimate', `예상 녹화 가능 ${estimate}`);
+    const list = document.getElementById('recentRecordings');
+    if (!list) return;
+    const items = (rows ?? []).slice(0, 10).map(row => {
+        const item = document.createElement('li');
+        const name = document.createElement('strong');
+        const time = document.createElement('time');
+        const state = document.createElement('b');
+        const detail = document.createElement('span');
+        name.textContent = row.name;
+        const end = new Date(row.ended_at * 1000);
+        time.dateTime = end.toISOString();
+        time.textContent = end.toLocaleString('ko-KR', {
+            month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+        });
+        state.textContent = inspectionLabels.get(row.state) ?? '미확인';
+        state.dataset.result = row.state;
+        detail.textContent = recoveryText(row);
+        item.append(name, state, time, detail);
+        return item;
+    });
+    if (!items.length) {
+        const empty = document.createElement('li');
+        empty.textContent = rows ? '아직 종료된 녹화가 없습니다.' : '검사 결과를 확인할 수 없습니다.';
+        items.push(empty);
+    }
+    list.replaceChildren(...items);
+}
+
 export async function fetchActiveJobs() {
     const seq = ++_pollSeq.jobs;
     try {
@@ -168,6 +221,10 @@ export async function fetchActiveJobs() {
         if (seq !== _pollSeq.jobs) return; // 느린 이전 응답 폐기(검수 I11)
         const tbody = document.getElementById('activeJobsTbody');
         if (!tbody) return;
+        if (!res.ok || !Array.isArray(data.data)) throw new Error('녹화 현황 조회 실패');
+        _setText('recordingNotice', '');
+        renderHistory(data.recent, data.disk_seconds);
+        const focused = tbody.contains(document.activeElement) ? document.activeElement.dataset.id : null;
         tbody.innerHTML = '';
 
         const activeChannels = data.data;
@@ -184,7 +241,8 @@ export async function fetchActiveJobs() {
                 const diffMs = new Date() - new Date(ch.started_at);
                 const hours = Math.floor(diffMs / 3600000);
                 const mins = Math.floor((diffMs % 3600000) / 60000);
-                elapsed = hours > 0 ? `${hours}시간 ${mins}분` : `${mins}분`;
+                const secs = Math.floor(diffMs / 1000) % 60;
+                if (diffMs >= 0) elapsed = [hours, mins, secs].map(n => String(n).padStart(2, '0')).join(':');
             }
 
             const badgeLabel = ch.record_type === 'manual' ?
@@ -202,9 +260,18 @@ export async function fetchActiveJobs() {
                     <button class="btn" style="color:var(--danger); border-color:rgba(218,54,51,0.5); margin-left:8px; padding:3px 8px; font-size:0.8em;" data-action="stop-channel" data-id="${escapeHtml(ch.id)}"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg> 중지</button>
                 </td>
             `;
+            const rate = Number.isFinite(ch.bytes_per_second) ? `${storageText(ch.bytes_per_second)}/s` : '—';
+            const details = document.createElement('div');
+            details.className = 'recording-metrics';
+            details.textContent = `저장 속도 ${rate} · 현재 파일 ${storageText(ch.size_bytes)} · ${recoveryText(ch)}`;
+            tr.cells[4].append(details);
             tbody.appendChild(tr);
+            if (focused === ch.id) tr.querySelector('button').focus({ preventScroll: true });
         });
     } catch (e) {
+        if (seq !== _pollSeq.jobs) return;
+        _setText('recordingNotice', '녹화 현황을 갱신하지 못했습니다. 마지막 조회 결과입니다.');
+        _setText('diskEstimate', '예상 녹화 가능 —');
         console.error("Active Jobs 갱신 실패:", e);
     }
 }

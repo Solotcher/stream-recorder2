@@ -296,12 +296,15 @@ def _setup_remux_failure(tmp_path, worker, monkeypatch, *, timeout=False, partia
     ts = tmp_path / "a.ts"
     ts.write_bytes(b"x" * 4096)
     mp4 = tmp_path / "a.mp4"
-    if partial:
-        mp4.write_bytes(b"y" * 500)  # ffmpeg가 남긴 부분 출력
+    monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        "scripts.media_integrity._inspect", lambda p: {"state": "ok", "audio": True}
+    )
 
     if timeout:
 
         def fake_run(*a, **k):
+            Path(a[0][-1]).write_bytes(b"y" * 500)
             raise sp.TimeoutExpired(cmd="ffmpeg", timeout=1)
     else:
 
@@ -310,6 +313,8 @@ def _setup_remux_failure(tmp_path, worker, monkeypatch, *, timeout=False, partia
             stderr = b"boom"
 
         def fake_run(*a, **k):
+            if partial:
+                Path(a[0][-1]).write_bytes(b"y" * 500)
             return FakeProc()
 
     monkeypatch.setattr(remuxer_mod.subprocess, "run", fake_run)
@@ -323,6 +328,7 @@ def test_remux_failure_removes_partial_mp4(tmp_path, fake_redis, monkeypatch):
     ts, mp4 = _setup_remux_failure(tmp_path, worker, monkeypatch)
 
     assert worker.remux(str(ts)) is False
+    assert not list(tmp_path.glob("*.tmp.mp4"))
     assert not mp4.exists(), "실패 시 부분 mp4가 남아 재시도가 영구 차단된다"
 
 
@@ -331,6 +337,7 @@ def test_remux_timeout_removes_partial_mp4(tmp_path, fake_redis, monkeypatch):
     ts, mp4 = _setup_remux_failure(tmp_path, worker, monkeypatch, timeout=True)
 
     assert worker.remux(str(ts)) is False
+    assert not list(tmp_path.glob("*.tmp.mp4"))
     assert not mp4.exists(), "타임아웃 시 부분 mp4가 남아 재시도가 영구 차단된다"
 
 

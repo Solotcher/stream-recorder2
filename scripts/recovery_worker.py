@@ -27,7 +27,11 @@ import html
 import json
 import logging
 import os
-import shutil
+
+if __package__:
+    from scripts import media_integrity as integrity
+else:
+    import media_integrity as integrity
 import subprocess
 import sys
 import time
@@ -296,7 +300,11 @@ class RecoveryWorker:
             if not path.is_file():
                 continue
             rel_parts = path.relative_to(self.output_dir).parts[:-1]
-            if any(part in self.exclude_dirs for part in rel_parts):
+            if (
+                ".integrity" in rel_parts
+                or path.name.endswith(".tmp.mp4")
+                or any(part in self.exclude_dirs for part in rel_parts)
+            ):
                 continue
             if self._is_intermediate_name(path.name):
                 continue
@@ -485,17 +493,15 @@ class RecoveryWorker:
 
         orig = Path(original)
         recovered = orig.with_name(orig.stem + "_recovered.mp4")
-        damage_dir = orig.parent / "_손상원본"
-        damage_dir.mkdir(parents=True, exist_ok=True)
-
-        target = damage_dir / orig.name
-        if target.exists():
-            # 이름 충돌 — 타임스탬프 접미로 회피
-            ts = time.strftime("%Y%m%d_%H%M%S")
-            target = damage_dir / f"{orig.stem}_{ts}.mp4"
-        shutil.move(str(orig), str(target))
-        shutil.move(str(recovered_tmp), str(recovered))
-        logger.info(f"복구 확정: {recovered.name} (원본 → _손상원본/{target.name})")
+        with integrity.claim(self.output_dir, orig) as held:
+            if not held or not integrity.recoverable(self.output_dir, orig):
+                raise RecoveryDeferredError("원본 보호 중")
+            audio = bool((self._probe(original) or {}).get("a"))
+            os.link(recovered_tmp, recovered)
+            if not integrity.finish_generated(self.output_dir, [], recovered, require_audio=audio):
+                raise ValueError("복구본 검사 실패")
+            Path(recovered_tmp).unlink()
+        logger.info(f"복구 확정: {recovered.name} (원본 보존)")
         return str(recovered)
 
     @staticmethod
@@ -515,6 +521,8 @@ class RecoveryWorker:
         attempted: dict[str, str] = {}
         for path in candidates:
             try:
+                if not integrity.recoverable(self.output_dir, path):
+                    continue
                 verdict = classify_probe_result(self._probe(path))
                 if verdict == "healthy":
                     continue

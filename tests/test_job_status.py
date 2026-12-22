@@ -9,6 +9,8 @@ import asyncio
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 
 def _wait_until(predicate, timeout: float = 2.0) -> bool:
     """조건이 충족될까지 짧은 간격으로 폴링한다 (타임아웃 시 False)."""
@@ -122,6 +124,11 @@ class TestTouchRunning:
 
 
 class TestHeartbeatWiring:
+    @pytest.fixture(autouse=True)
+    def verified(self, monkeypatch):
+        monkeypatch.setattr("scripts.media_integrity.has_space", lambda *args: True)
+        monkeypatch.setattr("scripts.media_integrity.verify", lambda *args: {"state": "ok"})
+
     """하트비트가 실행 윈도우에 감겨 있고 터미널 기록 전에 정지되는지 검증."""
 
     def test_converter_stops_heartbeat_before_terminal_report(self):

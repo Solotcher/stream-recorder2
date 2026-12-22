@@ -29,6 +29,11 @@ import contextlib
 import json
 import logging
 import os
+
+if __package__:
+    from scripts import media_integrity as integrity
+else:
+    import media_integrity as integrity
 import re
 import signal
 import sys
@@ -1480,7 +1485,11 @@ class SoopBrowserWorker:
         part_path = build_part_path(session.output_dir, session.base_name, session.part_number)
         # 파일 핸들은 세션 수명 동안 열어 두어야 청크가 계속 기록된다.
         # 마감은 _close_current_part가 담당한다(with 블록은 세션 생명주기와 맞지 않음).
-        session.current_file = open(part_path, "wb")  # noqa: SIM115
+        if not integrity.protect(
+            os.getenv("OUTPUT_DIR") or session.output_dir, part_path, "recording"
+        ):
+            raise RuntimeError("녹화 경로 보호 실패")
+        session.current_file = open(part_path, "xb")  # noqa: SIM115
         session.current_path = part_path
         session.counter.reset()
         timeout = (
@@ -1579,6 +1588,10 @@ class SoopBrowserWorker:
         if session.current_path is not None:
             try:
                 if os.path.getsize(session.current_path) > 0:
+                    if not integrity.protect(
+                        os.getenv("OUTPUT_DIR") or session.output_dir, session.current_path
+                    ):
+                        logger.error("녹화 보호 상태 갱신 실패: 원본 유지 및 검사 보류")
                     session.parts.append(session.current_path)
                     size_mb = os.path.getsize(session.current_path) / MB
                     logger.info(

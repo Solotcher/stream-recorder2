@@ -1160,7 +1160,7 @@ class TestDelegatedRecordingRunner:
         assert len(alerts) == 2, "새 방송(초기화 후)의 첫 실패는 다시 알림"
 
     @pytest.mark.asyncio
-    async def test_successful_recording_resets_failure_streak(self, tmp_path):
+    async def test_successful_recording_resets_failure_streak(self, tmp_path, valid_media):
         """P1: 녹화 성공(변환·병합 완료)은 streak 초기화 — 다음 실패는 다시 알림."""
         from pathlib import Path
 
@@ -1203,6 +1203,7 @@ class TestDelegatedRecordingRunner:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
+@pytest.mark.usefixtures("valid_media")
 class TestHandleSoopParts:
     """seam 본체 직접 테스트 (T6의 seam mock을 대체 — Ruling T7-4).
 
@@ -1252,8 +1253,8 @@ class TestHandleSoopParts:
             await rec._handle_soop_parts("bj_parts", "BJ", [str(webm1), str(webm2)])
 
         # 변환 성공: 원본 webm 삭제 + mp4 파트 존재
-        assert not webm1.exists()
-        assert not webm2.exists()
+        assert webm1.exists()
+        assert webm2.exists()
         assert (tmp_path / f"{base}_part1.mp4").exists()
         assert (tmp_path / f"{base}_part2.mp4").exists()
         # 자동 병합: 워커 파트명에서 파생한 (output_dir, base, 채널명)으로 호출 (Ruling T7-5)
@@ -1302,49 +1303,40 @@ class TestHandleSoopParts:
         assert (tmp_path / f"{base}_part1.mp4").exists()
         assert (tmp_path / f"{base}_part3.mp4").exists()
         assert webm2.exists()
-        assert not webm1.exists()
-        assert not webm3.exists()
+        assert webm1.exists()
+        assert webm3.exists()
 
     @pytest.mark.asyncio
-    async def test_residual_webm_after_remove_failure_skips_merge_and_alerts(self, tmp_path):
-        """변환 성공+원본 삭제(os.remove) 실패 → 이중 게이트가 병합 차단 (최종 리뷰 #1).
-
-        카운트 게이트(len(converted)==len(parts))는 디스크 상태를 보지 못한다 —
-        잔존 webm이 `{base}_part*.*` glob에 섞이면 혼합 코덱 concat이 되고, 1KB
-        검증을 통과한 깨진 병합이 보존 webm까지 삭제하며 허위 "병합 완료" 알림을
-        보낸다. 병합 직전 디스크 재확인으로 이 분기를 막는다.
-        """
+    async def test_changed_webm_skips_merge_and_alerts(self, tmp_path):
+        """변환 직후 원본이 바뀌면 병합하지 않는다."""
         rec = self._make_recorder()
         base = "soop_bj_parts_20261015_120000"
         webm1 = self._write_webm_part(tmp_path, base, 1)
         webm2 = self._write_webm_part(tmp_path, base, 2)
 
-        real_remove = os.remove
-
-        def flaky_remove(path, *args, **kwargs):
-            # part2만 "변환 성공 원본 삭제 실패" — mp4는 이미 생성돼 있다
-            if str(path) == str(webm2):
-                raise OSError("원본 삭제 실패(파일 잠금)")
-            return real_remove(path)
+        async def change_source(cmd, **kwargs):
+            result = await self._fake_ffmpeg_ok()(cmd, **kwargs)
+            if cmd[cmd.index("-i") + 1] == str(webm2):
+                webm1.write_bytes(b"changed")
+            return result
 
         with (
-            patch("app.services.webm_converter._run_ffmpeg_async", new=self._fake_ffmpeg_ok()),
+            patch("app.services.webm_converter._run_ffmpeg_async", new=change_source),
             patch("app.services.recorder.process_soop_concat", new=AsyncMock()) as mock_concat,
             patch("app.services.recorder.send_error_alert", new=AsyncMock()) as mock_alert,
             patch("app.services.recorder.send_telegram_message", new=AsyncMock()) as mock_msg,
-            patch("os.remove", side_effect=flaky_remove),
         ):
             await rec._handle_soop_parts("bj_parts", "BJ", [str(webm1), str(webm2)])
 
         # 이중 게이트: 잔존 webm 발견 → 병합 스킵 + 카운트 error_alert
         mock_concat.assert_not_called()
         mock_alert.assert_awaited_once()
-        assert "1/2" in mock_alert.call_args.args[2]
+        assert "2/2" in mock_alert.call_args.args[2]
         assert "자동 병합 스킵" in mock_alert.call_args.args[2]
         mock_msg.assert_not_called()
         # 원본 webm 보존 + 성공 mp4 보관 (수동 병합 가능)
         assert webm2.exists()
-        assert not webm1.exists()
+        assert webm1.exists()
         assert (tmp_path / f"{base}_part1.mp4").exists()
         assert (tmp_path / f"{base}_part2.mp4").exists()
 

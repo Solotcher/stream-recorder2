@@ -203,6 +203,9 @@ async def test_short_hls_session_budget(tmp_path, monkeypatch, change):
     "error,status", [(b"HTTP error 403", "partial"), (b"#EXT-X-ENDLIST", "ended")]
 )
 async def test_terminal_signal_no_retry(monkeypatch, tmp_path, error, status):
+    monkeypatch.setattr(
+        "scripts.media_integrity._inspect", lambda p: {"state": "ok", "audio": True}
+    )
     from pathlib import Path
 
     from scripts import soop_hls_recorder as h

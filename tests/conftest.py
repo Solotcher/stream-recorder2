@@ -20,6 +20,15 @@ os.makedirs(_TEST_DB_DIR, exist_ok=True)
 os.environ.setdefault("STREAMREC_DB_DIR", _TEST_DB_DIR)
 
 
+@pytest.fixture
+def valid_media(tmp_path, monkeypatch):
+    """합성 바이트를 쓰는 흐름 테스트에서 디코더만 대체한다."""
+    monkeypatch.setattr("app.core.config.settings.OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        "scripts.media_integrity._inspect", lambda path: {"state": "ok", "audio": True}
+    )
+
+
 @pytest.fixture(autouse=True)
 def _soop_dispatch_off_by_default(monkeypatch):
     """SOOP 워커 디스패치를 항상 실패(False)로 고정 — 기존 경로 폴백 검증 보존.

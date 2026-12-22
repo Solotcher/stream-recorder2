@@ -249,12 +249,12 @@ class TestRecorderStartStop:
         mock_evt.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_execute_subprocess(self):
+    async def test_execute_subprocess(self, tmp_path, valid_media):
         r = RecorderManager.get_instance("ch_test")
         r.session_platform = "twitch"
         r.session_title = "Test Live"
         r.session_record_type = "scheduled"
-        r.output_path = "/tmp/out.ts"
+        r.output_path = str(tmp_path / "out.ts")
         r.session_part = 1
 
         mock_proc = AsyncMock()
@@ -564,7 +564,9 @@ class TestRecoveryWiring:
         assert os.path.exists(done)
 
     @pytest.mark.parametrize("success", [True, False])
-    async def test_redis_completion_discards_record_only_after_merge(self, tmp_path, success):
+    async def test_redis_completion_discards_record_only_after_merge(
+        self, tmp_path, success, valid_media
+    ):
         parts = [str(tmp_path / f"video_part{i}.webm") for i in (1, 2)]
         for i in (1, 2):
             (tmp_path / f"video_part{i}.mp4").write_bytes(b"converted")
@@ -675,7 +677,7 @@ class TestRecoveryWiring:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["changed", "stopped", "expired", "persistent", "ended"])
-async def test_direct_recovery_budget_and_stop(case, tmp_path, monkeypatch):
+async def test_direct_recovery_budget_and_stop(case, tmp_path, monkeypatch, valid_media):
     import asyncio
     from pathlib import Path
     from unittest.mock import AsyncMock
@@ -704,7 +706,14 @@ async def test_direct_recovery_budget_and_stop(case, tmp_path, monkeypatch):
     manager._execute_subprocess = execute
     manager._handle_completion = AsyncMock()
     monkeypatch.setattr(dr, "DELAYS", (0, 0, 0) if case != "stopped" else (10,))
-    monkeypatch.setattr(dr, "merge_recovery_parts", lambda *args: case == "ended")
+
+    def merge(parts, target):
+        if case == "ended":
+            Path(target).write_bytes(b"merged")
+            return True
+        return False
+
+    monkeypatch.setattr(dr, "merge_recovery_parts", merge)
     recovery = dr.DirectRecovery("a", refresh, None)
     manager.recovery = recovery
     if case == "expired":

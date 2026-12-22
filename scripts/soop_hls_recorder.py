@@ -27,6 +27,15 @@ import urllib.parse
 from pathlib import Path
 from uuid import uuid4
 
+if __package__:
+    from scripts import media_integrity as integrity
+else:
+    import media_integrity as integrity
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.utils import hls_gap
+
 logger = logging.getLogger("soop_hls_recorder")
 
 BASE_API_URL = "https://live.sooplive.com/afreeca/player_live_api.php"
@@ -246,10 +255,13 @@ async def record_hls(
     if not math.isfinite(duration_seconds) or duration_seconds <= 0:
         raise ValueError("녹화 시간은 양수여야 합니다")
     parts = []
+    gaps = []
     info = await resolve_recording_stream(bj_id, proxy_url)
     try:
         async with asyncio.timeout(duration_seconds + 90):
-            status = await _collect(info, bj_id, proxy_url, output_path, duration_seconds, parts)
+            status = await _collect(
+                info, bj_id, proxy_url, output_path, duration_seconds, parts, gaps
+            )
     except TimeoutError:
         if not parts:
             raise
@@ -257,9 +269,7 @@ async def record_hls(
     if not parts:
         raise RuntimeError("ffmpeg 출력 없음")
     result_path = parts[0]
-    if len(parts) > 1:
-        if not __package__:
-            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    if len(parts) > 1 and status != "partial":
         from app.utils.recovery_parts import merge_recovery_parts
 
         target = str(Path(output_path).with_name(f"recovered-{uuid4().hex}.ts"))
@@ -267,8 +277,24 @@ async def record_hls(
             result_path = target
         else:
             status = "partial"
+    root = Path(output_path).resolve().parent
+    if status == "partial":
+        for part in parts:
+            if not integrity.protect(root, part, "partial"):
+                logger.warning("부분 녹화 보호 상태 갱신 실패: 원본 유지")
+    elif not await asyncio.to_thread(integrity.finish, root, parts, result_path):
+        status = "damaged" if "손상:" in integrity.describe(root, *parts, result_path) else "failed"
+    hls_gap.finalize(gaps, status in ("completed", "ended"))
+    for gap in gaps:
+        logger.info(
+            "구간 복구: %s, 보충 %.2f초, 남은 누락 %s",
+            gap["reason"],
+            gap["recovered_seconds"],
+            gap["remaining_seconds"],
+        )
     return dict(
         info,
+        gaps=gaps,
         output_path=result_path,
         bytes=os.path.getsize(result_path),
         parts=parts,
@@ -290,7 +316,7 @@ def _duration(path):
         return 0
 
 
-async def _collect(first, bj_id, proxy, output, remaining, parts):
+async def _collect(first, bj_id, proxy, output, remaining, parts, gaps):
     from aiohttp import ClientError
 
     info = first
@@ -308,18 +334,36 @@ async def _collect(first, bj_id, proxy, output, remaining, parts):
         target = Path(output)
         if delay or os.path.lexists(target):
             target = target.with_name(f"{target.stem}.retry-{uuid4().hex}{target.suffix}")
-        status, remaining = await _take(info, str(target), remaining, parts)
+        same_level = all(
+            first.get(k) and first[k] == info.get(k) for k in ("width", "height", "name")
+        )
+        url = info.get("url") if delay and same_level else None
+        headers = {"Referer": PAGE_REFERER, "User-Agent": USER_AGENT}
+        async with hls_gap.alongside(
+            target.resolve().parent, parts, str(target), url, gaps, headers=headers
+        ):
+            capture_info = dict(info, recovery_probe=True) if url else info
+            status, remaining = await _take(capture_info, str(target), remaining, parts)
         if status != "retry":
             return status
     return "partial"
 
 
 async def _take(info, path, remaining, parts):
+    root = Path(path).resolve().parent
+    if not integrity.protect(root, path, "recording"):
+        raise RuntimeError("녹화 경로 보호 실패")
+    protected = True
     try:
         code, error = await _capture(info, path, remaining)
     finally:
         if os.path.isfile(path) and os.path.getsize(path):
             parts.append(path)
+            if not integrity.protect(root, path, "pending"):
+                logger.error("녹화 보호 상태 갱신 실패: 원본 유지")
+                protected = False
+    if not protected:
+        return "partial", remaining
     if re.search(rb"\b(?:401|403)\b|Permission denied|No space left|Error writing", error):
         return "partial", remaining
     if not parts or parts[-1] != path:
@@ -389,6 +433,7 @@ async def _capture(info, output_path, duration_seconds):
         "copy",
         "-mpegts_copyts",
         "1",
+        *(["-flush_packets", "1"] if info.get("recovery_probe") else []),
         "-f",
         "mpegts",
         output_path,
@@ -421,6 +466,9 @@ def remux_ts_to_mp4(ts_path: str, delete_source: bool = True) -> str | None:
         logger.warning(f"TS→MP4 변환 대상이 아님 — 스킵: {ts_path}")
         return None
     mp4_path = ts_path[:-3] + ".mp4"
+    root = Path(ts_path).resolve().parent
+    if not integrity.has_space(root, [ts_path]) or integrity.verify(root, ts_path)["state"] != "ok":
+        return None
     result = subprocess.run(
         [
             FFMPEG_BIN,
@@ -442,8 +490,10 @@ def remux_ts_to_mp4(ts_path: str, delete_source: bool = True) -> str | None:
     if result.returncode != 0 or not os.path.exists(mp4_path):
         logger.error(f"TS→MP4 리먹스 실패: {result.stderr[-300:] if result.stderr else ''}")
         return None
+    if not integrity.finish_generated(root, [ts_path], mp4_path):
+        return None
     if delete_source:
-        os.remove(ts_path)
+        integrity.remove_verified(root, ts_path)
     return mp4_path
 
 

@@ -1,0 +1,108 @@
+import subprocess
+
+import pytest
+
+from scripts import media_integrity as mi
+
+
+@pytest.fixture
+def clip(tmp_path):
+    path = tmp_path / "clip.ts"
+    path.write_bytes(b"video")
+    return path
+
+
+def test_only_verified_unchanged_file_can_be_released(tmp_path, clip, monkeypatch):
+    calls = []
+
+    def inspect(path):
+        calls.append(path)
+        return {"state": "ok", "audio": True}
+
+    monkeypatch.setattr(mi, "_inspect", inspect)
+    assert mi.protect(tmp_path, clip, "pending")
+    assert not mi.can_release(tmp_path, clip)
+    assert mi.verify(tmp_path, clip)["state"] == "ok"
+    assert not mi.can_release(tmp_path, clip)
+    assert mi.finish(tmp_path, [clip], clip)
+    assert len(calls) == 1 and mi.can_release(tmp_path, clip)
+    clip.write_bytes(b"replacement")
+    assert not mi.can_release(tmp_path, clip)
+
+
+def test_missing_audio_keeps_original(tmp_path, clip, monkeypatch):
+    result = tmp_path / "final.mp4"
+    result.write_bytes(b"silent")
+    monkeypatch.setattr(mi, "_inspect", lambda path: {"state": "ok", "audio": path == clip})
+    assert not mi.finish(tmp_path, [clip], result)
+    assert not mi.can_release(tmp_path, clip) and not mi.can_release(tmp_path, result)
+    assert clip.exists()
+
+
+@pytest.mark.parametrize("state", ["recording", "partial"])
+def test_protected_never_released(tmp_path, clip, state, monkeypatch):
+    monkeypatch.setattr(mi, "_inspect", lambda path: {"state": "ok", "audio": False})
+    clip.unlink()
+    assert mi.protect(tmp_path, clip, state)
+    clip.write_bytes(b"video")
+    assert not mi.finish(tmp_path, [clip], clip)
+    assert not mi.can_release(tmp_path, clip)
+
+
+def test_broken_record_and_busy_lock_fail_closed(tmp_path, clip):
+    assert mi.protect(tmp_path, clip, "pending")
+    record = next((tmp_path / ".integrity").glob("*.json"))
+    record.write_text("{")
+    assert not mi.can_release(tmp_path, clip)
+    assert not mi.finish(tmp_path, [clip], clip)
+    with mi.claim(tmp_path, clip) as held:
+        assert held
+        with mi.claim(tmp_path, clip) as second:
+            assert not second
+
+
+@pytest.mark.parametrize("exc", [FileNotFoundError(), subprocess.TimeoutExpired("ffmpeg", 1)])
+def test_check_failure_not_corruption(tmp_path, clip, exc, monkeypatch):
+    def fail(path):
+        raise exc
+
+    monkeypatch.setattr(mi, "_inspect", fail)
+    assert mi.verify(tmp_path, clip)["state"] == "failed"
+    assert not mi.can_release(tmp_path, clip)
+
+
+def test_change_while_decoding(tmp_path, clip, monkeypatch):
+    def inspect(path):
+        path.write_bytes(b"updated")
+        return {"state": "ok", "audio": True}
+
+    monkeypatch.setattr(mi, "_inspect", inspect)
+    assert mi.verify(tmp_path, clip)["state"] == "failed"
+    assert not mi.can_release(tmp_path, clip)
+
+
+def test_failed_group_publish_keeps_all_files(tmp_path, clip, monkeypatch):
+    target = tmp_path / "final.mp4"
+    target.write_bytes(b"final")
+    write = mi._write
+
+    def fail_last(root, path, **data):
+        if path == target and data["phase"] == "released":
+            raise OSError("full")
+        write(root, path, **data)
+
+    monkeypatch.setattr(mi, "_write", fail_last)
+    monkeypatch.setattr(mi, "_inspect", lambda p: {"state": "ok", "audio": False})
+    assert not mi.finish(tmp_path, [clip], target)
+    assert not mi.can_release(tmp_path, clip)
+
+
+def test_timeout_record_is_retryable(tmp_path, clip, monkeypatch):
+    def timeout(path):
+        raise subprocess.TimeoutExpired("ffmpeg", 1)
+
+    monkeypatch.setattr(mi, "_inspect", timeout)
+    mi.verify(tmp_path, clip)
+    assert mi._read(tmp_path, clip)["state"] == "failed"
+    monkeypatch.setattr(mi, "_inspect", lambda path: {"state": "ok", "audio": False})
+    assert mi.finish(tmp_path, [clip], clip)

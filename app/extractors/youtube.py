@@ -243,7 +243,11 @@ class YouTubeExtractor(BaseExtractor):
             "--wait-for-video",
             "30-120",
             "-f",
-            "best/bestvideo[ext=mp4]+bestaudio[ext=m4a]",
+            "best/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=mp4]",
+            # 라이브 기본 TS 대신 정지 시에도 완료된 조각을 읽을 수 있는 MP4로 저장한다.
+            "--no-hls-use-mpegts",
+            "--downloader-args",
+            "ffmpeg_o:-bsf:a aac_adtstoasc -movflags +frag_keyframe+delay_moov+default_base_moof -flush_packets 1",
             "--merge-output-format",
             "mp4",
         ]

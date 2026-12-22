@@ -14,6 +14,7 @@ import psutil
 from app.commands.filename_generator import safe_text
 from app.core.config import settings
 from app.core.logger import logger
+from app.services import recording_dashboard
 from app.services.merger import process_soop_concat
 from app.services.webm_converter import (
     convert_webm_to_mp4,
@@ -24,11 +25,17 @@ from app.utils.alert_suppressor import soop_failure_gate
 from app.utils.async_tasks import spawn_background_task
 from app.utils.event_bus import broadcast_event
 from app.utils.process_state import register_process, unregister_process
+from app.utils.recovery_parts import youtube_tracks_aligned
 from app.utils.soop_dispatcher import await_soop_completion
 from app.utils.telegram_bot import send_error_alert, send_telegram_message
+from app.utils.youtube_retry import YOUTUBE_STALL
+from scripts import media_integrity as integrity
 from scripts.soop_browser_worker import DONE_RECORD_PREFIX, build_done_record_path
 
 FLV_MIN_VALID_BYTES = 4096
+YOUTUBE_START_SECONDS = 150  # 방송 준비 대기 최대 1회(120초)와 초기 수신 여유
+YOUTUBE_STALL_SECONDS = 60
+YOUTUBE_POLL_SECONDS = 5
 
 
 # ── 티켓 C — SOOP 완료 기록 회수 (Redis 완료 통지 유실·앱 재시작 대비) ────────
@@ -350,6 +357,13 @@ class RecorderManager:
             if self._stop_requested:
                 break
             returncode, stderr_bytes = await self._execute_subprocess(cmd, channel_name)
+            if stderr_bytes.startswith(YOUTUBE_STALL) and not _is_valid_recording(output_path):
+                if not integrity.protect(settings.OUTPUT_DIR, output_path, "partial"):
+                    logger.warning("[%s] 정체 파일 부분 보호 갱신 실패", channel_name)
+                if self.recovery:
+                    self.recovery.status = "partial"
+                    self.blocked_broadcast = self.recovery.key
+                return
             if _is_valid_recording(output_path):
                 recorded = True
                 if self.recovery:
@@ -543,11 +557,15 @@ class RecorderManager:
         )
 
         converted: list[str] = []
+        owner = self.session_owner
+        current_session = self.is_recording and recording_id == self.session_recording_id
         for part in parts:
             # 티켓 C — 이미 변환된 파트(원본 없음+MP4 존재)는 재처리하지 않는다:
             # 재회수 재시도가 기존 결과물을 덮어쓰지 않게 하는 안전망이다.
             done_mp4 = os.path.splitext(part)[0] + ".mp4"
-            if not os.path.exists(part) and os.path.exists(done_mp4):
+            if integrity.intermediate(settings.OUTPUT_DIR, part, done_mp4) or (
+                not os.path.exists(part) and os.path.exists(done_mp4)
+            ):
                 converted.append(done_mp4)
                 continue
             # convert_webm_to_mp4는 내부에서 asyncio.run을 쓰는 동기 함수 —
@@ -556,6 +574,15 @@ class RecorderManager:
             if mp4_path is not None:
                 converted.append(mp4_path)
 
+        # 시작 시 회수한 이전 녹화는 같은 채널의 현재 세션과 관리자를 공유한다.
+        if (
+            current_session
+            and owner is self.session_owner
+            and recording_id == self.session_recording_id
+        ):
+            self.dashboard_parts = converted + [
+                p for p in parts if os.path.splitext(p)[0] + ".mp4" not in converted
+            ]
         if not converted:
             # 0-파트와 변환 전멸은 알림 문구를 나눈다 (Fix Round 3 ③):
             # 파트가 애초에 없으면 "원본 WebM 보존됨"은 허위 단서가 된다.
@@ -612,7 +639,10 @@ class RecorderManager:
         # 동작)이 된다 — 1KB 검증을 통과한 깨진 병합이 보존 webm까지 삭제하고
         # 허위 "병합 완료" 알림을 보내는 분기(RF#3/#6)를 여기서 막는다.
         residual_webm = glob.glob(os.path.join(output_dir, f"{base_filename}_part*.webm"))
-        if residual_webm:
+        if any(
+            not integrity.intermediate(settings.OUTPUT_DIR, p, os.path.splitext(p)[0] + ".mp4")
+            for p in residual_webm
+        ):
             if soop_failure_gate.should_alert(bj_id):
                 await send_error_alert(
                     channel_name,
@@ -639,6 +669,7 @@ class RecorderManager:
 
         self.is_recording = False
         self.process = None
+        recording_dashboard.remember(self, channel_name)
         self._reset_session_state()
         event = {"id": self.channel_id, "name": channel_name}
         if self.recovery:
@@ -672,6 +703,10 @@ class RecorderManager:
 
         if self._stop_requested:
             return -1, b""
+        if self.output_path and not integrity.protect(
+            settings.OUTPUT_DIR, self.output_path, "recording"
+        ):
+            raise RuntimeError("녹화 경로 보호 실패")
         self.process = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.DEVNULL,
@@ -691,7 +726,10 @@ class RecorderManager:
             await self._kill_process_tree(channel_name)
 
         try:
-            _, stderr_bytes = await self.process.communicate()
+            if self.session_platform == "youtube" and self.output_path:
+                stderr_bytes = await self._youtube_output(channel_name)
+            else:
+                _, stderr_bytes = await self.process.communicate()
         except asyncio.CancelledError:
             if self.process.returncode is None:
                 await self._kill_process_tree(channel_name)
@@ -700,6 +738,33 @@ class RecorderManager:
         returncode = self.process.returncode
         logger.info(f"[{channel_name}] 프로세스 종료. Return Code: {returncode}")
         return returncode, stderr_bytes
+
+    async def _youtube_output(self, name):
+        """출력 증가가 멈추면 해당 프로세스만 종료하고 기존 세션 복구로 넘긴다."""
+        process = self.process
+        done = asyncio.create_task(process.communicate())
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + YOUTUBE_START_SECONDS
+        size = 0
+        try:
+            while not done.done():
+                await asyncio.wait({done}, timeout=YOUTUBE_POLL_SECONDS)
+                if done.done() or self._stop_requested or process is not self.process:
+                    break
+                try:
+                    current = os.path.getsize(self.output_path)
+                except OSError:
+                    current = 0
+                if current > size:
+                    size, deadline = current, clock() + YOUTUBE_STALL_SECONDS
+                elif clock() >= deadline and process.returncode is None:
+                    logger.warning("[%s] YouTube 저장 정체: 수집 종료", name)
+                    await self._kill_process_tree(name)
+                    return YOUTUBE_STALL + (await done)[1]
+            return (await done)[1]
+        finally:
+            done.cancel()
+            await asyncio.gather(done, return_exceptions=True)
 
     @staticmethod
     def _mask_sensitive_args(cmd: list[str]) -> list[str]:
@@ -730,12 +795,38 @@ class RecorderManager:
         self, returncode: int | None, stderr_bytes: bytes, channel_name: str
     ) -> None:
         """프로세스 종료 후 상태 로깅 및 후처리를 디스패치한다."""
+        if (
+            self.session_platform == "youtube"
+            and self.output_path
+            and (
+                stderr_bytes.startswith(YOUTUBE_STALL)
+                or not await asyncio.to_thread(youtube_tracks_aligned, self.output_path)
+            )
+        ):
+            if self.recovery:
+                self.recovery.status = "partial"
+                self.blocked_broadcast = self.recovery.key
+            if not integrity.protect(settings.OUTPUT_DIR, self.output_path, "partial"):
+                logger.warning("YouTube 부분 녹화 보호 상태 갱신 실패")
+            logger.warning("YouTube 수신 정체 또는 트랙 시간축 미확인: 원본 보존, 후처리 중단")
+            return
         if returncode != 0 and stderr_bytes:
             stderr_text = stderr_bytes.decode("utf-8", errors="replace")[-1000:]
             logger.warning(f"[{channel_name}] 프로세스 stderr: {stderr_text}")
 
         from app.services.post_processing import dispatch_post_processing
 
+        if self.output_path and os.path.isfile(self.output_path):
+            if not integrity.protect(settings.OUTPUT_DIR, self.output_path, "pending"):
+                logger.warning("보호 상태 유지: 자동 후처리 보류")
+                return
+            if not self._restored:
+                spawn_background_task(
+                    dispatch_post_processing(
+                        self.output_path, channel_name, self.session_platform, self.session_part
+                    )
+                )
+                return
         await dispatch_post_processing(
             output_path=self.output_path,
             channel_name=channel_name,

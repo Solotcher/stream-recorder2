@@ -89,7 +89,7 @@ async def test_pending_rechecks_then_releases_ended_session(monkeypatch):
     [(True, 8192, False), (True, 8192, True), (False, 8192, False), (True, 0, False)],
 )
 async def test_restored_completion_only_for_verified_output(
-    tmp_path, monkeypatch, verified, size, fails
+    tmp_path, monkeypatch, verified, size, fails, valid_media
 ):
     from app.services.recorder import RecorderManager
     from app.utils import process_state

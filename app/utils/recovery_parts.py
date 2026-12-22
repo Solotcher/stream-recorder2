@@ -26,15 +26,26 @@ def _inspect(path):
     duration = float(meta["format"]["duration"])
     if not math.isfinite(start + duration) or start <= 0 or duration <= 0:
         raise ValueError("원본 시간축 미확인")
-    interval = f"%+3,{start + duration - 4}%" if duration > 7 else "%"
-    packets = _probe(
+    # 짧은 TS에서 구간 탐색이 끝부분을 누락하면 첫 3초가 끝으로 오인된다.
+    tail = f"{start + duration - 10:.6f}%"
+    packets = _packets(path, f"%+3,{tail}" if duration > 60 else "%")
+    bounds = {s["codec_type"]: _bounds(s, packets) for s in streams}
+    if duration > 60 and any(abs(end - start - duration) > 1 for _, _, end, _ in bounds.values()):
+        packets.extend(_packets(path, tail))
+        bounds = {s["codec_type"]: _bounds(s, packets) for s in streams}
+        if any(abs(end - start - duration) > 1 for _, _, end, _ in bounds.values()):
+            raise ValueError("끝 패킷 미확인")
+    return bounds
+
+
+def _packets(path, interval):
+    return _probe(
         path,
         "-read_intervals",
         interval,
         "-show_entries",
         "packet=stream_index,dts_time,duration_time",
     )["packets"]
-    return {s["codec_type"]: _bounds(s, packets) for s in streams}
 
 
 def _bounds(stream, packets):
@@ -62,6 +73,25 @@ def _bounds(stream, packets):
 _INVALID = (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError)
 
 
+def youtube_tracks_aligned(path):
+    """완성된 YouTube 파일의 영상·음성 시작과 끝이 250ms 이내인지 확인한다."""
+    try:
+        streams = _probe(path, "-show_entries", "stream=codec_type,start_time,duration")["streams"]
+        edges = {}
+        for stream in streams:
+            kind = stream["codec_type"]
+            if kind not in ("video", "audio"):
+                continue
+            start = float(stream["start_time"])
+            duration = float(stream["duration"])
+            if kind in edges or not math.isfinite(start + duration) or duration <= 0:
+                return False
+            edges[kind] = (start, start + duration)
+        return all(abs(v - a) <= 0.25 for v, a in zip(edges["video"], edges["audio"], strict=True))
+    except _INVALID:
+        return False
+
+
 def continuous_parts(parts: list[str]) -> bool:
     """두 트랙의 경계가 각각 한 프레임 이내인지 확인한다."""
     if len(parts) < 2:
@@ -80,6 +110,49 @@ def continuous_parts(parts: list[str]) -> bool:
         return False
 
 
+def _order(path):
+    streams = _probe(path, "-show_streams")["streams"]
+    return tuple(s["codec_type"] for s in streams)
+
+
+def _stage(path, destination, order):
+    """concat은 인덱스로 연결하므로 트랙 순서가 다른 TS만 재배치한다."""
+    if not order or _order(path) == order:
+        os.link(path, destination)
+        return
+    if sorted(order) != ["audio", "video"]:
+        raise ValueError("트랙 구성 불명")
+    maps = [arg for kind in order for arg in ("-map", f"0:{kind[0]}:0")]
+    subprocess.run(
+        [
+            os.getenv("FFMPEG_PATH") or "ffmpeg",
+            "-nostdin",
+            "-n",
+            "-v",
+            "error",
+            "-xerror",
+            "-copyts",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "mpegts",
+            "-i",
+            path,
+            *maps,
+            "-c",
+            "copy",
+            "-mpegts_copyts",
+            "1",
+            "-f",
+            "mpegts",
+            destination,
+        ],
+        check=True,
+        timeout=120,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def merge_recovery_parts(parts: list[str], target: str) -> bool:
     """별도 출력에만 확정하고 모든 입력을 유지한다."""
     if os.path.lexists(target) or not continuous_parts(parts):
@@ -88,9 +161,10 @@ def merge_recovery_parts(parts: list[str], target: str) -> bool:
         with TemporaryDirectory(dir=Path(target).parent) as folder:
             root = Path(folder)
             names = []
+            order = _order(parts[0]) if any(Path(p).suffix == ".piece" for p in parts) else None
             for n, path in enumerate(parts):
                 name = f"part{n}"
-                os.link(path, root / name)
+                _stage(path, root / name, order)
                 names.append(f"file {name}\n")
             listing = root / "list.txt"
             listing.write_text("".join(names), encoding="ascii")

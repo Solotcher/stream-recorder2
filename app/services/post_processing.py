@@ -10,12 +10,16 @@ recorder.py의 start_record() 내부에 하드코딩되어 있던 플랫폼별 �
 - SoopPartHandler: 파트 대기 알림 (SOOP)
 """
 
+import asyncio
 from abc import ABC, abstractmethod
 
+from app.core.config import settings
 from app.core.logger import logger
+from app.services.job_status import report_job, start_job_heartbeat
 from app.services.prom_exporter import RECORDINGS_FAILED, RECORDINGS_TOTAL
 from app.utils.async_tasks import spawn_background_task
-from app.utils.telegram_bot import send_telegram_message
+from app.utils.telegram_bot import send_error_alert, send_telegram_message
+from scripts import media_integrity as integrity
 
 
 class PostProcessingHandler(ABC):
@@ -90,7 +94,19 @@ class DirectMp4Handler(PostProcessingHandler):
 
     async def handle(
         self, output_path: str, channel_name: str, platform: str, session_part: int = 0
-    ) -> None:
+    ) -> bool:
+        report_job("integrity", output_path, "running")
+        stop = start_job_heartbeat("integrity", output_path)
+        try:
+            ok = await asyncio.to_thread(integrity.finish, settings.OUTPUT_DIR, [], output_path)
+        finally:
+            stop()
+        if not ok:
+            detail = integrity.describe(settings.OUTPUT_DIR, output_path)
+            report_job("integrity", output_path, "failed", detail=detail)
+            await send_error_alert(channel_name, "녹화 검사 보류", detail)
+            return False
+        report_job("integrity", output_path, "completed", 100.0)
         platform_name = self.PLATFORM_NAMES.get(platform, platform)
         await send_telegram_message(f"<b>{channel_name}</b> {platform_name} 녹화 완료. (.mp4)")
 
@@ -98,6 +114,7 @@ class DirectMp4Handler(PostProcessingHandler):
         from app.services.uploader import upload_file
 
         spawn_background_task(upload_file(output_path, channel_name))
+        return True
 
 
 class SoopPartHandler(PostProcessingHandler):
@@ -140,9 +157,10 @@ async def dispatch_post_processing(
         f"[{channel_name}] 후처리 디스패치: {handler.__class__.__name__} (platform={platform})"
     )
     try:
-        await handler.handle(output_path, channel_name, platform, session_part)
+        result = await handler.handle(output_path, channel_name, platform, session_part)
     except Exception:
         RECORDINGS_FAILED.labels(platform).inc()
         raise
     else:
-        RECORDINGS_TOTAL.labels(platform).inc()
+        counter = RECORDINGS_FAILED if result is False else RECORDINGS_TOTAL
+        counter.labels(platform).inc()

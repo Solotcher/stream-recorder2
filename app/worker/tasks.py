@@ -154,7 +154,17 @@ def _maybe_merge_after_conversion(webm_path: str) -> None:
     parts_dir = os.path.dirname(webm_path)
     mp4_parts = glob.glob(os.path.join(parts_dir, f"{base}_part*.mp4"))
     residual_webm = glob.glob(os.path.join(parts_dir, f"{base}_part*.webm"))
-    if not mp4_parts or residual_webm:
+    from app.core.config import settings
+    from scripts.media_integrity import intermediate
+
+    if (
+        not settings.SOOP_AUTO_MERGE
+        or not mp4_parts
+        or any(
+            not intermediate(settings.OUTPUT_DIR, p, os.path.splitext(p)[0] + ".mp4")
+            for p in residual_webm
+        )
+    ):
         logger.info(
             f"[Celery] 병합 조건 미충족 — 변환만 완료 "
             f"(mp4 {len(mp4_parts)}개, webm 잔존 {len(residual_webm)}개): {base}"

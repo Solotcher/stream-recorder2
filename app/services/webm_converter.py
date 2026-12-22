@@ -31,6 +31,7 @@ from app.services.job_status import report_job, start_job_heartbeat
 
 # ffmpeg 실행 프리미티브 재사용 (Ruling T7-6 — 중복 구현 금지)
 from app.services.merger import MIN_VALID_SIZE_BYTES, _run_ffmpeg_async, resolve_ffmpeg_path
+from scripts import media_integrity as integrity
 
 # 파트 1개(SOOP_SPLIT_SIZE_MB=500 상한) 트랜스코딩 여유 — libx264는 리먹스보다
 # 수 배 느리므로 merger의 DEFAULT_REMUX_TIMEOUT(120초)을 쓰지 않는다.
@@ -158,6 +159,17 @@ def convert_webm_to_mp4(webm_path: str) -> str | None:
         logger.warning(f"WebM→MP4 변환 대상이 아님 — 스킵: {webm_path}")
         return None
 
+    if integrity.verify(settings.OUTPUT_DIR, webm_path)["state"] != "ok":
+        report_job(
+            "conversion",
+            webm_path,
+            "failed",
+            detail=integrity.describe(settings.OUTPUT_DIR, webm_path),
+        )
+        return None
+    if not integrity.has_space(settings.OUTPUT_DIR, [webm_path]):
+        report_job("conversion", webm_path, "failed", detail="저장 공간 부족 또는 확인 불가")
+        return None
     report_job("conversion", webm_path, "running", 0.0)
     stop_heartbeat = start_job_heartbeat("conversion", webm_path)
     mp4_path = webm_path[: -len(".webm")] + ".mp4"
@@ -182,8 +194,18 @@ def convert_webm_to_mp4(webm_path: str) -> str | None:
         return None
 
     logger.info(f"WebM→MP4 변환 성공 — 원본 webm 삭제: {webm_path}")
+    retain = should_auto_merge("soop")
+    if not integrity.finish_generated(settings.OUTPUT_DIR, [webm_path], mp4_path, retain=retain):
+        report_job(
+            "conversion",
+            webm_path,
+            "failed",
+            detail=integrity.describe(settings.OUTPUT_DIR, webm_path, mp4_path),
+        )
+        return None
     try:
-        os.remove(webm_path)
+        if not retain:
+            integrity.remove_verified(settings.OUTPUT_DIR, webm_path)
     except OSError as e:
         # 변환은 성공했다 — 삭제 실패는 경고만 (mp4는 이미 유효)
         logger.warning(f"변환 성공 원본 삭제 실패 ({webm_path}): {e}")

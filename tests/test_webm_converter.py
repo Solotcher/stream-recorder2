@@ -15,7 +15,7 @@ from app.services.webm_converter import (
 
 
 @pytest.fixture(autouse=True)
-def video_probe(monkeypatch):
+def video_probe(monkeypatch, valid_media):
     monkeypatch.setattr("app.services.webm_converter.report_job", lambda *a, **kw: None)
     monkeypatch.setattr("app.services.webm_converter.start_job_heartbeat", lambda *a: lambda: None)
     result = SimpleNamespace(
@@ -72,12 +72,13 @@ def test_reject_unsafe_conversion(tmp_path, monkeypatch, video_probe, failure):
     assert webm.read_bytes() == b"original"
     if failure in ("collision", "existing"):
         assert final.read_bytes() == b"previous"
-        assert set(tmp_path.iterdir()) == {webm, final}
+        assert set(tmp_path.iterdir()) == {webm, final, tmp_path / ".integrity"}
     else:
-        assert list(tmp_path.iterdir()) == [webm]
+        assert set(tmp_path.iterdir()) == {webm, tmp_path / ".integrity"}
 
 
 def test_convert_produces_mp4(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.core.config.settings.SOOP_AUTO_MERGE", False)
     """변환 성공 시 .mp4 파일이 생성되고 원본 webm은 삭제된다 (ffmpeg 경계 mock)."""
     webm = tmp_path / "soop_test.webm"
     webm.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 100)

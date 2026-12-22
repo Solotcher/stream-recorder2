@@ -3,6 +3,7 @@ import subprocess
 
 from app.core.config import settings
 from app.core.logger import logger
+from scripts import media_integrity as integrity
 
 _REMOTE_DISABLED_WARNING = "RCLONE_REMOTE가 설정되어 있지 않아 업로드를 건너뜁니다."
 
@@ -12,6 +13,14 @@ async def upload_file(file_path: str, channel_name: str) -> None:
         logger.info(_REMOTE_DISABLED_WARNING)
         return
 
+    with integrity.claim(settings.OUTPUT_DIR, file_path) as held:
+        if not held or not integrity.can_release(settings.OUTPUT_DIR, file_path):
+            logger.warning("무결성 미확인: 자동 업로드 보류")
+            return
+        await _upload_verified(file_path, channel_name)
+
+
+async def _upload_verified(file_path, channel_name):
     remote_dest = f"{settings.RCLONE_REMOTE}/{channel_name}"
     logger.info(f"[{channel_name}] 클라우드 업로드 시작 ({settings.RCLONE_REMOTE}): {file_path}")
 

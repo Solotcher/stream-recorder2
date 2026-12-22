@@ -329,6 +329,45 @@ h3 {
     overflow-x: auto;
 }
 
+.recording-metrics, .recording-history {
+    font-variant-numeric: tabular-nums;
+    font-size: .875rem;
+    line-height: 1.65;
+    overflow-wrap: anywhere;
+}
+.recording-metrics {
+    max-width: 25rem;
+    margin-top: .5rem;
+    white-space: normal;
+    text-wrap: pretty;
+}
+.history-note, #recentRecordings {
+    margin: 0;
+    padding: 0;
+    color: var(--sub);
+}
+#recordingNotice:empty { display: none; }
+#recentRecordings li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: .25rem 1rem;
+    align-items: baseline;
+    border-top: 1px solid var(--rule);
+    padding-block: .75rem;
+}
+#recentRecordings { margin-top: .75rem; }
+#recentRecordings strong, #recentRecordings b { color: var(--ink); }
+#recentRecordings [data-result="ok"] { color: var(--ok); }
+#recentRecordings :is([data-result="damaged"], [data-result="partial"], [data-result="failed"]),
+#recordingNotice { color: var(--danger); }
+@media (max-width: 900px) {
+    #recentRecordings li > :is(time, span) { grid-column: 1 / -1; }
+    .table-container table:has(#activeJobsTbody) { min-width: 0; }
+    table:has(#activeJobsTbody) thead { position: absolute; clip-path: inset(50%); }
+    #activeJobsTbody tr { display: grid; padding-block: .5rem; border-bottom: 1px solid var(--rule); }
+    #activeJobsTbody td { border: 0; padding: .25rem 0; overflow-wrap: anywhere; }
+}
+
 table {
     width: 100%;
     border-collapse: collapse;

@@ -5,14 +5,17 @@ GET /records/active, POST /records/manual/start, POST /channel/{id}/start|stop ì
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
 from app.api.schemas import ManualRecordRequest
 from app.core.logger import logger
+from app.services import recording_dashboard as dashboard
 from app.services.recorder import RecorderManager
 from app.services.session_manager import SessionManager
+from app.services.storage_manager import StorageManager
 from app.utils.channel_db import get_channel
 from app.utils.cookie_manager import get_platform_cookies
 from app.utils.event_bus import broadcast_event
@@ -40,9 +43,17 @@ async def get_active_records() -> dict[str, Any]:
                     "record_type": session.record_type if session else "scheduled",
                     "started_at": started_at,
                     "is_recording": True,
+                    **dashboard.active(recorder),
                 }
             )
-    return {"status": "success", "data": active_jobs}
+    rates = [job["bytes_per_second"] for job in active_jobs]
+    free = StorageManager.get_disk_usage().get("free_gb") if rates and all(rates) else None
+    return {
+        "status": "success",
+        "data": active_jobs,
+        "recent": await asyncio.to_thread(dashboard.recent),
+        "disk_seconds": dashboard.estimate(free, rates),
+    }
 
 
 async def _initiate_recording(

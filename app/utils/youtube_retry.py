@@ -10,6 +10,8 @@ yt-dlp 녹화가 403/포맷 오류로 즉사하지 않도록 stderr에서 재시
 """
 
 # 재시도 가능한 yt-dlp 실패 문구 (전부 소문자로 비교)
+YOUTUBE_STALL = b"YOUTUBE_STALL\n"
+
 RETRYABLE_YTDLP_FAILURE_PHRASES: tuple[str, ...] = (
     "403 forbidden",  # PO 토큰/쿠키 거부
     "http error 403",
