@@ -253,6 +253,8 @@ async def check_disk_usage_and_alert() -> None:
 async def check_cookie_expiry() -> None:
     """등록 쿠키를 하루 1회 검증 — 만료는 '조용한 녹화 누락'의 원인."""
     for platform, validator in _COOKIE_VALIDATORS.items():
+        if platform == "soop" and not settings.SOOP_AUTO_ENABLED:
+            continue
         cookies = get_platform_cookies(platform)
         if not cookies:
             continue

@@ -527,12 +527,20 @@ async def _run_scheduled_check(ch: dict) -> None:
         reset_trace_id(token)
 
 
+def _monitor_channels() -> list[dict]:
+    """등록 정보는 그대로 두고 자동 감지 대상만 제한한다."""
+    channels = get_all_channels()
+    if settings.SOOP_AUTO_ENABLED:
+        return channels
+    return [ch for ch in channels if ch.get("platform") != "soop"]
+
+
 async def _scheduled_check_sweep() -> None:
     """60초 스윕: scheduled_check 채널 중 주기가 도래한 것만 라이브 체크한다."""
     if _shutdown_event.is_set():
         return
 
-    channels = get_all_channels()
+    channels = _monitor_channels()
     now = time.monotonic()
     due = []
     for ch in channels:
@@ -559,7 +567,7 @@ async def check_all_channels() -> None:
 
     clock_token = set_trace_id("SCH-GLOBAL-CLOCK")
     try:
-        channels = get_all_channels()
+        channels = _monitor_channels()
         # 예약 채널은 예약 스윕잡이 관리한다 — 30초 폴러와 이중 녹화하지 않는다
         active_channels = [
             ch

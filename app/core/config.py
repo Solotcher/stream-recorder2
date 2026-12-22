@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     # SOOP 19+ 쿠키 검증 프로브 채널(운영자가 확인한 상시 19+ 채널 ID) —
     # 미설정 시 soop 쿠키 검증은 unverifiable로 생략된다(네트워크 호출 없음).
     SOOP_PROBE_CHANNEL: str = ""
+    SOOP_AUTO_ENABLED: bool = False
 
     FILENAME_PATTERN: str = "{date}_{time}_{streamer}_{title}_{quality}"
 

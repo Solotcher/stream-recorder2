@@ -156,6 +156,30 @@ def clean_sweep_state():
     sch._scheduled_check_state.clear()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_soop_auto_opt_in(clean_sweep_state, monkeypatch, enabled):
+    sch = clean_sweep_state
+    if enabled:
+        monkeypatch.setattr(sch.settings, "SOOP_AUTO_ENABLED", True, raising=False)
+    channels = [
+        {"id": f"{p}-{scheduled}", "platform": p, "scheduled_check": scheduled}
+        for p in ("soop", "chzzk", "twitch", "youtube")
+        for scheduled in (False, True)
+    ]
+    monkeypatch.setattr(sch, "get_all_channels", lambda: channels)
+    with (
+        patch.object(sch, "_check_single", new=AsyncMock()) as regular,
+        patch.object(sch, "_run_scheduled_check", new=AsyncMock()) as scheduled,
+    ):
+        await sch.check_all_channels()
+        await sch._scheduled_check_sweep()
+    expected = {"chzzk", "twitch", "youtube"} | ({"soop"} if enabled else set())
+    for check in (regular, scheduled):
+        assert {call.args[0]["platform"] for call in check.await_args_list} == expected
+    assert ("soop-True" in sch._last_scheduled_check) == enabled
+
+
 def _mock_extractor_map(live: bool):
     extractor = MagicMock()
     extractor.is_live = AsyncMock(return_value=live)
