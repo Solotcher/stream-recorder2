@@ -26,6 +26,7 @@ RUN mkdir -p /src/untrunc && cd /src/untrunc \
     && rm -rf /src/untrunc
 
 COPY scripts/recovery_worker.py /app/recovery_worker.py
+COPY scripts/media_integrity.py /app/
 WORKDIR /app
 
 # non-root (uid 1000 — 호스트 녹화 파일 소유자와 정합, 전역 제약 준수)

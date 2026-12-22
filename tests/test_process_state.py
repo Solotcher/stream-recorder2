@@ -4,6 +4,7 @@ Process state persistence (PID file) tests.
 
 import os
 import sys
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -19,6 +20,107 @@ def _isolate_pid_file(monkeypatch, tmp_path):
     settings.DATA_DIR = str(tmp_path)
     yield
     settings.DATA_DIR = old
+
+
+def test_reattach_isolates_denied_and_rejects_reused_pid(monkeypatch):
+    import psutil
+
+    from app.services.recorder import RecorderManager
+    from app.utils import process_state as state
+
+    monkeypatch.setattr(RecorderManager, "_instances", {})
+    procs = {pid: Mock(pid=pid) for pid in range(1, 7)}
+    monkeypatch.setattr(psutil, "pid_exists", lambda pid: True)
+    monkeypatch.setattr(psutil, "Process", procs.__getitem__)
+    for pid, proc in procs.items():
+        proc.create_time.return_value = 10.0
+        proc.cmdline.return_value = ["yt-dlp", "-o", "demo.mp4", "test"]
+        state.register_process(str(pid), pid, {"output_path": "demo.mp4"})
+    procs[1].cmdline.side_effect = psutil.AccessDenied(1)
+    procs[3].create_time.return_value = 11.0
+    procs[4].cmdline.return_value = ["ffmpeg", "-i", "x", "other.mp4"]
+    procs[5].cmdline.return_value = ["other", "ffmpeg", "demo.mp4"]
+    procs[6].cmdline.return_value = ["python3", "/usr/bin/streamlink", "-o", "demo.mp4"]
+    RecorderManager.restore_active_processes()
+    assert set(state._load_pids()) == {"1", "2", "6"}
+    held = RecorderManager.get_instance("1")
+    assert held.process is None and held.is_recording and held.restore_pending
+    assert not held.try_mark_recording()
+    assert RecorderManager.get_instance("2").process is procs[2]
+    assert RecorderManager.get_instance("6").process is procs[6]
+
+
+async def test_pending_stop_never_dispatches_soop(monkeypatch):
+    from app.api import recordings
+    from app.services.recorder import RecorderManager
+
+    monkeypatch.setattr(RecorderManager, "_instances", {})
+    recorder = RecorderManager.get_instance("test")
+    recorder.restore_pending = recorder.is_recording = True
+    monkeypatch.setattr(recordings, "dispatch_soop_stop", lambda *a, **kw: pytest.fail("SOOP"))
+    result = await recordings.stop_recording_manual("test")
+    assert result["status"] == "unsupported"
+    assert recorder.is_recording
+
+
+async def test_pending_rechecks_then_releases_ended_session(monkeypatch):
+    import psutil
+
+    from app.services.recorder import RecorderManager
+    from app.utils import process_state as state
+
+    manager = RecorderManager("pending")
+    manager.is_recording = manager._restored = manager.restore_pending = True
+    proc = Mock()
+    proc.is_running.side_effect = [True, False]
+    probe = Mock(side_effect=[psutil.AccessDenied(1), proc])
+    monkeypatch.setattr(state, "verified_process", probe)
+    monkeypatch.setattr("app.services.recorder.asyncio.sleep", AsyncMock())
+    monkeypatch.setattr("app.services.recorder.broadcast_event", AsyncMock())
+    monkeypatch.setattr(manager, "_reset_session_state", Mock())
+    await manager._watch_restored({"pid": 1})
+    assert probe.call_count == 2 and proc.is_running.call_count == 2
+    assert not manager.restore_pending and manager.process is None
+    assert manager.try_mark_recording()
+
+
+@pytest.mark.parametrize(
+    "verified, size, fails",
+    [(True, 8192, False), (True, 8192, True), (False, 8192, False), (True, 0, False)],
+)
+async def test_restored_completion_only_for_verified_output(
+    tmp_path, monkeypatch, verified, size, fails, valid_media
+):
+    from app.services.recorder import RecorderManager
+    from app.utils import process_state
+
+    path = tmp_path / "recording.ts"
+    path.write_bytes(b"x" * size)
+    manager = RecorderManager("restored")
+    manager.is_recording = manager._restored = manager.restore_pending = True
+    manager.session_channel_name = "channel"
+    manager.session_platform = "twitch"
+    manager.output_path = str(path)
+    proc = Mock()
+    proc.is_running.return_value = False
+    monkeypatch.setattr(process_state, "verified_process", lambda info: proc if verified else None)
+    monkeypatch.setattr("app.services.recorder.asyncio.sleep", AsyncMock())
+    monkeypatch.setattr("app.services.recorder.broadcast_event", AsyncMock())
+    monkeypatch.setattr("app.services.session_manager.SessionManager.end_session", Mock())
+    dispatch = AsyncMock(side_effect=RuntimeError("offline") if fails else None)
+    monkeypatch.setattr("app.services.post_processing.dispatch_post_processing", dispatch)
+    monkeypatch.setattr(manager, "_handle_record_error", Mock())
+
+    await manager._watch_restored({"pid": 42})
+
+    if verified and size:
+        dispatch.assert_awaited_once_with(
+            output_path=str(path), channel_name="channel", platform="twitch", session_part=0
+        )
+    else:
+        dispatch.assert_not_awaited()
+    assert not manager.is_recording and manager.process is None and not manager.output_path
+    assert not manager.restore_pending and not manager._restored
 
 
 def test_load_pids_no_file():

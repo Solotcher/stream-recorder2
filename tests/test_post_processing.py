@@ -16,11 +16,17 @@ from app.services.post_processing import (
     dispatch_post_processing,
 )
 
+
+@pytest.fixture
+def valid_direct(monkeypatch):
+    monkeypatch.setattr("scripts.media_integrity.finish", lambda *args: True)
+
+
 # ─── dispatch_post_processing ─────────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_dispatch_youtube():
+async def test_dispatch_youtube(valid_direct):
     """dispatch uses DirectMp4Handler for youtube."""
     with patch("app.services.post_processing.send_telegram_message", new=AsyncMock()) as mock_tg:
         await dispatch_post_processing("/out/yt.ts", "ych", "youtube")
@@ -28,7 +34,7 @@ async def test_dispatch_youtube():
 
 
 @pytest.mark.asyncio
-async def test_dispatch_tiktok():
+async def test_dispatch_tiktok(valid_direct):
     """dispatch uses DirectMp4Handler for tiktok."""
     with patch("app.services.post_processing.send_telegram_message", new=AsyncMock()) as mock_tg:
         await dispatch_post_processing("/out/tt.ts", "tch", "tiktok")
@@ -73,7 +79,7 @@ async def test_dispatch_default_twitch():
 
 
 @pytest.mark.asyncio
-async def test_direct_mp4_youtube():
+async def test_direct_mp4_youtube(valid_direct):
     """DirectMp4Handler sends telegram and triggers upload for youtube."""
     with (
         patch("app.services.post_processing.send_telegram_message", new=AsyncMock()) as mock_tg,
@@ -87,7 +93,7 @@ async def test_direct_mp4_youtube():
 
 
 @pytest.mark.asyncio
-async def test_direct_mp4_tiktok():
+async def test_direct_mp4_tiktok(valid_direct):
     """DirectMp4Handler sends telegram and triggers upload for tiktok."""
     with (
         patch("app.services.post_processing.send_telegram_message", new=AsyncMock()) as mock_tg,

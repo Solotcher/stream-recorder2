@@ -27,7 +27,11 @@ import html
 import json
 import logging
 import os
-import shutil
+
+if __package__:
+    from scripts import media_integrity as integrity
+else:
+    import media_integrity as integrity
 import subprocess
 import sys
 import time
@@ -191,6 +195,10 @@ def _safe_mtime(path: Path) -> float:
         return 0.0
 
 
+class RecoveryDeferredError(RuntimeError):
+    """스캔 이후 원본이 변경되어 이번 작업만 보류한다."""
+
+
 class RecoveryWorker:
     """손상 녹화 검사·복구 워커."""
 
@@ -292,7 +300,11 @@ class RecoveryWorker:
             if not path.is_file():
                 continue
             rel_parts = path.relative_to(self.output_dir).parts[:-1]
-            if any(part in self.exclude_dirs for part in rel_parts):
+            if (
+                ".integrity" in rel_parts
+                or path.name.endswith(".tmp.mp4")
+                or any(part in self.exclude_dirs for part in rel_parts)
+            ):
                 continue
             if self._is_intermediate_name(path.name):
                 continue
@@ -460,7 +472,7 @@ class RecoveryWorker:
         active = load_active_paths(self.active_pids_path)
         if original in active:
             self._discard_tmp(recovered_tmp)
-            raise RuntimeError("원본이 진행 중 녹화로 등록됨 — 이동 중단")
+            raise RecoveryDeferredError("원본이 진행 중 녹화로 등록됨 — 이동 중단")
         try:
             stat = Path(original).stat()
         except OSError:
@@ -468,10 +480,10 @@ class RecoveryWorker:
             raise
         if time.time() - stat.st_mtime < self.stale_minutes * 60:
             self._discard_tmp(recovered_tmp)
-            raise RuntimeError("원본이 최근에 수정됨 — 이동 중단")
+            raise RecoveryDeferredError("원본이 최근에 수정됨 — 이동 중단")
         if state is not None and state.get(original, stat.st_size) != stat.st_size:
             self._discard_tmp(recovered_tmp)
-            raise RuntimeError("원본 크기가 스캔 이후 변동됨 — 이동 중단")
+            raise RecoveryDeferredError("원본 크기가 스캔 이후 변동됨 — 이동 중단")
 
         probe = self.ffprobe(recovered_tmp)
         if probe is None or not probe.get("ok") or not (probe.get("duration") or 0) > 0:
@@ -481,17 +493,15 @@ class RecoveryWorker:
 
         orig = Path(original)
         recovered = orig.with_name(orig.stem + "_recovered.mp4")
-        damage_dir = orig.parent / "_손상원본"
-        damage_dir.mkdir(parents=True, exist_ok=True)
-
-        target = damage_dir / orig.name
-        if target.exists():
-            # 이름 충돌 — 타임스탬프 접미로 회피
-            ts = time.strftime("%Y%m%d_%H%M%S")
-            target = damage_dir / f"{orig.stem}_{ts}.mp4"
-        shutil.move(str(orig), str(target))
-        shutil.move(str(recovered_tmp), str(recovered))
-        logger.info(f"복구 확정: {recovered.name} (원본 → _손상원본/{target.name})")
+        with integrity.claim(self.output_dir, orig) as held:
+            if not held or not integrity.recoverable(self.output_dir, orig):
+                raise RecoveryDeferredError("원본 보호 중")
+            audio = bool((self._probe(original) or {}).get("a"))
+            os.link(recovered_tmp, recovered)
+            if not integrity.finish_generated(self.output_dir, [], recovered, require_audio=audio):
+                raise ValueError("복구본 검사 실패")
+            Path(recovered_tmp).unlink()
+        logger.info(f"복구 확정: {recovered.name} (원본 보존)")
         return str(recovered)
 
     @staticmethod
@@ -511,6 +521,8 @@ class RecoveryWorker:
         attempted: dict[str, str] = {}
         for path in candidates:
             try:
+                if not integrity.recoverable(self.output_dir, path):
+                    continue
                 verdict = classify_probe_result(self._probe(path))
                 if verdict == "healthy":
                     continue
@@ -547,6 +559,9 @@ class RecoveryWorker:
                 # finalize 성공 후에만 카운터 제거 — 실패 시 누적 보존(검수 Minor)
                 report["recovered"].append(self.finalize(path, fixed, state=state))
                 succeeded.append(path)
+            except RecoveryDeferredError as exc:
+                report["skipped"].append({"path": path, "reason": str(exc), "deferred": True})
+                logger.info(f"복구 보류({path}): {exc}")
             except Exception as exc:  # 개별 파일 실패가 사이클을 죽이지 않게
                 attempted[path] = f"error: {exc}"
                 logger.error(f"복구 중 예외({path}): {exc}")
@@ -566,6 +581,8 @@ class RecoveryWorker:
             entry["last_error"] = reason[:200]
             entry["last_attempt"] = time.time()
             self._attempts[path] = entry
+            if entry["retries"] == self.MAX_RECOVERY_RETRIES:
+                logger.error(f"자동 복구 중단 — 수동 확인 필요: {path}")
             changed = True
         if changed:
             self._save_attempts()
@@ -594,20 +611,28 @@ class RecoveryWorker:
             lines.append(f"- ✅ 복구 완료 {len(recovered)}건: {', '.join(shown)}")
             if more > 0:
                 lines.append(f"  (외 {more}건)")
-        if skipped:
-            shown = []
-            for s in skipped[:_NOTIFY_MAX_ITEMS]:
-                retries = int((self._attempts.get(s["path"]) or {}).get("retries", 0))
-                shown.append(
-                    f"{html.escape(Path(s['path']).name)} "
-                    f"({html.escape(s['reason'])}, 재시도 {retries}회)"
-                )
-            more = len(skipped) - len(shown)
-            lines.append(f"- ⚠️ 보류/실패 {len(skipped)}건: {'; '.join(shown)}")
-            if more > 0:
-                lines.append(f"  (외 {more}건)")
-            lines.append("다음 사이클(30분)에 자동 재시도됩니다.")
+        lines.extend(self._skip_notices(skipped))
         self.notifier("\n".join(lines))
+
+    def _skip_notices(self, skipped: list[dict]) -> list[str]:
+        """이번 사이클에서 한도에 도달한 파일만 최종 중단으로 알린다."""
+        groups: dict[str, list[str]] = {}
+        for item in skipped:
+            path, reason = item["path"], item["reason"]
+            retries = int(self._attempts.get(path, {}).get("retries", 0))
+            detail = f"{html.escape(Path(path).name)} ({html.escape(reason)})"
+            if item.get("deferred") or reason == "no-reference":
+                label = "복구 보류 — 다음 주기에 확인"
+            elif retries >= self.MAX_RECOVERY_RETRIES:
+                label = "자동 복구 중단 — 수동 확인 필요"
+            else:
+                label = "복구 실패 — 다음 주기에 자동 재시도"
+                detail += f" {retries}/{self.MAX_RECOVERY_RETRIES}회"
+            groups.setdefault(label, []).append(detail)
+        return [
+            f"- ⚠️ {label} {len(items)}건: {'; '.join(items[:_NOTIFY_MAX_ITEMS])}"
+            for label, items in groups.items()
+        ]
 
 
 def _acquire_lock(output_dir: Path):
@@ -698,7 +723,8 @@ def main() -> int:
             report = worker.scan_once(state)
             logger.info(
                 f"사이클 완료 — 검사 {report['scanned']}건, 복구 {len(report['recovered'])}건, "
-                f"보류 {len(report['skipped'])}건 ({time.time() - started:.1f}초)"
+                f"보류 {len(report['skipped'])}건, 한도 소진 {len(report['exhausted'])}건 "
+                f"({time.time() - started:.1f}초)"
             )
         except Exception as exc:
             logger.error(f"사이클 오류: {exc}")

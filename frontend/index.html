@@ -47,7 +47,7 @@
                 <div class="quick-action-bar">
                     <input type="text" id="manual_url_input" name="stream_url" aria-label="방송 채널 URL 또는 VOD 주소"
                         placeholder="방송 채널 URL 또는 VOD (예: https://youtube.com/watch?v=…)" spellcheck="false"
-                        autocomplete="off" inputmode="url" style="flex: 1; min-width: 300px;">
+                        autocomplete="off" inputmode="url" style="flex: 1; min-width: min(300px, 100%); box-sizing: border-box;">
                     <select id="manual_platform" aria-label="플랫폼 선택" style="width: 150px;">
                         <option value="auto">자동 탐지</option>
                         <option value="chzzk">치지직</option>
@@ -106,6 +106,7 @@
                     <div class="disk-bar" role="img" aria-label="디스크 사용률" id="stat-disk-bar">
                         <div class="disk-bar-fill" id="stat-disk-fill"></div>
                     </div>
+                    <span class="stat-sub" id="diskEstimate" title="현재 저장 속도 합계 기준, 여유 공간 5 GiB 제외">예상 녹화 가능 —</span>
                 </div>
             </section>
 
@@ -131,6 +132,13 @@
                         </tbody>
                     </table>
                 </div>
+            </section>
+
+            <h3 class="section-title" id="recentTitle">최근 녹화 결과</h3>
+            <section class="panel recording-history" aria-labelledby="recentTitle">
+                <p class="history-note">서버 시작 후 종료된 최근 10건 · 시간은 기기 기준</p>
+                <p id="recordingNotice" role="status"></p>
+                <ol id="recentRecordings"><li>검사 결과를 불러오는 중…</li></ol>
             </section>
 
             <div id="vod-downloads-section" class="panel vod-section" style="display:none;" aria-live="polite"

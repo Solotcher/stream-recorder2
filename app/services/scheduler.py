@@ -28,8 +28,10 @@ from app.extractors.soop import SoopExtractor
 from app.extractors.tiktok import TikTokExtractor
 from app.extractors.twitch import TwitchExtractor
 from app.extractors.youtube import YouTubeExtractor
+from app.services.direct_recovery import DirectRecovery, broadcast_key, sibling
 from app.services.recorder import RecorderManager
 from app.services.session_manager import SessionManager
+from app.services.storage_manager import StorageManager
 from app.services.uploader import upload_file
 from app.utils.async_tasks import spawn_background_task
 from app.utils.channel_db import get_all_channels
@@ -207,8 +209,23 @@ async def trigger_recording(
     record_type: str = "scheduled",
     resolution: str = "best",
     duration_seconds: int | None = None,
+    *,
+    user_requested: bool = False,
 ) -> bool:
+    # 티켓 ①(디스크 게이트): 플래그·세션 선점 전에 차단 — 차단 시 상태가 남지
+    # 않아 누수가 없고, 회복 후 다음 트리거가 정상 시작된다.
+    if not StorageManager.check_disk_before_recording(channel_name=ch_name):
+        return False
+
     # 세션 생성 전에 플래그를 먼저 선점해 30초 폴러의 중복 트리거를 원천 차단한다.
+    key = broadcast_key(meta)
+    if (
+        not user_requested
+        and record_type == "scheduled"
+        and key
+        and recorder.blocked_broadcast == key
+    ):
+        return False
     if not recorder.try_mark_recording():
         logger.info(f"[{ch_name}] 녹화 플래그 선점됨. 중복 트리거 스킵.")
         return False
@@ -262,6 +279,15 @@ async def trigger_recording(
         SessionManager.end_session(ch_id)
         return False
     cmds, output_path = cmd_output
+    if os.path.lexists(output_path):
+        new_path = sibling(output_path, "recording")
+        cmds = [[new_path if a == output_path else a for a in cmd] for cmd in cmds]
+        output_path = new_path
+    if key:
+        refresh = extractor.get_metadata
+        if hasattr(type(extractor), "recovery_metadata"):
+            refresh = extractor.recovery_metadata
+        recorder.recovery = DirectRecovery(key, refresh, duration_seconds)
     # FLV 플랫폼은 후보 수와 무관하게 폴백 러너: 단일 후보도 4KB 검증·찌꺼기 정리를 받는다.
     if platform in FLV_PLATFORMS:
         spawn_background_task(
@@ -290,7 +316,11 @@ async def trigger_recording(
         )
     # TikTok은 ffmpeg -t가 먼저 끝내고 와치독은 no-op — 의도된 벨트&서스펜더스
     if duration_seconds:
-        spawn_background_task(_duration_watchdog(recorder, safe_text(ch_name), duration_seconds))
+        spawn_background_task(
+            _duration_watchdog(
+                recorder, safe_text(ch_name), duration_seconds, recorder.session_owner
+            )
+        )
     return True
 
 
@@ -407,9 +437,11 @@ async def _build_recording_cmd(
     return [cmd], output_path
 
 
-async def _duration_watchdog(recorder: Any, channel_name: str, seconds: int) -> None:
+async def _duration_watchdog(recorder: Any, channel_name: str, seconds: int, owner=None) -> None:
     """설정 시간 도달 시 녹화를 자동 종료한다. 이미 종료됐으면 no-op (이중 종료 방지)."""
     await asyncio.sleep(seconds)
+    if owner is not None and recorder.session_owner is not owner:
+        return
     if recorder.is_recording:
         logger.info(f"[{channel_name}] 설정 시간({seconds}초) 도달. 녹화 자동 종료.")
         await recorder.stop_record(channel_name)
@@ -446,6 +478,13 @@ def _soop_detection_issue(extractor: SoopExtractor) -> str:
     return ""
 
 
+def _instagram_login_issue(extractor: InstagramExtractor) -> str:
+    """미로그인(sessionid 무효) Instagram 감지의 사유를 반환한다 — 오프라인과 구별."""
+    if extractor.last_metadata.get("status") == "LOGIN_REQUIRED":
+        return "Instagram 로그인 필요: 유효한 sessionid 쿠키를 설정하세요."
+    return ""
+
+
 async def _run_scheduled_check(ch: dict) -> None:
     """예약 채널 1건: 라이브면 duration 제한 녹화를 수동 트리거와 동일 경로로 시작한다."""
     from app.core.logger import reset_trace_id, set_trace_id
@@ -465,6 +504,9 @@ async def _run_scheduled_check(ch: dict) -> None:
         if platform == "soop" and (issue := _soop_detection_issue(extractor)):
             _record_scheduled_result(ch_id, "error", issue)
             return
+        if platform == "instagram" and (issue := _instagram_login_issue(extractor)):
+            _record_scheduled_result(ch_id, "error", issue)
+            return
         if not is_live:
             _record_scheduled_result(ch_id, "offline")
             return
@@ -473,7 +515,7 @@ async def _run_scheduled_check(ch: dict) -> None:
             _record_scheduled_result(ch_id, "recording")
             return
         meta = await extractor.get_metadata()
-        await trigger_recording(
+        started = await trigger_recording(
             ch_id,
             platform,
             meta.get("channel_name", ch_name),
@@ -484,7 +526,10 @@ async def _run_scheduled_check(ch: dict) -> None:
             resolution=ch.get("resolution", "best"),
             duration_seconds=ch.get("duration_seconds") or None,
         )
-        _record_scheduled_result(ch_id, "live")
+        if started:
+            _record_scheduled_result(ch_id, "live")
+        else:
+            _record_scheduled_result(ch_id, "error", "녹화 시작 실패 — 서버 로그 확인")
     except Exception as e:
         logger.error(f"[{ch_name}] 예약 체크 중 오류: {e}")
         _record_scheduled_result(ch_id, "error", str(e))
@@ -492,12 +537,22 @@ async def _run_scheduled_check(ch: dict) -> None:
         reset_trace_id(token)
 
 
+def _monitor_channels() -> list[dict]:
+    """등록 정보는 그대로 두고 자동 감지 대상만 제한한다 — 플랫폼별 게이트는 독립."""
+    channels = get_all_channels()
+    auto_enabled = {
+        "soop": settings.SOOP_AUTO_ENABLED,
+        "instagram": settings.INSTAGRAM_AUTO_ENABLED,
+    }
+    return [ch for ch in channels if auto_enabled.get(ch.get("platform"), True)]
+
+
 async def _scheduled_check_sweep() -> None:
     """60초 스윕: scheduled_check 채널 중 주기가 도래한 것만 라이브 체크한다."""
     if _shutdown_event.is_set():
         return
 
-    channels = get_all_channels()
+    channels = _monitor_channels()
     now = time.monotonic()
     due = []
     for ch in channels:
@@ -524,7 +579,7 @@ async def check_all_channels() -> None:
 
     clock_token = set_trace_id("SCH-GLOBAL-CLOCK")
     try:
-        channels = get_all_channels()
+        channels = _monitor_channels()
         # 예약 채널은 예약 스윕잡이 관리한다 — 30초 폴러와 이중 녹화하지 않는다
         active_channels = [
             ch
@@ -553,6 +608,10 @@ async def _check_single(ch: dict) -> None:
         extractor = extractor_class(channel_id=ch_id, cookies=cookies)
         is_live = await extractor.is_live()
         if platform == "soop" and (issue := _soop_detection_issue(extractor)):
+            logger.debug(f"[{ch_name}] {issue}")
+            return
+        if platform == "instagram" and (issue := _instagram_login_issue(extractor)):
+            # 미로그인은 오프라인이 아니다 — 방종 처리로 세션을 종료하지 않는다.
             logger.debug(f"[{ch_name}] {issue}")
             return
         recorder = RecorderManager.get_instance(ch_id)

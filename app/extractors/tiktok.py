@@ -88,6 +88,13 @@ class TikTokExtractor(BaseExtractor):
 
         return await asyncio.to_thread(extract)
 
+    async def recovery_metadata(self) -> dict[str, Any]:
+        """룸 조회 실패를 종료로 해석하지 않는다."""
+        live = await self._api_live_user_room()
+        if live is False:
+            return {"status": "CLOSE", "confirmed_end": True}
+        return await self.get_metadata() if live else {}
+
     async def is_live(self) -> bool:
         # 주 감지 경로: api-live/user/room (WAF 영향 없음 — 2026-10-21 실측).
         # SlardarWAF가 HTML 스크레이핑을 차단하므로 API를 최우선으로 한다.
@@ -136,6 +143,8 @@ class TikTokExtractor(BaseExtractor):
                 return None
 
             room_id = str(user.get("roomId") or "")
+            if status == 2 and not room_id:
+                return None
             if status == 2 and room_id:
                 self._room_id = room_id
                 # 메타데이터 캐시 — get_metadata에서 yt-dlp 재호출 방지
@@ -218,6 +227,7 @@ class TikTokExtractor(BaseExtractor):
                 "title": meta.get("title", f"{self.channel_id} TikTok Live"),
                 "channel_name": meta.get("nickname", self.channel_id),
                 "nickname": meta.get("nickname", self.channel_id),
+                "broadcast_id": self._room_id,
                 "stream_url": f"https://www.tiktok.com/@{self.channel_id}/live",
                 "viewer_count": 0,
             }
@@ -234,6 +244,7 @@ class TikTokExtractor(BaseExtractor):
             "title": info.get("title", f"{self.channel_id} TikTok Live"),
             "channel_name": info.get("uploader") or self.channel_id,
             "nickname": info.get("uploader", self.channel_id),
+            "broadcast_id": info.get("id"),
             "stream_url": self.stream_url,
             "thumbnail_url": info.get("thumbnail", ""),
             "viewer_count": info.get("view_count", 0),

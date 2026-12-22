@@ -1,10 +1,10 @@
 import asyncio
 import os
 import secrets
-import sys
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime
+from time import monotonic
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,10 +19,6 @@ from app.services.scheduler import init_scheduler, shutdown_scheduler
 from app.services.worker_monitor import CeleryWorkerMonitor
 from app.utils.event_bus import ws_manager
 
-# Windows ─ ProactorEventLoop 강제 설정 (subprocess 비동기 실행 대응)
-if sys.platform == "win32":
-    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -34,7 +30,7 @@ async def lifespan(app: FastAPI):
 async def _lifespan_startup(app: FastAPI):
     logger.info(f"{settings.APP_NAME} {settings.VERSION} 가 시작되었습니다.")
     set_startup_time()
-    app.state.startup_time = datetime.utcnow()
+    app.state.startup_time = datetime.now(UTC).replace(tzinfo=None)
 
     from app.utils.runtime_guard import RuntimeAlreadyRunningError, RuntimeGuard
 
@@ -237,42 +233,72 @@ async def _static_no_cache(request: Request, call_next):
     return response
 
 
+def _ws_origin_allowed(websocket: WebSocket) -> bool:
+    origin = websocket.headers.get("origin")
+    scheme = "https" if websocket.url.scheme == "wss" else "http"
+    if origin == f"{scheme}://{websocket.url.netloc}":
+        return True
+    return bool(
+        origin
+        and origin not in {"*", "null"}
+        and origin in {value.strip() for value in settings.ALLOWED_ORIGINS.split(",")}
+    )
+
+
+def _register_ws(app: FastAPI) -> None:
+    # RuntimeGuard로 단일 서버가 동작한다. 발급·소비 사이에 await 없이 처리한다.
+    tickets: dict[str, float] = {}
+
+    @app.post("/api/ws-ticket", include_in_schema=False)
+    async def issue_ticket():
+        if not settings.API_KEY:
+            return JSONResponse({"detail": "인증 설정 필요"}, status_code=401)
+        now = monotonic()
+        for key in [key for key, expiry in tickets.items() if expiry <= now]:
+            del tickets[key]
+        if len(tickets) >= 256:
+            return JSONResponse({"detail": "잠시 후 다시 시도하세요"}, status_code=429)
+        ticket = secrets.token_urlsafe(32)
+        tickets[ticket] = now + 30
+        return JSONResponse({"ticket": ticket}, headers={"Cache-Control": "no-store"})
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(websocket: WebSocket):
+        if not _ws_origin_allowed(websocket) or websocket.query_params:
+            await websocket.close(code=4403)
+            return
+        token = set_trace_id(f"WS-{str(uuid.uuid4())[:8]}")
+        try:
+            await websocket.accept()
+            ticket = await asyncio.wait_for(websocket.receive_text(), timeout=5)
+            if tickets.pop(ticket, 0) <= monotonic():
+                await websocket.close(code=4401)
+                return
+            ws_manager.register(websocket)
+            await websocket.send_json({"event": "ready"})
+            while True:
+                await websocket.receive_text()
+                ws_manager.mark_activity(websocket)
+        except TimeoutError:
+            await websocket.close(code=4401)
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:
+            logger.warning("WebSocket 연결 오류: %s", type(exc).__name__)
+        finally:
+            ws_manager.disconnect(websocket)
+            reset_trace_id(token)
+
+
 def _register_routes(app: FastAPI):
     app.include_router(api_router, prefix="/api", tags=["API"])
+    _register_ws(app)
 
     @app.get("/metrics", include_in_schema=False)
     async def prometheus_metrics():
         from app.services.prom_exporter import get_metrics_response
 
         return await get_metrics_response()
-
-    @app.websocket("/ws")
-    async def websocket_endpoint(websocket: WebSocket):
-        req_trace_id = f"WS-{str(uuid.uuid4())[:8]}"
-        token = set_trace_id(req_trace_id)
-        api_key = getattr(settings, "API_KEY", "")
-        if api_key and not secrets.compare_digest(
-            websocket.query_params.get("api_key", "").encode(), api_key.encode()
-        ):
-            await websocket.close(code=4401)
-            reset_trace_id(token)
-            return
-        await ws_manager.connect(websocket)
-        try:
-            while True:
-                try:
-                    await asyncio.wait_for(websocket.receive_text(), timeout=120)
-                    ws_manager.mark_activity(websocket)
-                except TimeoutError:
-                    logger.debug("WebSocket 수신 타임아웃: 연결 유지 중...")
-                    continue
-        except WebSocketDisconnect:
-            ws_manager.disconnect(websocket)
-        except Exception as e:
-            logger.error(f"WebSocket error: {e}")
-            ws_manager.disconnect(websocket)
-        finally:
-            reset_trace_id(token)
 
     frontend_dir = os.path.join(settings.BASE_DIR, "frontend")
     if os.path.exists(frontend_dir):

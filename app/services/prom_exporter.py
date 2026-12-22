@@ -55,7 +55,7 @@ async def _collect_metrics() -> None:
     from app.services.recorder import RecorderManager
     from app.services.session_manager import SessionManager
 
-    active_count = sum(1 for m in RecorderManager._instances.values() if m.is_recording)
+    active_count = sum(1 for m in RecorderManager.get_all_instances().values() if m.is_recording)
     RECORDINGS_ACTIVE.set(active_count)
 
     active_sessions = len(SessionManager.get_all_active_sessions())

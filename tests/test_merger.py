@@ -37,6 +37,11 @@ class TestConstants:
 # ── 병합 재진입 멱등성 (검수 I7 — 동시 디스패치/재진입이 완성본을 덮어쓰는 문제) ──
 
 
+def _mock_background_task():
+    """예약만 검증하는 테스트에서는 실행하지 않는 코루틴을 닫는다."""
+    return patch("app.services.merger.spawn_background_task", side_effect=lambda coro: coro.close())
+
+
 @pytest.mark.asyncio
 async def test_concat_skips_when_final_exists(tmp_path):
     """최종 파일이 이미 있으면 파트를 건드리지 않고 끝낸다."""
@@ -80,7 +85,7 @@ async def test_concat_skips_when_marker_exists(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_concat_removes_own_marker_on_success(tmp_path):
+async def test_concat_removes_own_marker_on_success(tmp_path, valid_media):
     """정상 병합 후 자기 마커는 제거된다(다음 재진입 허용)."""
     from app.services import merger
 
@@ -91,7 +96,7 @@ async def test_concat_removes_own_marker_on_success(tmp_path):
 
     with (
         patch("app.services.merger.send_telegram_message", new=AsyncMock()),
-        patch("app.services.merger.spawn_background_task"),
+        _mock_background_task(),
         patch.object(merger, "_run_ffmpeg_async", new=AsyncMock(return_value=(0, ""))),
         patch.object(merger, "_verify_output_or_revert", new=AsyncMock(return_value=8192)),
     ):
@@ -213,7 +218,7 @@ class TestGatherSoopParts:
 
 class TestVerifyOutputOrRevert:
     @pytest.mark.asyncio
-    async def test_removes_small_output(self):
+    async def test_preserves_small_output(self):
         tmpdir = tempfile.mkdtemp()
         try:
             output = os.path.join(tmpdir, "out.mp4")
@@ -227,14 +232,18 @@ class TestVerifyOutputOrRevert:
                     "test_ch", output, [source], "Test", "Test Fail"
                 )
             assert result == -1
-            assert not os.path.exists(output)
+            assert os.path.exists(output)
             assert os.path.exists(source)
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     @pytest.mark.asyncio
-    async def test_keeps_large_output_removes_sources(self):
+    async def test_keeps_large_output_removes_sources(self, monkeypatch):
         tmpdir = tempfile.mkdtemp()
+        monkeypatch.setattr("app.core.config.settings.OUTPUT_DIR", tmpdir)
+        monkeypatch.setattr(
+            "scripts.media_integrity._inspect", lambda p: {"state": "ok", "audio": True}
+        )
         try:
             output = os.path.join(tmpdir, "out.mp4")
             source = os.path.join(tmpdir, "source.ts")
@@ -259,8 +268,12 @@ class TestVerifyOutputOrRevert:
         assert result == -1
 
     @pytest.mark.asyncio
-    async def test_source_remove_failure_logged(self):
+    async def test_source_remove_failure_logged(self, monkeypatch):
         tmpdir = tempfile.mkdtemp()
+        monkeypatch.setattr("app.core.config.settings.OUTPUT_DIR", tmpdir)
+        monkeypatch.setattr(
+            "scripts.media_integrity._inspect", lambda p: {"state": "ok", "audio": True}
+        )
         try:
             output = os.path.join(tmpdir, "out.mp4")
             source = os.path.join(tmpdir, "source.ts")
@@ -270,11 +283,9 @@ class TestVerifyOutputOrRevert:
                 f.write("x" * 500)
             with (
                 patch("app.services.merger.send_error_alert", new=AsyncMock()),
-                patch("app.services.merger.os.remove", side_effect=[None, Exception("permission")]),
+                patch("app.services.merger.os.remove", side_effect=PermissionError()),
             ):
-                result = await _verify_output_or_revert(
-                    "test_ch", output, [source, "/nonexistent/missing.ts"], "Test", "Test"
-                )
+                result = await _verify_output_or_revert("test_ch", output, [source], "Test", "Test")
             assert result >= 2048
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
@@ -356,10 +367,11 @@ class TestWaitFfmpegProc:
         mock_proc = MagicMock()
         mock_proc.poll.return_value = None
 
-        with patch(
-            "app.services.merger.asyncio.wait_for",
-            side_effect=TimeoutError("Timeout!"),
-        ):
+        async def timeout_task(coro, timeout):
+            coro.close()
+            raise TimeoutError("Timeout!")
+
+        with patch("app.services.merger.asyncio.wait_for", new=timeout_task):
             rc, err = await _wait_ffmpeg_proc(mock_proc, 1)
         assert rc == -1
         assert err == b""
@@ -445,7 +457,7 @@ class TestNotifyConcatSuccess:
     def test_sends_telegram_message(self):
 
         with (
-            patch("app.services.merger.asyncio.create_task"),
+            _mock_background_task(),
             patch("app.services.merger.send_telegram_message") as mock_send,
         ):
             _notify_concat_success("ch1", 5, 10485760, "output.mp4")
@@ -463,6 +475,11 @@ class TestNotifyConcatSuccess:
 
 
 class TestProcessRemuxing:
+    @pytest.fixture(autouse=True)
+    def verified_input(self, monkeypatch):
+        monkeypatch.setattr("scripts.media_integrity.has_space", lambda *args: True)
+        monkeypatch.setattr("scripts.media_integrity.verify", lambda *args: {"state": "ok"})
+
     @pytest.mark.asyncio
     async def test_file_not_found(self):
         from app.services.merger import process_remuxing
@@ -495,7 +512,7 @@ class TestProcessRemuxing:
             ),
             patch("app.services.merger.send_telegram_message", new=AsyncMock()),
             patch("app.services.uploader.upload_file") as mock_upload,
-            patch("app.services.merger.asyncio.create_task"),
+            _mock_background_task(),
         ):
             await process_remuxing("/tmp/input.ts", "ch1")
         mock_upload.assert_called_once()
@@ -527,30 +544,29 @@ class TestProcessSoopConcat:
             await process_soop_concat("/tmp", "base", "ch1")
 
     @pytest.mark.asyncio
-    async def test_single_part_renames(self):
+    async def test_single_part_publishes_verified_file(self, tmp_path, valid_media):
         from app.services.merger import process_soop_concat
 
-        mock_parts = ["/tmp/base_part1.ts"]
+        part = tmp_path / "base_part1.ts"
+        part.write_bytes(b"source")
         with (
-            patch("app.services.merger._gather_soop_parts", return_value=mock_parts),
-            patch("app.services.merger.os.rename") as mock_rename,
             patch("app.services.merger.send_telegram_message", new=AsyncMock()),
             patch("app.services.uploader.upload_file"),
-            patch("app.services.merger.asyncio.create_task"),
+            _mock_background_task(),
         ):
-            await process_soop_concat("/tmp", "base", "ch1")
-        mock_rename.assert_called_once_with("/tmp/base_part1.ts", os.path.join("/tmp", "base.ts"))
+            assert await process_soop_concat(str(tmp_path), "base", "ch1")
+        assert not part.exists() and (tmp_path / "base.ts").read_bytes() == b"source"
 
     @pytest.mark.asyncio
-    async def test_multi_part_calls_concat(self):
+    async def test_multi_part_calls_concat(self, tmp_path, valid_media):
         from app.services.merger import process_soop_concat
 
-        mock_parts = ["/tmp/base_part1.ts", "/tmp/base_part2.ts"]
+        for i in (1, 2):
+            (tmp_path / f"base_part{i}.ts").write_bytes(b"test")
         with (
-            patch("app.services.merger._gather_soop_parts", return_value=mock_parts),
             patch("app.services.merger._concat_soop_parts", new=AsyncMock()) as mock_concat,
         ):
-            await process_soop_concat("/tmp", "base", "ch1")
+            await process_soop_concat(str(tmp_path), "base", "ch1")
         mock_concat.assert_awaited_once()
 
 
@@ -572,7 +588,7 @@ class TestConcatSoopParts:
             ),
             patch("app.services.merger._notify_concat_success"),
             patch("app.services.uploader.upload_file"),
-            patch("app.services.merger.asyncio.create_task"),
+            _mock_background_task(),
             patch("app.services.merger.os.path.exists", return_value=True),
             patch("app.services.merger.os.remove"),
         ):
@@ -597,17 +613,18 @@ class TestConcatSoopParts:
             ),
             patch("app.services.merger._notify_concat_success"),
             patch("app.services.uploader.upload_file"),
-            patch("app.services.merger.asyncio.create_task"),
+            _mock_background_task(),
             patch("app.services.merger.os.path.exists", return_value=True),
             patch("app.services.merger.os.remove"),
         ):
-            await _concat_soop_parts(
+            merged = await _concat_soop_parts(
                 ["/tmp/base_part1.mp4"],
                 "/tmp/base.mp4",
                 "ch1",
                 "base",
                 "/tmp",
             )
+            assert merged is True
 
     @pytest.mark.asyncio
     async def test_ffmpeg_failure(self):
@@ -622,7 +639,8 @@ class TestConcatSoopParts:
             patch("app.services.merger.os.path.exists", return_value=True),
             patch("app.services.merger.os.remove"),
         ):
-            await _concat_soop_parts(["/tmp/p1.ts"], "/tmp/out.ts", "ch1", "base", "/tmp")
+            merged = await _concat_soop_parts(["/tmp/p1.ts"], "/tmp/out.ts", "ch1", "base", "/tmp")
+            assert merged is False
         mock_err.assert_awaited_once()
 
     @pytest.mark.asyncio

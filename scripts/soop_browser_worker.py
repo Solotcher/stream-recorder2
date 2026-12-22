@@ -29,6 +29,11 @@ import contextlib
 import json
 import logging
 import os
+
+if __package__:
+    from scripts import media_integrity as integrity
+else:
+    import media_integrity as integrity
 import re
 import signal
 import sys
@@ -52,6 +57,13 @@ if not logger.handlers:
 # ── Redis 큐 이름 (Task 6 디스패처와 공유하는 계약 — Ruling 2) ──────────
 REQUEST_QUEUE = "soop_recording"
 RESULT_QUEUE = "soop_recording_results"
+RESULT_TTL_SECONDS = 25 * 3600
+
+
+def recording_result_key(bj_id: str, recording_id: str) -> str:
+    """채널·녹화 조합이 다른 결과와 충돌하지 않도록 길이를 붙인다."""
+    return f"{RESULT_QUEUE}:{len(bj_id)}:{bj_id}:{recording_id}"
+
 
 # ── 요청 상태 전이 (티켓 B2 — app/utils/soop_dispatcher.py와 공유하는 계약) ──
 # 상태 키/전이 규칙의 단일 진실은 app/utils/soop_request_state.py의 순수 함수다.
@@ -933,6 +945,7 @@ def parse_request(raw: bytes | str) -> dict | None:
         "split_size_mb": split_size_mb,
         "cookies": cookies,
         "recording_id": recording_id.strip() if isinstance(recording_id, str) else None,
+        **({"keyed_result": True} if recording_id and message.get("keyed_result") is True else {}),
     }
 
 
@@ -1208,6 +1221,7 @@ class SoopBrowserWorker:
         """요청 1건 처리 — 녹화 수행 + 결과 큐 발행(오류도 결과로 통지)."""
         bj_id = request["bj_id"]
         recording_id = request.get("recording_id")
+        keyed = bool(recording_id and request.get("keyed_result"))
         try:
             parts = await self.start_recording(
                 bj_id=bj_id,
@@ -1230,6 +1244,7 @@ class SoopBrowserWorker:
                     "parts": parts,
                     **({"recording_id": recording_id} if recording_id else {}),
                 },
+                keyed=keyed,
             )
             logger.info(f"[{bj_id}] 녹화 완료 — 파트 {len(parts)}개")
         except RecordingTimeoutError as exc:
@@ -1243,6 +1258,7 @@ class SoopBrowserWorker:
                     "reason": "timeout",
                     **({"recording_id": recording_id} if recording_id else {}),
                 },
+                keyed=keyed,
             )
         except Exception as exc:
             logger.error(f"[{bj_id}] 녹화 실패: {exc}")
@@ -1254,14 +1270,20 @@ class SoopBrowserWorker:
                     "reason": str(exc)[:200],
                     **({"recording_id": recording_id} if recording_id else {}),
                 },
+                keyed=keyed,
             )
         finally:
             self._active_tabs.discard(bj_id)
 
-    async def _publish(self, client: Any, payload: dict) -> None:
-        """결과 큐(RESULT_QUEUE)에 JSON 발행 — 발행 실패는 로그만 남긴다."""
+    async def _publish(self, client: Any, payload: dict, *, keyed: bool = False) -> None:
+        """신규 요청은 녹화별 단일 결과, 구형 요청만 공용 큐에 발행한다."""
         try:
-            await client.rpush(RESULT_QUEUE, json.dumps(payload, ensure_ascii=False))
+            raw = json.dumps(payload, ensure_ascii=False)
+            if keyed:
+                key = recording_result_key(payload["bj_id"], payload["recording_id"])
+                await client.set(key, raw, ex=RESULT_TTL_SECONDS, nx=True)
+            else:
+                await client.rpush(RESULT_QUEUE, raw)
         except Exception as exc:
             logger.error(f"[SOOP워커] 결과 발행 실패: {exc}")
 
@@ -1463,7 +1485,11 @@ class SoopBrowserWorker:
         part_path = build_part_path(session.output_dir, session.base_name, session.part_number)
         # 파일 핸들은 세션 수명 동안 열어 두어야 청크가 계속 기록된다.
         # 마감은 _close_current_part가 담당한다(with 블록은 세션 생명주기와 맞지 않음).
-        session.current_file = open(part_path, "wb")  # noqa: SIM115
+        if not integrity.protect(
+            os.getenv("OUTPUT_DIR") or session.output_dir, part_path, "recording"
+        ):
+            raise RuntimeError("녹화 경로 보호 실패")
+        session.current_file = open(part_path, "xb")  # noqa: SIM115
         session.current_path = part_path
         session.counter.reset()
         timeout = (
@@ -1562,6 +1588,10 @@ class SoopBrowserWorker:
         if session.current_path is not None:
             try:
                 if os.path.getsize(session.current_path) > 0:
+                    if not integrity.protect(
+                        os.getenv("OUTPUT_DIR") or session.output_dir, session.current_path
+                    ):
+                        logger.error("녹화 보호 상태 갱신 실패: 원본 유지 및 검사 보류")
                     session.parts.append(session.current_path)
                     size_mb = os.path.getsize(session.current_path) / MB
                     logger.info(

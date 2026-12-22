@@ -78,7 +78,8 @@ def test_parse_request_tolerates_missing_cookies():
 # ── D-8 전환 회복 (트랙 제거 오류 → 파트 교체 후 재개) ──────────────────────
 
 
-def _make_session(tmp_path):
+@pytest.fixture
+def session(tmp_path):
     import asyncio as asyncio_mod
 
     from scripts.soop_browser_worker import _RecordingSession
@@ -94,21 +95,20 @@ def _make_session(tmp_path):
     )
     part = tmp_path / "output" / "soop_probe_part1.webm"
     part.write_bytes(b"x" * 100)
-    # 세션이 파일 핸들을 소유하는 실제 녹화 흐름 재현 — SIM115 예외는 의도적
-    session.current_file = open(part, "ab")  # noqa: SIM115
     session.current_path = str(part)
     session.page = object()  # evaluate는 스텁되므로 실제 페이지 불필요
     session.stop_lock = asyncio_mod.Lock()
     session.done = asyncio_mod.Event()
     session.parts = []
     session.part_number = 1
-    return session
+    with part.open("ab") as handle:
+        session.current_file = handle
+        yield session
 
 
 @pytest.mark.asyncio
-async def test_track_removal_error_triggers_recovery_not_end(tmp_path, monkeypatch):
+async def test_track_removal_error_triggers_recovery_not_end(session, monkeypatch):
     """D-8: 트랙 제거 오류는 세션 종료가 아니라 회복을 트리거한다."""
-    session = _make_session(tmp_path)
     worker = SoopBrowserWorker()
     called = {"recovery": 0}
 
@@ -124,16 +124,14 @@ async def test_track_removal_error_triggers_recovery_not_end(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_other_error_still_ends_session(tmp_path):
-    session = _make_session(tmp_path)
+async def test_other_error_still_ends_session(session):
     worker = SoopBrowserWorker()
     await worker._on_error(session, "캡처 오류: 기타 오류")
     assert session.end_reason == "error"
 
 
 @pytest.mark.asyncio
-async def test_recovery_rotates_part_and_resumes(tmp_path, monkeypatch):
-    session = _make_session(tmp_path)
+async def test_recovery_rotates_part_and_resumes(session, monkeypatch):
     worker = SoopBrowserWorker()
     worker.MEDIA_TRANSITION_WAIT_SECONDS = 2
 
@@ -162,8 +160,7 @@ async def test_recovery_rotates_part_and_resumes(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_recovery_timeout_ends_session(tmp_path, monkeypatch):
-    session = _make_session(tmp_path)
+async def test_recovery_timeout_ends_session(session, monkeypatch):
     worker = SoopBrowserWorker()
     worker.MEDIA_TRANSITION_WAIT_SECONDS = 0.2
 
@@ -1041,8 +1038,9 @@ def test_accept_transition_targets_state_key_with_recording_id():
 # ── 티켓 C — Redis 유실 대비 완료 기록(요청별 원자 저장) ─────────────────────
 
 
+@pytest.mark.parametrize("keyed", [True, False])
 @pytest.mark.asyncio
-async def test_publish_failure_preserves_finalized_parts_for_recovery(tmp_path, monkeypatch):
+async def test_publish_failure_preserves_finalized_parts_for_recovery(tmp_path, monkeypatch, keyed):
     """Redis 발행 실패 후에도 완료 기록이 공유 출력 아래 남아 회수 근거가 된다.
 
     완료 기록은 발행보다 먼저 임시 파일로 쓰고 같은 디렉터리에서 원자 교체한다
@@ -1057,6 +1055,7 @@ async def test_publish_failure_preserves_finalized_parts_for_recovery(tmp_path, 
     monkeypatch.setattr(worker, "start_recording", AsyncMock(return_value=parts))
     client = AsyncMock()
     client.rpush = AsyncMock(side_effect=ConnectionError("redis down"))
+    client.set = AsyncMock(side_effect=ConnectionError("redis down"))
 
     await worker._handle_request(
         client,
@@ -1065,9 +1064,16 @@ async def test_publish_failure_preserves_finalized_parts_for_recovery(tmp_path, 
             "output_dir": out_dir,
             "duration_seconds": 60,
             "recording_id": recording_id,
+            "keyed_result": keyed,
         },
     )
 
+    if keyed:
+        client.set.assert_awaited_once()
+        client.rpush.assert_not_called()
+    else:
+        client.rpush.assert_awaited_once()
+        client.set.assert_not_called()
     record_path = build_done_record_path(out_dir, recording_id)
     assert os.path.exists(record_path), "발행 실패 시에도 완료 기록이 남아야 한다"
     with open(record_path, encoding="utf-8") as f:

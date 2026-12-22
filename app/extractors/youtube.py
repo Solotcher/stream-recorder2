@@ -212,6 +212,8 @@ class YouTubeExtractor(BaseExtractor):
             "title": meta.get("title", "제목 없음"),
             "channel_name": channel_name,
             "category": category,
+            "broadcast_id": meta.get("id"),
+            "confirmed_end": meta.get("live_status") in ("was_live", "post_live"),
             "status": "OPEN" if is_live else "CLOSE",
             "thumbnail": meta.get("thumbnail", ""),
             "stream_url": meta.get("webpage_url", url),
@@ -241,7 +243,11 @@ class YouTubeExtractor(BaseExtractor):
             "--wait-for-video",
             "30-120",
             "-f",
-            "best/bestvideo[ext=mp4]+bestaudio[ext=m4a]",
+            "best/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=mp4]",
+            # 라이브 기본 TS 대신 정지 시에도 완료된 조각을 읽을 수 있는 MP4로 저장한다.
+            "--no-hls-use-mpegts",
+            "--downloader-args",
+            "ffmpeg_o:-bsf:a aac_adtstoasc -movflags +frag_keyframe+delay_moov+default_base_moof -flush_packets 1",
             "--merge-output-format",
             "mp4",
         ]

@@ -1,0 +1,137 @@
+"""녹화 제어와 독립적인 세션별 저장 속도와 최근 검사 결과."""
+
+import re
+import time
+from collections import deque
+from pathlib import Path
+from threading import Lock
+
+from app.core.config import settings
+from scripts import media_integrity as integrity
+
+_history = deque(maxlen=10)
+_refresh = Lock()
+
+
+class Sampler:
+    previous = None
+    rate = None
+
+    def sample(self, path, now):
+        """현재 파일 크기와 초당 저장 바이트를 반환한다. 중복 조회는 표본을 유지한다."""
+        try:
+            if not path:
+                raise ValueError
+            stat = Path(path).stat()
+        except (OSError, ValueError, TypeError):
+            self.previous = None
+            return None, None
+        key = (path, stat.st_dev, stat.st_ino)
+        size = stat.st_size
+        if self.previous:
+            old, last, at = self.previous
+            if old == key and size >= last:
+                if now - at < 1:
+                    return size, self.rate
+                self.rate = (size - last) / (now - at)
+            else:
+                self.rate = None
+        else:
+            self.rate = None
+        self.previous = key, size, now
+        return size, self.rate
+
+
+def estimate(free_gb, rates):
+    """모든 활성 녹화의 속도가 유효할 때만 5GiB를 남기는 예상 초를 반환한다."""
+    if free_gb is None or not rates or not all(rates):
+        return None
+    return int(max(0, free_gb - 5) * 1024**3 / sum(rates))
+
+
+def metrics(recovery):
+    count = getattr(recovery, "reconnects", None)
+    gaps = recovery.gaps if isinstance(count, int) else []
+    result = {"reconnects": count if isinstance(count, int) else None}
+    for key in ("missing_seconds", "recovered_seconds", "remaining_seconds"):
+        values = [gap.get(key) for gap in gaps]
+        result[key] = (
+            sum(values) if len(values) == result["reconnects"] and None not in values else None
+        )
+    return result
+
+
+def active(recorder):
+    sampler = getattr(recorder, "dashboard_sampler", None)
+    if not isinstance(sampler, Sampler):
+        sampler = recorder.dashboard_sampler = Sampler()
+    size, rate = sampler.sample(recorder.output_path, time.monotonic())
+    return dict(metrics(recorder.recovery), size_bytes=size, bytes_per_second=rate)
+
+
+def remember(recorder, name):
+    """초기화 전 경로와 파일 식별자를 묶는다. 외부에는 표시 필드만 보낸다."""
+    recorder.dashboard_sampler = None
+    recovery = recorder.recovery
+    state = "partial" if recovery and recovery.status == "partial" else "unknown"
+    paths = getattr(recorder, "dashboard_parts", None) or [recorder.output_path]
+    recorder.dashboard_parts = None
+    files = []
+    for path in paths:
+        if path:
+            try:
+                files.append((path, integrity._identity(path)))
+            except integrity.ERRORS:
+                files.append((path, None))
+    row = dict(metrics(recovery), name=name, ended_at=time.time(), state=state)
+    _history.appendleft((row, files))
+
+
+def _state(path, identity):
+    root = settings.OUTPUT_DIR
+    try:
+        if not identity or not (Path(root) / ".integrity").is_dir():
+            return "unknown"
+        data = integrity._read(root, path)
+        if data.get("identity", identity) != identity:
+            return "unknown"
+        phase = data.get("phase")
+        if phase == "released" and data.get("state") == "ok" and data.get("identity") == identity:
+            # 검증 직후 정리된 원본도 종료 시점의 식별자와 완료 표식으로 확인한다.
+            group = data.get("group")
+            if (
+                isinstance(group, str)
+                and re.fullmatch("[a-f0-9]{32}", group)
+                and (Path(root) / ".integrity" / (group + ".ready")).is_file()
+            ):
+                return "ok"
+            return "unknown"
+        if integrity._identity(path) != identity:
+            return "unknown"
+        if phase in ("pending", "checking", "partial"):
+            return phase
+        if phase == "held":
+            return data["state"] if data.get("state") in ("damaged", "failed") else "pending"
+    except integrity.ERRORS:
+        return "unknown"
+    return "unknown"
+
+
+def recent():
+    """검사 중인 항목만 갱신하고 확정된 결과는 다음 녹화와 분리한다."""
+    with _refresh:
+        return _snapshot()
+
+
+def _snapshot():
+    rows = []
+    for row, files in list(_history):
+        if files and row["state"] in ("unknown", "checking", "pending"):
+            states = {_state(*file) for file in files}
+            row["state"] = next(
+                s
+                for s in ("damaged", "failed", "partial", "unknown", "checking", "pending", "ok")
+                if s in states
+            )
+        rows.append(row.copy())
+    return rows

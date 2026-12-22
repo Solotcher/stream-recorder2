@@ -22,6 +22,8 @@ from scripts.recovery_worker import (
     load_active_paths,
 )
 
+pytestmark = pytest.mark.usefixtures("valid_media")
+
 
 def _make_worker(tmp_path: Path, probe_results: dict | None = None, **overrides) -> RecoveryWorker:
     """ffprobe를 가짜로 주입한 워커 (파일 내용 기반 조회)."""
@@ -313,7 +315,26 @@ def test_pick_reference_none_when_no_healthy(tmp_path):
 # ── 마무리 동작 계약 (선택 B: 원본 → _손상원본/) ─────────────────────────
 
 
-def test_finalize_moves_original_to_damage_folder(tmp_path):
+def test_recovered_audio_required_when_present(tmp_path, monkeypatch):
+    out = tmp_path / "output"
+    out.mkdir()
+    original = out / "broken.mp4"
+    original.write_bytes(b"broken")
+    _old_mtime(original)
+    temp = out / "tmp.mp4"
+    temp.write_bytes(b"silent")
+    worker = _make_worker(
+        tmp_path, {str(original): {"a": 30}, str(temp): {"ok": True, "duration": 30}}
+    )
+    monkeypatch.setattr(
+        "scripts.media_integrity._inspect", lambda path: {"state": "ok", "audio": False}
+    )
+    with pytest.raises(ValueError):
+        worker.finalize(str(original), str(temp))
+    assert original.exists() and not (out / "broken_recovered.mp4").exists()
+
+
+def test_finalize_preserves_original(tmp_path):
     """복구 성공: 깨진 원본은 _손상원본/으로, 복구본은 _recovered.mp4로."""
     out = tmp_path / "output" / "suki"
     out.mkdir(parents=True)
@@ -336,13 +357,10 @@ def test_finalize_moves_original_to_damage_folder(tmp_path):
 
     assert final == str(out / "20260101_stream_recovered.mp4")
     assert (out / "20260101_stream_recovered.mp4").exists()
-    assert (out / "_손상원본" / "20260101_stream.mp4").exists(), (
-        "원본은 _손상원본/으로 이동 (선택 B)"
-    )
-    assert not original.exists(), "원래 자리의 원본은 제거됨"
+    assert original.read_bytes() == b"broken"
 
 
-def test_finalize_collision_appends_timestamp(tmp_path):
+def test_finalize_preserves_previous_archives(tmp_path):
     """_손상원본/에 같은 이름이 있으면 타임스탬프 접미로 충돌 회피."""
     out = tmp_path / "output" / "suki"
     (out / "_손상원본").mkdir(parents=True)
@@ -365,7 +383,7 @@ def test_finalize_collision_appends_timestamp(tmp_path):
     final = w.finalize(str(original), str(recovered_tmp))
     assert final == str(out / "20260101_stream_recovered.mp4")
     moved = list((out / "_손상원본").glob("20260101_stream*.mp4"))
-    assert len(moved) == 2, "기존 1 + 신규 1 (타임스탬프 접미)"
+    assert len(moved) == 1 and original.read_bytes() == b"broken-new"
 
 
 # ── A/V 싱크 계약 ──────────────────────────────────────────────────────
@@ -492,8 +510,7 @@ def test_scan_once_recovers_needs_normalize(tmp_path):
     expected = str(victim.with_name(victim.stem + "_recovered.mp4"))
     assert report["recovered"] == [expected]
     assert Path(expected).exists()
-    assert (victim.parent / "_손상원본" / victim.name).exists()
-    assert not victim.exists()
+    assert victim.exists()
 
 
 def test_scan_once_normalize_failure_reports_skip(tmp_path):
@@ -590,7 +607,7 @@ def test_scan_once_per_file_exception_does_not_kill_cycle(tmp_path):
     expected2 = str(victim2.with_name(victim2.stem + "_recovered.mp4"))
     assert report["recovered"] == [expected2]
     assert Path(expected2).exists()
-    assert victim1.exists() and not victim2.exists(), "victim1 보존, victim2는 이동됨"
+    assert victim1.exists() and victim2.exists()
 
 
 def test_scan_once_untrunc_success_with_cleanup(tmp_path):
@@ -616,7 +633,7 @@ def test_scan_once_untrunc_success_with_cleanup(tmp_path):
     expected = str(victim.with_name(victim.stem + "_recovered.mp4"))
     assert report["recovered"] == [expected]
     assert Path(expected).exists()
-    assert (victim.parent / "_손상원본" / victim.name).exists()
+    assert victim.exists()
     # 중간 산출물은 정리되어 있어야 한다 (리뷰 #3)
     assert not (victim.parent / (victim.name + "_fixed.mp4")).exists()
 
@@ -662,6 +679,41 @@ def test_scan_once_notifies_failure_with_reason(tmp_path):
     assert len(sent) == 1
     assert "보류" in sent[0] or "실패" in sent[0]
     assert report["skipped"][0]["reason"] in sent[0]
+
+
+def test_finalize_race_postpones_without_consuming_budget(tmp_path):
+    victim, probes = _plant_victim(tmp_path, probe={"ok": True, "duration": None})
+    sent = []
+
+    def write_during_recovery(cmd):
+        Path(cmd[-2]).write_bytes(b"normalized")
+        victim.touch()
+        return 0
+
+    worker = _make_orchestration_worker(
+        tmp_path, probes, write_during_recovery, notifier=sent.append
+    )
+    for _ in range(10):
+        _old_mtime(victim)
+        result = worker.scan_once({})
+        assert "최근" in result["skipped"][0]["reason"]
+        assert not worker._attempts and not result["exhausted"]
+    assert victim.read_bytes() == b"x"
+    assert "보류" in sent[-1]
+
+
+def test_failure_cap_notifies_once_even_across_restart(tmp_path):
+    victim, probes = _plant_victim(tmp_path, probe={"ok": True, "duration": None})
+    sent = []
+    for _ in range(5):
+        worker = _make_orchestration_worker(tmp_path, probes, lambda cmd: 1, notifier=sent.append)
+        worker.scan_once({})
+    assert "3/5" in sent[2]
+    assert "자동 복구 중단" in sent[4] and "수동" in sent[4]
+    assert "자동 재시도" not in sent[4]
+    again = _make_orchestration_worker(tmp_path, probes, lambda cmd: 1, notifier=sent.append)
+    assert again.scan_once({})["exhausted"] == [str(victim)]
+    assert len(sent) == 5
 
 
 def test_no_notify_when_all_healthy(tmp_path):

@@ -8,10 +8,15 @@ from datetime import datetime, timedelta
 
 from app.core.config import settings
 from app.core.logger import logger
+from app.utils.alert_suppressor import FailureStreakGate
 
 # 보호 대상 파일 확장자/패턴 (절대 삭제하지 않음)
 _PROTECTED_FILES = {".key", ".env", ".db", ".db-wal", ".db-shm"}
 _MIN_CLEANUP_AGE_HOURS = 1  # 최소 1시간 미만 파일은 절대 삭제하지 않음
+
+# 저용량 차단 경고 억제 — soop_failure_gate와 동일한 streak 게이트 패턴.
+# 같은 채널의 저용량 에피소드당 첫 1회만 WARNING, 공간 회복 시 리셋.
+_low_disk_warn_gate = FailureStreakGate()
 
 
 class StorageManager:
@@ -62,6 +67,7 @@ class StorageManager:
 
         try:
             for root, _dirs, files in os.walk(base_dir):
+                _dirs[:] = [d for d in _dirs if d != ".integrity"]
                 for f in files:
                     file_path = os.path.join(root, f)
                     if StorageManager._is_protected(file_path):
@@ -103,13 +109,16 @@ class StorageManager:
 
     @staticmethod
     def _delete_candidate_files(candidates: list[str]) -> tuple[int, int, list[str]]:
+        from scripts.media_integrity import remove_verified
+
         deleted_count = 0
         freed_bytes = 0
         errors = []
         for file_path in candidates:
             try:
                 size = os.path.getsize(file_path)
-                os.remove(file_path)
+                if not remove_verified(settings.OUTPUT_DIR, file_path):
+                    continue
                 deleted_count += 1
                 freed_bytes += size
                 logger.info(f"정리 완료: {file_path} ({size // (1024 * 1024)}MB)")
@@ -130,8 +139,8 @@ class StorageManager:
     @staticmethod
     def check_disk_before_recording(min_free_gb: float = 5.0, channel_name: str = "") -> bool:
         """녹화 시작 전 디스크 여유 공간 확인.
-        min_free_gb 이하이면 경고 로그 출력 후 False 반환.
-        True면 녹화 진행 가능.
+        min_free_gb 미만이면 False 반환(녹화 차단), True면 진행 가능.
+        확인 실패 시 기존 정책대로 True(허용). 차단 경고는 에피소드당 1회만.
         """
         try:
             usage = shutil.disk_usage(settings.OUTPUT_DIR)
@@ -140,18 +149,28 @@ class StorageManager:
             logger.error(f"디스크 사용량 확인 실패: {e}")
             return True  # 확인 불가면 일단 진행 허용
 
+        channel_tag = f" [{channel_name}]" if channel_name else ""
+        gate_key = f"block:{channel_name}"
+        caution_key = f"warn:{channel_name}"
         if free_gb < min_free_gb:
-            channel_tag = f" [{channel_name}]" if channel_name else ""
-            logger.warning(
-                f"디스크 여유 공간 부족{channel_tag}: "
-                f"{free_gb:.1f}GB 남음 (최소 필요: {min_free_gb:.1f}GB). "
-                f"녹화를 시작하지 않습니다."
-            )
+            if _low_disk_warn_gate.should_alert(gate_key):
+                logger.warning(
+                    f"디스크 여유 공간 부족{channel_tag}: "
+                    f"{free_gb:.1f}GB 남음 (최소 필요: {min_free_gb:.1f}GB). "
+                    f"녹화를 시작하지 않습니다."
+                )
+            else:
+                logger.debug(
+                    f"디스크 여유 공간 부족{channel_tag}: {free_gb:.1f}GB — "
+                    f"녹화 차단 유지 (경고 억제)"
+                )
             return False
 
-        if free_gb < min_free_gb * 2:
-            channel_tag = f" [{channel_name}]" if channel_name else ""
-            logger.info(
+        _low_disk_warn_gate.reset(gate_key)  # 회복 — 다음 저용량 에피소드에서 경고 재발
+        if free_gb >= min_free_gb * 2:
+            _low_disk_warn_gate.reset(caution_key)
+        elif _low_disk_warn_gate.should_alert(caution_key):
+            logger.warning(
                 f"디스크 여유 공간 주의{channel_tag}: "
                 f"{free_gb:.1f}GB 남음 (임계치: {min_free_gb:.1f}GB)"
             )

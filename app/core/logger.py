@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import logging
+import re
 import sys
 from collections.abc import Callable
 from logging.handlers import RotatingFileHandler
@@ -61,7 +62,23 @@ def setup_logger() -> logging.Logger:
     return logger
 
 
+_QUERY_SECRET = re.compile(r"([?&](?:api_key|ticket)=)[^&\s\"']+", re.IGNORECASE)
+
+
+def _mask_query_secrets(record: logging.LogRecord) -> bool:
+    """구버전 클라이언트의 인증 URL도 로그에 남지 않도록 인자 형태를 보존한다."""
+    if isinstance(record.msg, str):
+        record.msg = _QUERY_SECRET.sub(r"\1***", record.msg)
+    if isinstance(record.args, tuple):
+        record.args = tuple(
+            _QUERY_SECRET.sub(r"\1***", arg) if isinstance(arg, str) else arg for arg in record.args
+        )
+    return True
+
+
 logger: logging.Logger = setup_logger()
+for _target in (logger, logging.getLogger("uvicorn.access"), logging.getLogger("uvicorn.error")):
+    _target.addFilter(_mask_query_secrets)
 
 
 # ─── Log throttling utilities ────────────────────────────────────────────────

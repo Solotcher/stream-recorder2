@@ -156,6 +156,8 @@ class TestRecordingsApi:
         rec = MagicMock()
         rec.is_recording = True
         mock_instances["ch_active"] = rec
+        rec.output_path = "private-file.ts"
+        rec.recovery = None
 
         session = MagicMock()
         session.started_at = MagicMock()
@@ -175,6 +177,9 @@ class TestRecordingsApi:
         assert entry["id"] == "ch_active"
         assert entry["is_recording"] is True
         assert entry["title"] == "Live Now!"
+        assert entry["size_bytes"] is None and entry["reconnects"] is None
+        assert "private-file" not in resp.text
+        assert isinstance(data["recent"], list) and data["disk_seconds"] is None
 
     @patch("app.api.recordings.RecorderManager.get_instance")
     @patch("app.api.recordings.validate_channel_id")

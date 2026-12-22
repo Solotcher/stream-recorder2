@@ -15,6 +15,13 @@ from app.core.config import settings
 from app.services.storage_manager import StorageManager
 
 
+def _release(path):
+    from scripts import media_integrity as mi
+
+    with patch.object(mi, "_inspect", return_value={"state": "ok", "audio": True}):
+        assert mi.finish(settings.OUTPUT_DIR, [], path)
+
+
 def _setup_test_env():
     """테스트용 격리된 OUTPUT_DIR + DATA_DIR 생성"""
     tmpdir = tempfile.mkdtemp(prefix="test_storage_")
@@ -73,6 +80,7 @@ def test_cleanup_old_files_deletes_expired():
         old_mtime = (datetime.now() - timedelta(days=31)).timestamp()
         os.utime(old_file, (old_mtime, old_mtime))
 
+        _release(old_file)
         result = StorageManager.cleanup_old_files(retention_days=30)
 
         assert os.path.exists(new_file), "30일 이하 파일은 보존되어야 함"
@@ -204,6 +212,7 @@ def test_cleanup_old_files_uses_default_retention():
                 f.write("x" * 1024)
             old_mtime = (datetime.now() - timedelta(days=2)).timestamp()
             os.utime(old_file, (old_mtime, old_mtime))
+            _release(old_file)
             result = StorageManager.cleanup_old_files()
         assert result["deleted_count"] >= 1
     finally:
@@ -218,6 +227,7 @@ def test_delete_candidate_files_continues_on_error():
         invalid = os.path.join(settings.OUTPUT_DIR, "nonexistent.ts")
         with open(valid, "w") as f:
             f.write("x" * 512)
+        _release(valid)
         deleted, freed, errors = StorageManager._delete_candidate_files([invalid, valid])
         assert deleted == 1
         assert freed >= 512
@@ -272,6 +282,7 @@ def test_auto_cleanup_if_needed_triggers_cleanup():
         old_mtime = (datetime.now() - timedelta(days=31)).timestamp()
         os.utime(old_file, (old_mtime, old_mtime))
 
+        _release(old_file)
         result = StorageManager.auto_cleanup_if_needed(threshold=-1.0)
         assert result.get("triggered") is True
         assert result.get("deleted_count", 0) >= 1

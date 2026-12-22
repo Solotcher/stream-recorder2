@@ -156,6 +156,65 @@ def clean_sweep_state():
     sch._scheduled_check_state.clear()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_soop_auto_opt_in(clean_sweep_state, monkeypatch, enabled):
+    sch = clean_sweep_state
+    if enabled:
+        monkeypatch.setattr(sch.settings, "SOOP_AUTO_ENABLED", True, raising=False)
+    channels = [
+        {"id": f"{p}-{scheduled}", "platform": p, "scheduled_check": scheduled}
+        for p in ("soop", "chzzk", "twitch", "youtube")
+        for scheduled in (False, True)
+    ]
+    monkeypatch.setattr(sch, "get_all_channels", lambda: channels)
+    with (
+        patch.object(sch, "_check_single", new=AsyncMock()) as regular,
+        patch.object(sch, "_run_scheduled_check", new=AsyncMock()) as scheduled,
+    ):
+        await sch.check_all_channels()
+        await sch._scheduled_check_sweep()
+    expected = {"chzzk", "twitch", "youtube"} | ({"soop"} if enabled else set())
+    for check in (regular, scheduled):
+        assert {call.args[0]["platform"] for call in check.await_args_list} == expected
+    assert ("soop-True" in sch._last_scheduled_check) == enabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("soop_auto", "instagram_auto"),
+    [(False, False), (False, True), (True, False), (True, True)],
+)
+async def test_platform_auto_opt_in_independent(
+    clean_sweep_state, monkeypatch, soop_auto, instagram_auto
+):
+    """SOOP·Instagram 자동 허용은 각 플래그로 독립 판정 — 자동 폴러·예약 스윕 모두 필터."""
+    sch = clean_sweep_state
+    monkeypatch.setattr(sch.settings, "SOOP_AUTO_ENABLED", soop_auto, raising=False)
+    monkeypatch.setattr(sch.settings, "INSTAGRAM_AUTO_ENABLED", instagram_auto, raising=False)
+    channels = [
+        {"id": f"{p}-{scheduled}", "platform": p, "scheduled_check": scheduled}
+        for p in ("soop", "instagram", "chzzk")
+        for scheduled in (False, True)
+    ]
+    monkeypatch.setattr(sch, "get_all_channels", lambda: channels)
+    with (
+        patch.object(sch, "_check_single", new=AsyncMock()) as regular,
+        patch.object(sch, "_run_scheduled_check", new=AsyncMock()) as scheduled,
+    ):
+        await sch.check_all_channels()
+        await sch._scheduled_check_sweep()
+    expected = (
+        {"chzzk"}
+        | ({"soop"} if soop_auto else set())
+        | ({"instagram"} if instagram_auto else set())
+    )
+    for check in (regular, scheduled):
+        assert {call.args[0]["platform"] for call in check.await_args_list} == expected
+    assert ("soop-True" in sch._last_scheduled_check) == soop_auto
+    assert ("instagram-True" in sch._last_scheduled_check) == instagram_auto
+
+
 def _mock_extractor_map(live: bool):
     extractor = MagicMock()
     extractor.is_live = AsyncMock(return_value=live)
@@ -329,6 +388,29 @@ async def test_soop_access_gate_does_not_reset_failure_streak():
         await sch._check_single({"id": "probe_bj", "platform": "soop"})
 
     assert not soop_failure_gate.should_alert("probe_bj")
+
+
+@pytest.mark.asyncio
+async def test_scheduled_instagram_login_required_reports_indeterminate_detection(
+    clean_sweep_state,
+):
+    """미로그인 Instagram 예약 감지: 네트워크 없이 건너뛰고 오프라인이 아닌 error로 기록한다."""
+    from app.extractors.instagram import InstagramExtractor
+
+    sch = clean_sweep_state
+    with (
+        patch("app.utils.cookie_manager.get_platform_cookies", return_value={}),
+        patch.object(
+            InstagramExtractor,
+            "_fetch_json",
+            new=AsyncMock(side_effect=AssertionError("네트워크 호출 금지")),
+        ),
+    ):
+        await sch._run_scheduled_check({"id": "probe_ig", "platform": "instagram", "name": "IG"})
+
+    state = sch.scheduled_check_state()["probe_ig"]
+    assert state["result"] == "error"
+    assert "로그인" in state["detail"]
 
 
 @pytest.mark.asyncio

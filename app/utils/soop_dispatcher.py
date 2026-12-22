@@ -3,7 +3,7 @@
 앱 → 워커 녹화 요청 발행과 워커 → 앱 완료 결과 회수를 담당한다:
 
     dispatch_soop_recording    요청 큐(REQUEST_QUEUE)에 JSON 메시지 발행
-    get_soop_recording_status  결과 큐(RESULT_QUEUE)에서 1건 회수·일치 검사
+    get_soop_recording_status  녹화별 결과 키 또는 구형 결과 큐에서 1건 회수·일치 검사
     await_soop_completion      완료 결과 도착까지 폴링 (최대 대기 초과 시 None)
     declare/get_status/try_cancel/await_soop_acceptance
                                요청 상태(pending) 선점·조회·원자 취소·수락 확인 (티켓 B2)
@@ -37,6 +37,7 @@ from scripts.soop_browser_worker import (
     SOOP_STATE_KEY_PREFIX,
     STATE_TRANSITION_LUA,
     build_playwright_cookies,
+    recording_result_key,
 )
 
 # 티켓 B2 — 워커 수락 제한(초). 스테이징 시작값 10초이며 테스트는 짧은 값을
@@ -81,6 +82,7 @@ async def dispatch_soop_recording(
     }
     if recording_id:
         message["recording_id"] = recording_id
+        message["keyed_result"] = True
     # 19+ 성인 인증 방송용 쿠키 — 앱이 cookies.json을 읽어 Playwright 형식으로
     # 전달한다(워커 컨테이너는 data 미마운트). 빈 저장소면 필드를 생략한다.
     cookies = build_playwright_cookies(get_platform_cookies("soop"))
@@ -272,9 +274,8 @@ async def get_soop_recording_status(bj_id: str, recording_id: str | None = None)
     않는다. recording_id가 없으면 기존 bj_id-only 계약을 유지한다(구형
     워커 결과와의 호환).
 
-    큐 헤드를 즉시 꺼내(LPOP) 일치하면 파싱해 반환하고, 불일치면 큐 끝으로
-    되돌려(RPUSH) 다른 회수자가 가져가게 한다. 결과가 없거나 Redis 장애면
-    None — 호출부(폴링 루프)가 다음 기회를 시도한다.
+    녹화별 결과를 먼저 가져온다. 구형 큐는 원자적으로 회전시켜
+    소유권 확인 전에 다른 녹화의 결과가 큐 밖에 놓이지 않게 한다.
     """
     import redis.asyncio as aioredis  # 지연 임포트 (호스트 테스트 격리)
 
@@ -284,21 +285,25 @@ async def get_soop_recording_status(bj_id: str, recording_id: str | None = None)
         logger.warning(f"[SOOP디스패치] Redis 클라이언트 생성 실패(결과 조회): {exc}")
         return None
     try:
-        raw = await client.lpop(RESULT_QUEUE)
+        raw = (
+            await client.getdel(recording_result_key(bj_id, recording_id)) if recording_id else None
+        )
+        legacy = raw is None
+        if legacy:
+            raw = await client.lmove(RESULT_QUEUE, RESULT_QUEUE, "LEFT", "RIGHT")
         if raw is None:
             return None
         result = _parse_result(raw)
         if result is None:
-            # 불량 메시지는 되돌리지 않고 버린다 — 재꺼내기 무한 반복 방지
+            if legacy:
+                await client.lrem(RESULT_QUEUE, 1, raw)
             return None
         if result.get("bj_id") != bj_id:
-            # 다른 채널의 결과 — 원본 그대로 큐 끝으로 되돌린다
-            await client.rpush(RESULT_QUEUE, raw)
             return None
         if recording_id is not None and result.get("recording_id") != recording_id:
-            # 같은 채널이지만 다른 녹화의 결과(티켓 B1) — 원본 그대로
-            # 큐 끝으로 되돌려 소유자(폐기 정책은 호출부가 담당)가 판별한다
-            await client.rpush(RESULT_QUEUE, raw)
+            return None
+        if legacy and not await client.lrem(RESULT_QUEUE, 1, raw):
+            # 다른 회수자가 먼저 처리했다.
             return None
         return result
     except Exception as exc:

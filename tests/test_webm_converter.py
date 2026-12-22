@@ -1,6 +1,8 @@
 """WebM → MP4 변환 검증 (원본 보존 + 텔레그램 알림 계약)."""
 
 import os
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -12,16 +14,78 @@ from app.services.webm_converter import (
 )
 
 
+@pytest.fixture(autouse=True)
+def video_probe(monkeypatch, valid_media):
+    monkeypatch.setattr("app.services.webm_converter.report_job", lambda *a, **kw: None)
+    monkeypatch.setattr("app.services.webm_converter.start_job_heartbeat", lambda *a: lambda: None)
+    result = SimpleNamespace(
+        returncode=0, stdout='{"streams":[{"duration":"12.3","codec_type":"video"}]}'
+    )
+    monkeypatch.setattr("app.services.webm_converter.subprocess.run", lambda *a, **k: result)
+    monkeypatch.setattr("app.services.webm_converter.resolve_ffmpeg_path", lambda: "ffmpeg")
+    return result
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "empty",
+        "small",
+        "corrupt",
+        "no-video",
+        "zero-duration",
+        "timeout",
+        "collision",
+        "existing",
+        "no-link",
+    ],
+)
+def test_reject_unsafe_conversion(tmp_path, monkeypatch, video_probe, failure):
+    webm = tmp_path / "sample.webm"
+    final = webm.with_suffix(".mp4")
+    webm.write_bytes(b"original")
+    if failure == "existing":
+        final.write_bytes(b"previous")
+    if failure == "no-link":
+
+        def unsupported(*args):
+            raise OSError("hard links unavailable")
+
+        monkeypatch.setattr(os, "link", unsupported)
+    if failure == "corrupt":
+        video_probe.returncode = 1
+    if failure == "no-video":
+        video_probe.stdout = '{"streams":[]}'
+    if failure == "zero-duration":
+        video_probe.stdout = '{"streams":[{"codec_type":"video","duration":"0"}]}'
+
+    async def run(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"x" * {"empty": 0, "small": 32}.get(failure, 2048))
+        if failure == "timeout":
+            raise TimeoutError
+        if failure == "collision":
+            final.write_bytes(b"previous")
+        return 0, ""
+
+    monkeypatch.setattr("app.services.webm_converter._run_ffmpeg_async", run)
+    assert convert_webm_to_mp4(str(webm)) is None
+    assert webm.read_bytes() == b"original"
+    if failure in ("collision", "existing"):
+        assert final.read_bytes() == b"previous"
+        assert set(tmp_path.iterdir()) == {webm, final, tmp_path / ".integrity"}
+    else:
+        assert set(tmp_path.iterdir()) == {webm, tmp_path / ".integrity"}
+
+
 def test_convert_produces_mp4(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.core.config.settings.SOOP_AUTO_MERGE", False)
     """변환 성공 시 .mp4 파일이 생성되고 원본 webm은 삭제된다 (ffmpeg 경계 mock)."""
     webm = tmp_path / "soop_test.webm"
     webm.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 100)
 
     # ffmpeg 실행 경계를 mock: 성공 시 (0, b"") 반환 + mp4 파일 생성
     async def fake_run(cmd, **kw):
-        mp4 = str(webm).replace(".webm", ".mp4")
-        with open(mp4, "wb") as f:
-            f.write(b"\x00" * 32)
+        Path(cmd[-1]).write_bytes(b"x" * 2048)
         return 0, b""
 
     monkeypatch.setattr("app.services.webm_converter._run_ffmpeg_async", fake_run)
@@ -75,8 +139,7 @@ def test_convert_command_contract(tmp_path, monkeypatch):
 
     async def fake_run(cmd, **kw):
         captured["cmd"] = cmd
-        with open(cmd[-1], "wb") as f:
-            f.write(b"\x00" * 32)
+        Path(cmd[-1]).write_bytes(b"x" * 2048)
         return 0, b""
 
     monkeypatch.setattr("app.services.webm_converter._run_ffmpeg_async", fake_run)
@@ -92,7 +155,8 @@ def test_convert_command_contract(tmp_path, monkeypatch):
     assert cmd[cmd.index("-c:a") + 1] == "aac"
     # 입력/출력 경로 정확
     assert cmd[cmd.index("-i") + 1] == str(webm)
-    assert cmd[-1] == str(webm).replace(".webm", ".mp4")
+    assert cmd[-1] != result and cmd[-1].endswith(".mp4")
+    assert Path(result).stat().st_size == 2048
 
 
 # ─── Ruling T7-5: base 파생 헬퍼 ────────────────────────────────────────
@@ -173,9 +237,7 @@ def test_h264_part_uses_copy_remux(tmp_path, monkeypatch):
 
     async def fake_run(cmd, **kw):
         captured["cmd"] = cmd
-        mp4 = str(webm).replace(".webm", ".mp4")
-        with open(mp4, "wb") as f:
-            f.write(b"\x00" * 32)
+        Path(cmd[-1]).write_bytes(b"x" * 2048)
         return 0, b""
 
     monkeypatch.setattr("app.services.webm_converter._run_ffmpeg_async", fake_run)
@@ -197,9 +259,7 @@ def test_vp9_part_uses_reencode(tmp_path, monkeypatch):
 
     async def fake_run(cmd, **kw):
         captured["cmd"] = cmd
-        mp4 = str(webm).replace(".webm", ".mp4")
-        with open(mp4, "wb") as f:
-            f.write(b"\x00" * 32)
+        Path(cmd[-1]).write_bytes(b"x" * 2048)
         return 0, b""
 
     monkeypatch.setattr("app.services.webm_converter._run_ffmpeg_async", fake_run)
@@ -218,9 +278,7 @@ def test_probe_failure_falls_back_to_reencode(tmp_path, monkeypatch):
 
     async def fake_run(cmd, **kw):
         captured["cmd"] = cmd
-        mp4 = str(webm).replace(".webm", ".mp4")
-        with open(mp4, "wb") as f:
-            f.write(b"\x00" * 32)
+        Path(cmd[-1]).write_bytes(b"x" * 2048)
         return 0, b""
 
     monkeypatch.setattr("app.services.webm_converter._run_ffmpeg_async", fake_run)

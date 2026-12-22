@@ -161,3 +161,64 @@ def _async_return(value):
         return value
 
     return _inner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [True, False])
+async def test_short_hls_session_budget(tmp_path, monkeypatch, change):
+    from pathlib import Path
+
+    from scripts import soop_hls_recorder as h
+
+    delays, paths = [], []
+
+    async def resolve(*args):
+        return {"bno": "2" if change and paths else "1", "url": "https://example.invalid/live"}
+
+    async def capture(info, path, seconds):
+        assert path not in paths
+        paths.append(path)
+        Path(path).write_bytes(b"clip")
+        return 0, b""
+
+    async def pause(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(h, "resolve_recording_stream", resolve)
+    monkeypatch.setattr(h, "_capture", capture)
+    monkeypatch.setattr(h, "_duration", lambda path: 3.0)
+    monkeypatch.setattr(h, "_ended", _async_return(False))
+    monkeypatch.setattr(h.asyncio, "sleep", pause)
+    output = tmp_path / "live.ts"
+    output.write_bytes(b"original")
+    result = await h.record_hls("test", str(output), 36)
+    assert output.read_bytes() == b"original"
+    assert delays == ([1] if change else [1, 2, 4])
+    assert len(paths) == (1 if change else 4)
+    assert result["status"] == "partial" and result["parts"] == paths
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error,status", [(b"HTTP error 403", "partial"), (b"#EXT-X-ENDLIST", "ended")]
+)
+async def test_terminal_signal_no_retry(monkeypatch, tmp_path, error, status):
+    monkeypatch.setattr(
+        "scripts.media_integrity._inspect", lambda p: {"state": "ok", "audio": True}
+    )
+    from pathlib import Path
+
+    from scripts import soop_hls_recorder as h
+
+    calls = []
+
+    async def capture(info, path, seconds):
+        calls.append(path)
+        Path(path).write_bytes(b"part")
+        return 0, error
+
+    monkeypatch.setattr(h, "_capture", capture)
+    monkeypatch.setattr(h, "_duration", lambda path: 3)
+    monkeypatch.setattr(h, "resolve_recording_stream", _async_return({"bno": "1"}))
+    result = await h.record_hls("x", str(tmp_path / "test.ts"), 36)
+    assert len(calls) == 1 and result["status"] == status

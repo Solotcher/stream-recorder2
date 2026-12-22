@@ -226,7 +226,9 @@ class TestRecorderStartStop:
             patch("app.services.recorder.broadcast_event", new=AsyncMock()),
             patch("app.services.session_manager.SessionManager.end_session"),
             patch("app.services.recorder.unregister_process"),
-            patch("app.services.recorder.spawn_background_task") as mock_spawn,
+            patch(
+                "app.services.recorder.spawn_background_task", side_effect=lambda coro: coro.close()
+            ) as mock_spawn,
         ):
             await r.start_record(["cmd"], "/tmp/out.ts", "test_ch")
         # 실행 예외는 에러 알림 태스크로 위임되고, 종료 상태도 정리된다
@@ -247,12 +249,12 @@ class TestRecorderStartStop:
         mock_evt.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_execute_subprocess(self):
+    async def test_execute_subprocess(self, tmp_path, valid_media):
         r = RecorderManager.get_instance("ch_test")
         r.session_platform = "twitch"
         r.session_title = "Test Live"
         r.session_record_type = "scheduled"
-        r.output_path = "/tmp/out.ts"
+        r.output_path = str(tmp_path / "out.ts")
         r.session_part = 1
 
         mock_proc = AsyncMock()
@@ -404,7 +406,9 @@ class TestRecorderStartStop:
         r = RecorderManager.get_instance("ch_test")
         with (
             patch("app.services.recorder.send_error_alert", new=AsyncMock()),
-            patch("app.services.recorder.spawn_background_task") as mock_spawn,
+            patch(
+                "app.services.recorder.spawn_background_task", side_effect=lambda coro: coro.close()
+            ) as mock_spawn,
         ):
             r._handle_record_error("test_ch", ValueError("test error"))
         # 에러 알림은 백그라운드 태스크로 위임된다
@@ -545,6 +549,62 @@ class TestRecoveryHandler:
 
 
 class TestRecoveryWiring:
+    async def test_timeout_does_not_claim_another_channel(self, tmp_path):
+        out = tmp_path / "BJ"
+        out.mkdir()
+        done = _write_done_record(str(out), "rec", "other", [str(out / "part.webm")])
+        rec = RecorderManager("bj")
+        rec.session_recording_id = "rec"
+        with (
+            patch("app.services.recorder.settings.OUTPUT_DIR", str(tmp_path)),
+            patch.object(rec, "_handle_soop_parts", AsyncMock()) as handle,
+        ):
+            assert not await rec._recover_soop_parts_from_record("bj", "BJ")
+        handle.assert_not_awaited()
+        assert os.path.exists(done)
+
+    @pytest.mark.parametrize("success", [True, False])
+    async def test_redis_completion_discards_record_only_after_merge(
+        self, tmp_path, success, valid_media
+    ):
+        parts = [str(tmp_path / f"video_part{i}.webm") for i in (1, 2)]
+        for i in (1, 2):
+            (tmp_path / f"video_part{i}.mp4").write_bytes(b"converted")
+        done = _write_done_record(str(tmp_path), "rec-id", "bj", parts)
+        rec = RecorderManager("bj")
+        result = {"status": "completed", "bj_id": "bj", "recording_id": "rec-id", "parts": parts}
+        with (
+            patch.object(rec, "_notify_start", AsyncMock()),
+            patch.object(rec, "_reset_session_state"),
+            patch("app.services.recorder.broadcast_event", AsyncMock()),
+            patch("app.services.recorder.await_soop_completion", AsyncMock(return_value=result)),
+            patch("app.services.recorder.should_auto_merge", return_value=True),
+            patch(
+                "app.services.merger._concat_soop_parts", AsyncMock(return_value=success)
+            ) as merge,
+        ):
+            await rec.run_delegated_recording("bj", "BJ", 60, recording_id="rec-id")
+        merge.assert_awaited_once()
+        assert os.path.exists(done) is not success
+
+    async def test_restart_scan_does_not_claim_live_result(self, tmp_path, monkeypatch):
+        from app.services.recorder import _recover_pending_done_records
+
+        rec = RecorderManager("bj")
+        rec.is_recording = True
+        rec.session_recording_id = "live"
+        monkeypatch.setattr(RecorderManager, "_instances", {"bj": rec})
+        for rid in ("old", "live"):
+            _write_done_record(str(tmp_path), rid, "bj", [str(tmp_path / f"{rid}.webm")])
+        with (
+            patch("app.services.recorder.settings.OUTPUT_DIR", str(tmp_path)),
+            patch.object(rec, "_handle_soop_parts", AsyncMock()) as handle,
+        ):
+            await _recover_pending_done_records()
+        assert rec.session_recording_id == "live"
+        handle.assert_awaited_once()
+        assert handle.await_args.kwargs["recording_id"] == "old"
+
     @pytest.mark.asyncio
     async def test_timeout_recovers_matching_done_record(self, tmp_path, monkeypatch):
         """대기 시간 초과 시 일치하는 완료 기록만 회수해 같은 후처리 경로로 넘긴다."""
@@ -613,3 +673,84 @@ class TestRecoveryWiring:
         assert args.args[0] == "bj_rs"
         assert args.args[2] == [part]
         assert args.kwargs.get("recording_id") == "rec-restart"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["changed", "stopped", "expired", "persistent", "ended"])
+async def test_direct_recovery_budget_and_stop(case, tmp_path, monkeypatch, valid_media):
+    import asyncio
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+
+    from app.services import direct_recovery as dr
+    from app.services.recorder import RecorderManager
+
+    manager = RecorderManager("probe")
+    assert manager.try_mark_recording()
+    first = tmp_path / "first.ts"
+    first.write_bytes(b"x" * 8192)
+    manager.output_path = str(first)
+    calls = []
+
+    async def execute(cmd, name):
+        assert not manager.try_mark_recording()
+        calls.append(cmd[-1])
+        Path(cmd[-1]).write_bytes(b"y" * 8192)
+        return 0, b""
+
+    async def refresh():
+        if case == "ended" and calls:
+            return {"status": "CLOSE", "confirmed_end": True}
+        return {"status": "OPEN", "broadcast_id": "b" if case == "changed" else "a"}
+
+    manager._execute_subprocess = execute
+    manager._handle_completion = AsyncMock()
+    monkeypatch.setattr(dr, "DELAYS", (0, 0, 0) if case != "stopped" else (10,))
+
+    def merge(parts, target):
+        if case == "ended":
+            Path(target).write_bytes(b"merged")
+            return True
+        return False
+
+    monkeypatch.setattr(dr, "merge_recovery_parts", merge)
+    recovery = dr.DirectRecovery("a", refresh, None)
+    manager.recovery = recovery
+    if case == "expired":
+        recovery.deadline = 0
+    task = asyncio.create_task(recovery.finish(manager, ["tool", str(first)], "test", 0, b""))
+    if case == "stopped":
+        await asyncio.sleep(0)
+        await manager.stop_record("test")
+    await asyncio.wait_for(task, 2)
+    assert len(set(calls)) == len(calls) == {"persistent": 3, "ended": 1}.get(case, 0)
+    assert first.read_bytes() == b"x" * 8192
+    assert manager._handle_completion.await_count == int(case in ("stopped", "expired", "ended"))
+    if case == "persistent":
+        assert manager.blocked_broadcast == "a"
+
+
+@pytest.mark.asyncio
+async def test_direct_stop_blocks_same_broadcast_and_does_not_restart(tmp_path):
+    from app.services.direct_recovery import DirectRecovery
+    from app.services.recorder import RecorderManager
+
+    manager = RecorderManager("probe")
+    manager.try_mark_recording()
+    manager.output_path = str(tmp_path / "part.ts")
+    manager.recovery = DirectRecovery("live", None, None)
+    await manager.stop_record("test")
+    assert manager.blocked_broadcast == "live"
+    assert manager.recovery.stop.is_set()
+
+
+def test_retry_uses_remaining_deadline_not_original_duration():
+    from app.services.direct_recovery import DirectRecovery
+
+    recovery = DirectRecovery("live", None, 5)
+    original = ["ffmpeg", "-i", "stream", "-t", "60", "-y", "a.mp4"]
+    cmd = recovery.retry_command(original, "a.mp4", "b.mp4")
+    assert 0 < float(cmd[4]) <= 5 and cmd[-2:] == ["-n", "b.mp4"]
+    assert original[-3:] == ["60", "-y", "a.mp4"]
+    recovery.deadline = 0
+    assert recovery.retry_command(original, "a.mp4", "b.mp4") is None

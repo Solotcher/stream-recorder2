@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 
 import psutil
 
@@ -39,6 +40,10 @@ def _save_pids(data: dict) -> None:
 def register_process(channel_id: str, pid: int, metadata: dict) -> None:
     data = _load_pids()
     data[channel_id] = {"pid": pid, "metadata": metadata}
+    try:
+        data[channel_id]["created"] = psutil.Process(pid).create_time()
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        logger.warning(f"[{channel_id}] PID={pid} 시작 시간 확인 불가")
     _save_pids(data)
     logger.info(f"프로세스 상태 저장됨: [{channel_id}] PID={pid}")
 
@@ -58,23 +63,54 @@ def cleanup_and_get_active_processes() -> dict:
     return active_processes
 
 
+def _recording_command(cmd: list[str], output: str) -> bool:
+    """실행 파일 또는 Python 진입점과 등록된 출력 경로를 대조한다."""
+    if not cmd:
+        return False
+    name = Path(cmd[0]).stem.lower()
+    if name.startswith("python") and len(cmd) > 1:
+        name = cmd[2] if cmd[1] == "-m" and len(cmd) > 2 else Path(cmd[1]).stem
+    if name not in {"streamlink", "ffmpeg", "yt-dlp", "yt_dlp"}:
+        return False
+    if not output:
+        return True
+    if name == "ffmpeg":
+        return cmd[-1] == output
+    return any(
+        arg in {"-o", "--output"} and value == output
+        for arg, value in zip(cmd, cmd[1:], strict=False)
+    )
+
+
+def verified_process(info: dict) -> psutil.Process | None:
+    """PID 재사용과 출력 경로를 대조한다. 권한 거부는 호출자가 보류한다."""
+    pid = info.get("pid")
+    if not isinstance(pid, int) or pid <= 0 or not psutil.pid_exists(pid):
+        return None
+    try:
+        proc = psutil.Process(pid)
+        if info.get("created") is not None and proc.create_time() != info["created"]:
+            return None
+        output = info.get("metadata", {}).get("output_path", "")
+        return proc if _recording_command(proc.cmdline(), output) else None
+    except psutil.NoSuchProcess:
+        return None
+
+
 def _partition_processes(data: dict) -> tuple[dict, list]:
     active = {}
     dead = []
     for ch_id, info in data.items():
-        pid = info.get("pid")
-        if pid and psutil.pid_exists(pid):
-            try:
-                proc = psutil.Process(pid)
-                cmdline = proc.cmdline()
-                if "streamlink" in str(cmdline) or "ffmpeg" in str(cmdline):
-                    active[ch_id] = info
-                else:
-                    dead.append(ch_id)
-            except psutil.NoSuchProcess:
-                dead.append(ch_id)
-        else:
+        try:
+            proc = verified_process(info)
+        except psutil.AccessDenied:
+            logger.warning(f"[{ch_id}] 프로세스 접근 거부 — 재연결 보류")
+            active[ch_id] = {**info, "process": None}
+            continue
+        if proc is None:
             dead.append(ch_id)
+        else:
+            active[ch_id] = {**info, "process": proc}
     return active, dead
 
 

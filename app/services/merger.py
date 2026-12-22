@@ -12,6 +12,7 @@ from app.services.job_status import report_job, start_job_heartbeat
 from app.utils.async_tasks import spawn_background_task
 from app.utils.media_timeout import compute_remux_timeout
 from app.utils.telegram_bot import send_error_alert, send_telegram_message
+from scripts import media_integrity as integrity
 
 
 def _ffmpeg_timeout(path: str) -> int:
@@ -77,17 +78,37 @@ async def _verify_output_or_revert(
             f"[{channel_name}] {task_name} 결과 파일이 비정상적으로 작습니다 ({output_size}B). 원본 파일을 보존합니다."
         )
         await send_error_alert(channel_name, telegram_title, f"출력 파일 크기: {output_size}B")
-        if os.path.exists(output_path):
-            os.remove(output_path)
+        return -1
+
+    inputs = [p for p in source_paths if not p.endswith(".txt")]
+    if output_path.endswith(".ts"):
+        if await asyncio.to_thread(
+            integrity.finish_generated, settings.OUTPUT_DIR, inputs, output_path, retain=True
+        ):
+            return output_size
+        await send_error_alert(
+            channel_name,
+            telegram_title,
+            integrity.describe(settings.OUTPUT_DIR, *inputs, output_path),
+        )
+        return -1
+    if not await asyncio.to_thread(
+        integrity.finish_generated, settings.OUTPUT_DIR, inputs, output_path
+    ):
+        await send_error_alert(
+            channel_name,
+            telegram_title,
+            integrity.describe(settings.OUTPUT_DIR, *inputs, output_path),
+        )
         return -1
 
     logger.info(
         f"[{channel_name}] {task_name} 성공 ({output_size // (1024 * 1024)}MB). 임시 파일을 삭제합니다."
     )
-    for path in source_paths:
+    for path in inputs:
         if os.path.exists(path):
             try:
-                os.remove(path)
+                integrity.remove_verified(settings.OUTPUT_DIR, path)
             except Exception as e:
                 logger.warning(f"임시 파일 삭제 실패 {path}: {e}")
     return output_size
@@ -114,7 +135,7 @@ async def _remux_ts_to_mp4(
 
     remux_cmd = [
         resolve_ffmpeg_path(),
-        "-y",
+        "-n",
         "-nostdin",
         "-i",
         final_output,
@@ -152,6 +173,17 @@ async def process_remuxing(input_path: str, channel_name: str) -> None:
     if not os.path.exists(input_path):
         logger.error(f"Remuxing 파일 누락: {input_path}")
         return
+    if (await asyncio.to_thread(integrity.verify, settings.OUTPUT_DIR, input_path))[
+        "state"
+    ] != "ok":
+        detail = integrity.describe(settings.OUTPUT_DIR, input_path)
+        report_job("remux", input_path, "failed", detail=detail)
+        await send_error_alert(channel_name, "원본 검사 보류", detail)
+        return
+    if not integrity.has_space(settings.OUTPUT_DIR, [input_path]):
+        report_job("remux", input_path, "failed", detail="저장 공간 부족")
+        await send_error_alert(channel_name, "변환 보류", "저장 공간 부족 또는 확인 불가")
+        return
     report_job("remux", input_path, "running", 0.0)
     stop_heartbeat = start_job_heartbeat("remux", input_path)
     mp4_path = os.path.join(
@@ -159,7 +191,7 @@ async def process_remuxing(input_path: str, channel_name: str) -> None:
     )
     cmd = [
         resolve_ffmpeg_path(),
-        "-y",
+        "-n",
         "-nostdin",
         "-i",
         input_path,
@@ -206,12 +238,23 @@ async def process_remuxing(input_path: str, channel_name: str) -> None:
         stop_heartbeat()  # 멱등 안전망 — 명시적 stop이 없는 예상 밖 경로의 스레드 누수 방지
 
 
-async def process_soop_concat(chunks_dir: str, base_filename: str, channel_name: str) -> None:
+async def process_soop_concat(chunks_dir: str, base_filename: str, channel_name: str) -> bool:
+    """이번 호출에서 병합을 완료한 경우만 True를 반환한다."""
     logger.info(f"[{channel_name}] SOOP 조각 병합 검토 (Target: {base_filename})")
     parts = _gather_soop_parts(chunks_dir, base_filename)
+    originals = [p for p in parts if p.lower().endswith(".webm")]
+    if any(
+        not integrity.intermediate(settings.OUTPUT_DIR, p, os.path.splitext(p)[0] + ".mp4")
+        for p in originals
+    ):
+        return False
+    parts = [p for p in parts if p not in originals]
     if not parts:
-        return
+        return False
     ext = os.path.splitext(parts[0])[1]
+    if any(os.path.splitext(p)[1] != ext for p in parts):
+        logger.warning("다른 형식의 파트가 혼재하여 병합 보류")
+        return False
     final_output = os.path.join(chunks_dir, f"{base_filename}{ext}")
 
     # 멱등성 가드 (검수 I7) — 방종 경로·스케줄러 일괄·celery 재시도 3개 진입점이
@@ -220,32 +263,51 @@ async def process_soop_concat(chunks_dir: str, base_filename: str, channel_name:
     marker = final_output + ".merging"
     if os.path.exists(final_output):
         logger.info(f"[{channel_name}] 최종 파일 이미 존재 — 병합 스킵: {final_output}")
-        return
+        return False
     try:
         fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.close(fd)
     except FileExistsError:
         logger.info(f"[{channel_name}] 병합이 이미 진행 중 — 스킵: {base_filename}")
-        return
+        return False
 
     try:
+        for part in parts:
+            if (await asyncio.to_thread(integrity.verify, settings.OUTPUT_DIR, part))[
+                "state"
+            ] != "ok":
+                await send_error_alert(
+                    channel_name, "병합 검사 보류", integrity.describe(settings.OUTPUT_DIR, part)
+                )
+                return False
         if len(parts) == 1:
-            os.rename(parts[0], final_output)
+            os.link(parts[0], final_output)
+            if not await asyncio.to_thread(
+                integrity.finish_generated, settings.OUTPUT_DIR, parts + originals, final_output
+            ):
+                return False
+            for path in parts + originals:
+                integrity.remove_verified(settings.OUTPUT_DIR, path)
             await send_telegram_message(f"<b>{channel_name}</b> 단일 파일 처리 완료.")
             from app.services.uploader import upload_file
 
             spawn_background_task(upload_file(final_output, channel_name))
-            return
+            return True
 
-        await _concat_soop_parts(parts, final_output, channel_name, base_filename, chunks_dir)
+        if not integrity.has_space(settings.OUTPUT_DIR, parts):
+            await send_error_alert(channel_name, "병합 보류", "저장 공간 부족 또는 확인 불가")
+            return False
+        return await _concat_soop_parts(
+            parts, final_output, channel_name, base_filename, chunks_dir, originals=originals
+        )
     finally:
         with contextlib.suppress(Exception):
             os.remove(marker)
 
 
 def _gather_soop_parts(chunks_dir: str, base_filename: str) -> list:
-    pattern = os.path.join(chunks_dir, f"{base_filename}_part*.*")
-    parts = glob.glob(pattern)
+    pattern = os.path.join(glob.escape(chunks_dir), f"{glob.escape(base_filename)}_part*.*")
+    parts = [p for p in glob.glob(pattern) if re.search(r"_part\d+\.(?:ts|webm|mp4)$", p, re.I)]
     if not parts:
         logger.warning(f"병합할 파일 없음: {base_filename}")
         return []
@@ -260,14 +322,20 @@ def _gather_soop_parts(chunks_dir: str, base_filename: str) -> list:
 
 
 async def _concat_soop_parts(
-    parts: list, final_output: str, channel_name: str, base_filename: str, chunks_dir: str
-) -> None:
+    parts: list,
+    final_output: str,
+    channel_name: str,
+    base_filename: str,
+    chunks_dir: str,
+    *,
+    originals=(),
+) -> bool:
     list_txt = os.path.join(chunks_dir, f"concat_list_{base_filename.replace(' ', '_')}.txt")
     try:
         _write_concat_list(list_txt, parts)
         cmd = [
             resolve_ffmpeg_path(),
-            "-y",
+            "-n",
             "-nostdin",
             "-f",
             "concat",
@@ -284,7 +352,7 @@ async def _concat_soop_parts(
             output_size = await _verify_output_or_revert(
                 channel_name,
                 final_output,
-                parts + [list_txt],
+                [*parts, *originals],
                 "병합(Concat)",
                 "SOOP Concat 무결성 실패",
             )
@@ -293,10 +361,23 @@ async def _concat_soop_parts(
                     final_output, output_size = await _remux_ts_to_mp4(
                         channel_name, final_output, output_size
                     )
+                    if final_output.endswith(".ts"):
+                        integrity.hold_generated(settings.OUTPUT_DIR, final_output)
+                        return False
+                    if not await asyncio.to_thread(
+                        integrity.finish_generated,
+                        settings.OUTPUT_DIR,
+                        [*parts, *originals],
+                        final_output,
+                    ):
+                        return False
+                    for part in [*parts, *originals]:
+                        integrity.remove_verified(settings.OUTPUT_DIR, part)
                 _notify_concat_success(channel_name, len(parts), output_size, final_output)
                 from app.services.uploader import upload_file
 
                 spawn_background_task(upload_file(final_output, channel_name))
+                return True
         else:
             await _handle_ffmpeg_error(channel_name, rc, err, "병합(Concat)", "SOOP FFmpeg Concat")
     except Exception as e:
@@ -306,6 +387,7 @@ async def _concat_soop_parts(
         if os.path.exists(list_txt):
             with contextlib.suppress(Exception):
                 os.remove(list_txt)
+    return False
 
 
 def _write_concat_list(list_txt: str, parts: list) -> None:

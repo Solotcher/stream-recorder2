@@ -22,6 +22,18 @@ from app.services.scheduler import (
 from app.services.session_manager import SessionManager
 
 
+@pytest.fixture(autouse=True)
+def _isolate_webm_tools(monkeypatch):
+    """후처리 흐름만 검증한다. 영상 유효성 자체는 test_webm_converter에서 다룬다."""
+    monkeypatch.setattr(
+        "app.services.webm_converter._valid_video", lambda p: p.stat().st_size >= 1024
+    )
+    monkeypatch.setattr("app.services.webm_converter._probe_video_codec", lambda p: "vp9")
+    monkeypatch.setattr("app.services.webm_converter.resolve_ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr("app.services.webm_converter.report_job", lambda *a, **kw: None)
+    monkeypatch.setattr("app.services.webm_converter.start_job_heartbeat", lambda *a: lambda: None)
+
+
 def _cleanup():
     SessionManager._sessions.clear()
     RecorderManager._instances.clear()
@@ -193,7 +205,10 @@ class TestTriggerRecording:
             patch("app.services.scheduler.generate_filename", return_value="test.mp4"),
             patch("app.services.scheduler.build_output_path", return_value="/tmp/test.mp4"),
             patch("app.services.scheduler.StreamlinkCommandBuilder") as mock_builder_cls,
-            patch("app.services.scheduler.spawn_background_task") as mock_spawn,
+            patch(
+                "app.services.scheduler.spawn_background_task",
+                side_effect=lambda coro: coro.close(),
+            ) as mock_spawn,
         ):
             mock_session = MagicMock()
             mock_session.started_at = "now"
@@ -596,7 +611,10 @@ class TestDispatchSoopConcat:
             patch("app.worker.tasks.process_soop_concat_celery_task") as mock_task,
             patch("app.services.scheduler.settings.OUTPUT_DIR", "/tmp"),
             patch("app.services.merger.process_soop_concat", new=AsyncMock()) as mock_local,
-            patch("app.services.scheduler.asyncio.create_task"),
+            patch(
+                "app.services.scheduler.spawn_background_task",
+                side_effect=lambda coro: coro.close(),
+            ),
         ):
             mock_task.apply_async.side_effect = RuntimeError("Celery down")
             _dispatch_soop_concat(mock_session)
@@ -987,7 +1005,7 @@ class TestDelegatedRecordingRunner:
         ):
             await rec.run_delegated_recording("bj_run", "BJ", 1800, flag_pre_acquired=True)
 
-        mock_seam.assert_called_once_with("bj_run", "BJ", result["parts"])
+        mock_seam.assert_called_once_with("bj_run", "BJ", result["parts"], recording_id=None)
         mock_alert.assert_not_called()
         # 세션 종료: 플래그 반납 + recording_stopped 브로드캐스트
         assert rec.is_recording is False
@@ -1142,7 +1160,7 @@ class TestDelegatedRecordingRunner:
         assert len(alerts) == 2, "새 방송(초기화 후)의 첫 실패는 다시 알림"
 
     @pytest.mark.asyncio
-    async def test_successful_recording_resets_failure_streak(self, tmp_path):
+    async def test_successful_recording_resets_failure_streak(self, tmp_path, valid_media):
         """P1: 녹화 성공(변환·병합 완료)은 streak 초기화 — 다음 실패는 다시 알림."""
         from pathlib import Path
 
@@ -1158,8 +1176,7 @@ class TestDelegatedRecordingRunner:
             alerts.append(name)
 
         async def fake_ffmpeg_ok(cmd, **kw):
-            mp4 = str(cmd[cmd.index("-i") + 1]).replace(".webm", ".mp4")
-            Path(mp4).write_bytes(b"\x00" * 32)
+            Path(cmd[-1]).write_bytes(b"\x00" * 2048)
             return 0, b""
 
         with (
@@ -1186,6 +1203,7 @@ class TestDelegatedRecordingRunner:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
+@pytest.mark.usefixtures("valid_media")
 class TestHandleSoopParts:
     """seam 본체 직접 테스트 (T6의 seam mock을 대체 — Ruling T7-4).
 
@@ -1213,7 +1231,7 @@ class TestHandleSoopParts:
 
         async def fake_run(cmd, **kw):
             with open(cmd[-1], "wb") as f:
-                f.write(b"\x00" * 32)
+                f.write(b"\x00" * 2048)
             return 0, b""
 
         return fake_run
@@ -1235,8 +1253,8 @@ class TestHandleSoopParts:
             await rec._handle_soop_parts("bj_parts", "BJ", [str(webm1), str(webm2)])
 
         # 변환 성공: 원본 webm 삭제 + mp4 파트 존재
-        assert not webm1.exists()
-        assert not webm2.exists()
+        assert webm1.exists()
+        assert webm2.exists()
         assert (tmp_path / f"{base}_part1.mp4").exists()
         assert (tmp_path / f"{base}_part2.mp4").exists()
         # 자동 병합: 워커 파트명에서 파생한 (output_dir, base, 채널명)으로 호출 (Ruling T7-5)
@@ -1263,7 +1281,7 @@ class TestHandleSoopParts:
             if webm_in == str(webm2):  # part2만 변환 실패
                 return 1, b"error"
             with open(cmd[-1], "wb") as f:
-                f.write(b"\x00" * 32)
+                f.write(b"\x00" * 2048)
             return 0, b""
 
         with (
@@ -1285,49 +1303,40 @@ class TestHandleSoopParts:
         assert (tmp_path / f"{base}_part1.mp4").exists()
         assert (tmp_path / f"{base}_part3.mp4").exists()
         assert webm2.exists()
-        assert not webm1.exists()
-        assert not webm3.exists()
+        assert webm1.exists()
+        assert webm3.exists()
 
     @pytest.mark.asyncio
-    async def test_residual_webm_after_remove_failure_skips_merge_and_alerts(self, tmp_path):
-        """변환 성공+원본 삭제(os.remove) 실패 → 이중 게이트가 병합 차단 (최종 리뷰 #1).
-
-        카운트 게이트(len(converted)==len(parts))는 디스크 상태를 보지 못한다 —
-        잔존 webm이 `{base}_part*.*` glob에 섞이면 혼합 코덱 concat이 되고, 1KB
-        검증을 통과한 깨진 병합이 보존 webm까지 삭제하며 허위 "병합 완료" 알림을
-        보낸다. 병합 직전 디스크 재확인으로 이 분기를 막는다.
-        """
+    async def test_changed_webm_skips_merge_and_alerts(self, tmp_path):
+        """변환 직후 원본이 바뀌면 병합하지 않는다."""
         rec = self._make_recorder()
         base = "soop_bj_parts_20261015_120000"
         webm1 = self._write_webm_part(tmp_path, base, 1)
         webm2 = self._write_webm_part(tmp_path, base, 2)
 
-        real_remove = os.remove
-
-        def flaky_remove(path, *args, **kwargs):
-            # part2만 "변환 성공 원본 삭제 실패" — mp4는 이미 생성돼 있다
-            if str(path) == str(webm2):
-                raise OSError("원본 삭제 실패(파일 잠금)")
-            return real_remove(path)
+        async def change_source(cmd, **kwargs):
+            result = await self._fake_ffmpeg_ok()(cmd, **kwargs)
+            if cmd[cmd.index("-i") + 1] == str(webm2):
+                webm1.write_bytes(b"changed")
+            return result
 
         with (
-            patch("app.services.webm_converter._run_ffmpeg_async", new=self._fake_ffmpeg_ok()),
+            patch("app.services.webm_converter._run_ffmpeg_async", new=change_source),
             patch("app.services.recorder.process_soop_concat", new=AsyncMock()) as mock_concat,
             patch("app.services.recorder.send_error_alert", new=AsyncMock()) as mock_alert,
             patch("app.services.recorder.send_telegram_message", new=AsyncMock()) as mock_msg,
-            patch("os.remove", side_effect=flaky_remove),
         ):
             await rec._handle_soop_parts("bj_parts", "BJ", [str(webm1), str(webm2)])
 
         # 이중 게이트: 잔존 webm 발견 → 병합 스킵 + 카운트 error_alert
         mock_concat.assert_not_called()
         mock_alert.assert_awaited_once()
-        assert "1/2" in mock_alert.call_args.args[2]
+        assert "2/2" in mock_alert.call_args.args[2]
         assert "자동 병합 스킵" in mock_alert.call_args.args[2]
         mock_msg.assert_not_called()
         # 원본 webm 보존 + 성공 mp4 보관 (수동 병합 가능)
         assert webm2.exists()
-        assert not webm1.exists()
+        assert webm1.exists()
         assert (tmp_path / f"{base}_part1.mp4").exists()
         assert (tmp_path / f"{base}_part2.mp4").exists()
 
@@ -1443,3 +1452,159 @@ class TestHandleSoopParts:
         mock_alert.assert_awaited_once()
         mock_concat.assert_not_called()
         mock_msg.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_broadcast_not_scheduled_again(monkeypatch):
+    from app.services import scheduler
+
+    manager = RecorderManager("gate")
+    manager.blocked_broadcast = "live-1"
+    monkeypatch.setattr(scheduler.StorageManager, "check_disk_before_recording", lambda **kw: True)
+    assert not await scheduler.trigger_recording(
+        "gate", "chzzk", "gate", None, manager, {"broadcast_id": "live-1"}
+    )
+    assert not manager.is_recording
+
+
+@pytest.mark.asyncio
+async def test_dashboard_recovery_owns_channel_until_manual_stop(tmp_path, monkeypatch):
+    import asyncio
+    from pathlib import Path
+
+    from app.api.recordings import stop_recording_manual
+    from app.services import direct_recovery, scheduler
+
+    manager = RecorderManager.get_instance("retryprobe")
+    tasks = []
+    waiting = asyncio.Event()
+    paths = []
+    meta = {"broadcast_id": "live", "status": "OPEN"}
+    extractor = MagicMock()
+    extractor.get_metadata = AsyncMock(return_value=meta)
+    first = str(tmp_path / "first.ts")
+
+    async def execute(cmd, name):
+        paths.append(cmd[-1])
+        Path(cmd[-1]).write_bytes(b"x" * 8192)
+        if len(paths) == 2:
+            waiting.set()
+        return 0, b""
+
+    monkeypatch.setattr(manager, "_execute_subprocess", execute)
+    monkeypatch.setattr(manager, "_notify_start", AsyncMock())
+    monkeypatch.setattr(manager, "_handle_completion", AsyncMock())
+    monkeypatch.setattr(direct_recovery, "DELAYS", (0, 20, 20))
+    monkeypatch.setattr(
+        scheduler, "_build_recording_cmd", AsyncMock(return_value=([["tool", first]], first))
+    )
+    monkeypatch.setattr(
+        scheduler, "spawn_background_task", lambda coro: tasks.append(asyncio.create_task(coro))
+    )
+    monkeypatch.setattr(scheduler.StorageManager, "check_disk_before_recording", lambda **kw: True)
+    monkeypatch.setattr(
+        scheduler.SessionManager,
+        "start_session",
+        MagicMock(return_value=MagicMock(platform="twitch")),
+    )
+    monkeypatch.setattr(scheduler.SessionManager, "end_session", MagicMock())
+    with patch("app.api.recordings.dispatch_soop_stop", new=AsyncMock()) as delegated:
+        assert await scheduler.trigger_recording(
+            "retryprobe", "twitch", "test", extractor, manager, meta
+        )
+        await asyncio.wait_for(waiting.wait(), 2)
+        assert not manager.try_mark_recording()
+        assert (await stop_recording_manual("retryprobe"))["status"] == "stop_requested"
+        await asyncio.wait_for(tasks[0], 3)
+        delegated.assert_not_awaited()
+    assert len(set(paths)) == 2 and all(Path(p).exists() for p in paths)
+    assert not manager.is_recording and manager.recovery is None
+    manager._handle_completion.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_user_restart_of_blocked_registered_channel(monkeypatch, tmp_path):
+    from app.api.recordings import _execute_recording
+    from app.services import scheduler
+
+    manager = RecorderManager("restart")
+    manager.blocked_broadcast = "current"
+    extractor = MagicMock()
+    extractor.is_live = AsyncMock(return_value=True)
+    extractor.get_metadata = AsyncMock(return_value={"broadcast_id": "current"})
+    path = str(tmp_path / "new.ts")
+    monkeypatch.setattr(scheduler.StorageManager, "check_disk_before_recording", lambda **kw: True)
+    monkeypatch.setattr(
+        scheduler.SessionManager,
+        "start_session",
+        MagicMock(return_value=MagicMock(platform="twitch")),
+    )
+    monkeypatch.setattr(
+        scheduler, "_build_recording_cmd", AsyncMock(return_value=([["tool", path]], path))
+    )
+    monkeypatch.setattr(scheduler, "spawn_background_task", lambda coro: coro.close())
+    result = await _execute_recording(
+        "restart", "twitch", "channel", "best", "scheduled", extractor, manager
+    )
+    assert result["code"] == "started" and manager.is_recording
+    assert manager.session_record_type == "scheduled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["kick", "instagram", "tiktok", "soop"])
+async def test_confirmed_offline_not_lookup_failure(platform, monkeypatch):
+    from app.services.scheduler import EXTRACTOR_MAP
+
+    # Instagram recovery는 유효 sessionid가 있어야 응답을 판정한다(미로그인 종료 오판 방지).
+    kwargs = {"cookies": {"sessionid": "test123"}} if platform == "instagram" else {}
+    extractor = EXTRACTOR_MAP[platform]("testuser", **kwargs)
+    method, ended, unknown = {
+        "kick": ("_fetch_via_curl_cffi", {"livestream": None}, None),
+        "instagram": ("_get_broadcast_info", {"broadcast_status": "ended"}, {}),
+        "tiktok": ("_api_live_user_room", False, None),
+        "soop": ("_fetch_api_metadata", {"status": "CLOSE"}, None),
+    }[platform]
+    monkeypatch.setattr(extractor, method, AsyncMock(side_effect=[ended, unknown]))
+    assert (await extractor.recovery_metadata())["confirmed_end"]
+    assert not (await extractor.recovery_metadata()).get("confirmed_end")
+
+
+@pytest.mark.asyncio
+async def test_instagram_login_required_auto_detection_skipped_not_offline(monkeypatch):
+    """미로그인 Instagram 자동 감지: 네트워크 없이 건너뛰고 방종(오프라인) 처리하지 않는다."""
+    from app.extractors.instagram import InstagramExtractor
+    from app.services import scheduler as sch
+
+    monkeypatch.setattr("app.services.scheduler.get_platform_cookies", lambda platform: {})
+    with (
+        patch.object(sch, "_handle_offline_channel", new=AsyncMock()) as offline,
+        patch.object(sch, "_handle_live_channel", new=AsyncMock()) as live,
+        patch.object(
+            InstagramExtractor,
+            "_fetch_json",
+            new=AsyncMock(side_effect=AssertionError("네트워크 호출 금지")),
+        ),
+    ):
+        await sch._check_single({"id": "probe_ig", "platform": "instagram", "name": "IG"})
+
+    offline.assert_not_awaited()
+    live.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_manual_instagram_without_valid_sessionid_returns_login_required_400():
+    """수동 시작: 미로그인 Instagram은 방송 오프라인이 아닌 로그인 필요 400으로 안내한다."""
+    from fastapi import HTTPException
+
+    from app.api.recordings import _execute_recording
+    from app.extractors.instagram import InstagramExtractor
+
+    _cleanup()
+    extractor = InstagramExtractor("probe_ig", cookies={"sessionid": "  "})
+    recorder = RecorderManager.get_instance("probe_ig")
+    with pytest.raises(HTTPException) as exc_info:
+        await _execute_recording(
+            "probe_ig", "instagram", "probe_ig", "best", "manual", extractor, recorder
+        )
+    assert exc_info.value.status_code == 400
+    assert "로그인" in exc_info.value.detail

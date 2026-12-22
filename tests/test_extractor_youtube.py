@@ -207,6 +207,14 @@ def test_get_streamlink_args_contains_youtube_flags(channel_extractor):
     assert len(args) > 0
 
 
+def test_start_budget_allows_one_full_wait(channel_extractor):
+    from app.services.recorder import YOUTUBE_START_SECONDS
+
+    args = channel_extractor.get_streamlink_args()
+    longest = int(args[args.index("--wait-for-video") + 1].split("-")[-1])
+    assert longest + 30 <= YOUTUBE_START_SECONDS
+
+
 def test_get_streamlink_args_prefers_muxed_format(channel_extractor):
     """duration 종료 시 kill 대비: 단일 멀싱 포맷(best)이 분할 병합보다 우선해야 한다.
 
@@ -215,7 +223,12 @@ def test_get_streamlink_args_prefers_muxed_format(channel_extractor):
     """
     args = channel_extractor.get_streamlink_args()
     fmt = args[args.index("-f") + 1]
-    assert fmt == "best/bestvideo[ext=mp4]+bestaudio[ext=m4a]"
+    assert fmt == "best/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=mp4]"
+    assert "--no-hls-use-mpegts" in args
+    output = args[args.index("--downloader-args") + 1]
+    assert (
+        output.startswith("ffmpeg_o:") and "frag_keyframe" in output and "aac_adtstoasc" in output
+    )
 
 
 def test_get_streamlink_args_no_live_from_start(channel_extractor):
@@ -414,7 +427,7 @@ def test_attempts_built_from_streamlink_args_keep_muxed_first(channel_extractor)
         "https://youtube.com/watch?v=x", "/tmp/out.mp4", "best", extra_args
     )
     first = attempts[0]["cmd"]
-    assert first[first.index("-f") + 1] == "best/bestvideo[ext=mp4]+bestaudio[ext=m4a]"
+    assert first[first.index("-f") + 1].endswith("/bestvideo[ext=mp4]+bestaudio[ext=mp4]")
     # 시도 1은 extractor가 준 인자를 그대로 사용 (build_command 결과와 동일)
     assert attempts[0]["cmd"] == builder.build_command(
         "https://youtube.com/watch?v=x", "/tmp/out.mp4", "best", extra_args

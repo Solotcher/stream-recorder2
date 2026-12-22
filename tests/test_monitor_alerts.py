@@ -42,6 +42,18 @@ async def test_disk_warning_no_alert_and_resets_gate(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_disabled_soop_skips_background_cookie_probe(monkeypatch):
+    from app.services import monitor_service as ms
+
+    with patch.object(ms, "get_platform_cookies", return_value={}) as load:
+        await ms.check_cookie_expiry()
+        load.assert_called_once_with("chzzk")
+        monkeypatch.setattr(ms.settings, "SOOP_AUTO_ENABLED", True)
+        await ms.check_cookie_expiry()
+        load.assert_any_call("soop")
+
+
+@pytest.mark.asyncio
 async def test_cookie_expired_alerts_failed_platform_only(monkeypatch):
     from app.services import monitor_service as ms
 

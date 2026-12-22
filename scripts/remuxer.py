@@ -1,6 +1,12 @@
 import json
 import logging
 import os
+from uuid import uuid4
+
+if __package__:
+    from scripts import media_integrity as integrity
+else:
+    import media_integrity as integrity
 import queue
 import signal
 import subprocess
@@ -324,7 +330,18 @@ class RemuxWorker:
         return True
 
     def remux(self, ts_path: str) -> bool:
-        mp4_path = ts_path[:-3] + ".mp4"
+        root = self.config.WATCH_DIR
+        final = ts_path[:-3] + ".mp4"
+        if os.path.lexists(final):
+            return False
+        if not integrity.has_space(root, [ts_path]):
+            self._record_failure(ts_path, "저장 공간 부족 또는 확인 불가")
+            return False
+        if integrity.verify(root, ts_path)["state"] != "ok":
+            detail = integrity.describe(root, ts_path)
+            self._record_failure(ts_path, detail)
+            return False
+        mp4_path = final + "." + uuid4().hex + ".tmp.mp4"
         try:
             file_size = os.path.getsize(ts_path)
         except OSError:
@@ -348,7 +365,7 @@ class RemuxWorker:
         self._set_status(ts_path, "remuxing", size=file_size)
         cmd = [
             "ffmpeg",
-            "-y",
+            "-n",
             "-nostdin",
             "-i",
             ts_path,
@@ -368,6 +385,12 @@ class RemuxWorker:
             if proc.returncode == 0:
                 mp4_size = os.path.getsize(mp4_path) if os.path.exists(mp4_path) else 0
                 if mp4_size >= self.config.MIN_SIZE:
+                    os.link(mp4_path, final)
+                    self._remove_partial(mp4_path)
+                    if not integrity.finish_generated(root, [ts_path], final):
+                        self._record_failure(ts_path, integrity.describe(root, ts_path, final))
+                        return False
+                    mp4_path = final
                     logger.info(f"리먹싱 성공 ({mp4_size // (1024 * 1024)}MB): {mp4_path}")
 
                     self._clear_failure(ts_path)
@@ -381,7 +404,8 @@ class RemuxWorker:
                     )
 
                     try:
-                        os.remove(ts_path)
+                        if not integrity.remove_verified(root, ts_path):
+                            return False
                         logger.info(f"원본 삭제: {ts_path}")
                     except Exception as e:
                         logger.warning(f"원본 삭제 실패 {ts_path}: {e}")
@@ -403,11 +427,13 @@ class RemuxWorker:
             send_telegram_error(
                 os.path.basename(ts_path), "remuxer 컨테이너", f"타임아웃 {timeout}초 초과"
             )
-            self._remove_partial(mp4_path)
+            if mp4_path != final:
+                self._remove_partial(mp4_path)
         except Exception as e:
             logger.error(f"리먹싱 실행 중 예외: {str(e)}")
             self._record_failure(ts_path, f"실행 중 예외: {e}")
-            self._remove_partial(mp4_path)
+            if mp4_path != final:
+                self._remove_partial(mp4_path)
 
         return False
 

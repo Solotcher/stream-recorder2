@@ -1,7 +1,7 @@
 import asyncio
 import shutil
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from app.core.config import settings
@@ -21,6 +21,11 @@ _startup_time: float = time.time()
 _disk_alert_gate = FailureStreakGate()
 
 _COOKIE_VALIDATORS = {"soop": validate_soop_cookie, "chzzk": validate_chzzk_cookie}
+
+
+def utc_timestamp() -> str:
+    """기존 상태 API의 오프셋 없는 UTC 문자열 형식을 유지한다."""
+    return datetime.now(UTC).replace(tzinfo=None).isoformat()
 
 
 def set_startup_time() -> None:
@@ -168,7 +173,7 @@ async def check_system_health() -> dict[str, Any]:
 
     return {
         "status": overall,
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": utc_timestamp(),
         "uptime_seconds": get_uptime(),
         "components": components,
     }
@@ -181,7 +186,9 @@ async def get_metrics() -> dict[str, Any]:
     from app.services.recorder import RecorderManager
     from app.services.session_manager import SessionManager
 
-    active_recordings = sum(1 for m in RecorderManager._instances.values() if m.is_recording)
+    active_recordings = sum(
+        1 for m in RecorderManager.get_all_instances().values() if m.is_recording
+    )
     active_sessions = len(SessionManager.get_all_active_sessions())
 
     disk = await check_disk_health()
@@ -246,6 +253,8 @@ async def check_disk_usage_and_alert() -> None:
 async def check_cookie_expiry() -> None:
     """등록 쿠키를 하루 1회 검증 — 만료는 '조용한 녹화 누락'의 원인."""
     for platform, validator in _COOKIE_VALIDATORS.items():
+        if platform == "soop" and not settings.SOOP_AUTO_ENABLED:
+            continue
         cookies = get_platform_cookies(platform)
         if not cookies:
             continue
