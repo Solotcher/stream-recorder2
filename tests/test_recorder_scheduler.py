@@ -1555,7 +1555,9 @@ async def test_user_restart_of_blocked_registered_channel(monkeypatch, tmp_path)
 async def test_confirmed_offline_not_lookup_failure(platform, monkeypatch):
     from app.services.scheduler import EXTRACTOR_MAP
 
-    extractor = EXTRACTOR_MAP[platform]("testuser")
+    # Instagram recovery는 유효 sessionid가 있어야 응답을 판정한다(미로그인 종료 오판 방지).
+    kwargs = {"cookies": {"sessionid": "test123"}} if platform == "instagram" else {}
+    extractor = EXTRACTOR_MAP[platform]("testuser", **kwargs)
     method, ended, unknown = {
         "kick": ("_fetch_via_curl_cffi", {"livestream": None}, None),
         "instagram": ("_get_broadcast_info", {"broadcast_status": "ended"}, {}),
@@ -1565,3 +1567,44 @@ async def test_confirmed_offline_not_lookup_failure(platform, monkeypatch):
     monkeypatch.setattr(extractor, method, AsyncMock(side_effect=[ended, unknown]))
     assert (await extractor.recovery_metadata())["confirmed_end"]
     assert not (await extractor.recovery_metadata()).get("confirmed_end")
+
+
+@pytest.mark.asyncio
+async def test_instagram_login_required_auto_detection_skipped_not_offline(monkeypatch):
+    """미로그인 Instagram 자동 감지: 네트워크 없이 건너뛰고 방종(오프라인) 처리하지 않는다."""
+    from app.extractors.instagram import InstagramExtractor
+    from app.services import scheduler as sch
+
+    monkeypatch.setattr("app.services.scheduler.get_platform_cookies", lambda platform: {})
+    with (
+        patch.object(sch, "_handle_offline_channel", new=AsyncMock()) as offline,
+        patch.object(sch, "_handle_live_channel", new=AsyncMock()) as live,
+        patch.object(
+            InstagramExtractor,
+            "_fetch_json",
+            new=AsyncMock(side_effect=AssertionError("네트워크 호출 금지")),
+        ),
+    ):
+        await sch._check_single({"id": "probe_ig", "platform": "instagram", "name": "IG"})
+
+    offline.assert_not_awaited()
+    live.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_manual_instagram_without_valid_sessionid_returns_login_required_400():
+    """수동 시작: 미로그인 Instagram은 방송 오프라인이 아닌 로그인 필요 400으로 안내한다."""
+    from fastapi import HTTPException
+
+    from app.api.recordings import _execute_recording
+    from app.extractors.instagram import InstagramExtractor
+
+    _cleanup()
+    extractor = InstagramExtractor("probe_ig", cookies={"sessionid": "  "})
+    recorder = RecorderManager.get_instance("probe_ig")
+    with pytest.raises(HTTPException) as exc_info:
+        await _execute_recording(
+            "probe_ig", "instagram", "probe_ig", "best", "manual", extractor, recorder
+        )
+    assert exc_info.value.status_code == 400
+    assert "로그인" in exc_info.value.detail

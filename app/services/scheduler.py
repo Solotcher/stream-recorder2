@@ -478,6 +478,13 @@ def _soop_detection_issue(extractor: SoopExtractor) -> str:
     return ""
 
 
+def _instagram_login_issue(extractor: InstagramExtractor) -> str:
+    """미로그인(sessionid 무효) Instagram 감지의 사유를 반환한다 — 오프라인과 구별."""
+    if extractor.last_metadata.get("status") == "LOGIN_REQUIRED":
+        return "Instagram 로그인 필요: 유효한 sessionid 쿠키를 설정하세요."
+    return ""
+
+
 async def _run_scheduled_check(ch: dict) -> None:
     """예약 채널 1건: 라이브면 duration 제한 녹화를 수동 트리거와 동일 경로로 시작한다."""
     from app.core.logger import reset_trace_id, set_trace_id
@@ -495,6 +502,9 @@ async def _run_scheduled_check(ch: dict) -> None:
         extractor = extractor_class(channel_id=ch_id, cookies=get_platform_cookies(platform))
         is_live = await extractor.is_live()
         if platform == "soop" and (issue := _soop_detection_issue(extractor)):
+            _record_scheduled_result(ch_id, "error", issue)
+            return
+        if platform == "instagram" and (issue := _instagram_login_issue(extractor)):
             _record_scheduled_result(ch_id, "error", issue)
             return
         if not is_live:
@@ -528,11 +538,13 @@ async def _run_scheduled_check(ch: dict) -> None:
 
 
 def _monitor_channels() -> list[dict]:
-    """등록 정보는 그대로 두고 자동 감지 대상만 제한한다."""
+    """등록 정보는 그대로 두고 자동 감지 대상만 제한한다 — 플랫폼별 게이트는 독립."""
     channels = get_all_channels()
-    if settings.SOOP_AUTO_ENABLED:
-        return channels
-    return [ch for ch in channels if ch.get("platform") != "soop"]
+    auto_enabled = {
+        "soop": settings.SOOP_AUTO_ENABLED,
+        "instagram": settings.INSTAGRAM_AUTO_ENABLED,
+    }
+    return [ch for ch in channels if auto_enabled.get(ch.get("platform"), True)]
 
 
 async def _scheduled_check_sweep() -> None:
@@ -596,6 +608,10 @@ async def _check_single(ch: dict) -> None:
         extractor = extractor_class(channel_id=ch_id, cookies=cookies)
         is_live = await extractor.is_live()
         if platform == "soop" and (issue := _soop_detection_issue(extractor)):
+            logger.debug(f"[{ch_name}] {issue}")
+            return
+        if platform == "instagram" and (issue := _instagram_login_issue(extractor)):
+            # 미로그인은 오프라인이 아니다 — 방종 처리로 세션을 종료하지 않는다.
             logger.debug(f"[{ch_name}] {issue}")
             return
         recorder = RecorderManager.get_instance(ch_id)

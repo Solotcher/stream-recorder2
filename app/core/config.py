@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     # 미설정 시 soop 쿠키 검증은 unverifiable로 생략된다(네트워크 호출 없음).
     SOOP_PROBE_CHANNEL: str = ""
     SOOP_AUTO_ENABLED: bool = False
+    # Instagram 자동 감지(폴러·예약 스윕) 허용 — 기본 차단, 수동 녹화는 항상 가능.
+    INSTAGRAM_AUTO_ENABLED: bool = False
 
     FILENAME_PATTERN: str = "{date}_{time}_{streamer}_{title}_{quality}"
 

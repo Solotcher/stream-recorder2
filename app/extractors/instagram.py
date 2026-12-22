@@ -5,6 +5,11 @@ from app.extractors.base_extractor import BaseExtractor
 from app.utils.safe_id import validate_channel_id
 
 
+def has_valid_sessionid(cookies: dict[str, str] | None) -> bool:
+    """sessionid 누락·빈 값·공백을 모두 미로그인으로 판정한다."""
+    return bool(cookies and str(cookies.get("sessionid") or "").strip())
+
+
 class InstagramExtractor(BaseExtractor):
     """
     Instagram GraphQL 비공식 API + dash_abr_playback_url 파싱
@@ -23,6 +28,8 @@ class InstagramExtractor(BaseExtractor):
             }
         )
         self.user_id = None
+        # 스케줄러가 미로그인 등 판정불가 상태를 읽는다(SOOP last_metadata 패턴과 동일)
+        self.last_metadata: dict[str, Any] = {}
 
     async def _get_user_id(self) -> str:
         if self.user_id:
@@ -65,7 +72,12 @@ class InstagramExtractor(BaseExtractor):
         return {}
 
     async def recovery_metadata(self) -> dict[str, Any]:
-        """종료가 명시된 응답만 최종 종료로 확정한다."""
+        """종료가 명시된 응답만 최종 종료로 확정한다. 미로그인은 미확정을 반환한다."""
+        if not has_valid_sessionid(self.cookies):
+            logger.warning(
+                f"[Instagram] {self.channel_id} 복구 판정을 위해 sessionid 쿠키가 필요합니다. 종료를 확정하지 않습니다."
+            )
+            return {}
         broadcast = await self._get_broadcast_info()
         if broadcast.get("broadcast_status") in ("ended", "finished", "stopped"):
             return {"status": "CLOSE", "confirmed_end": True}
@@ -74,15 +86,22 @@ class InstagramExtractor(BaseExtractor):
         return {}
 
     async def is_live(self) -> bool:
+        if not has_valid_sessionid(self.cookies):
+            self.last_metadata = {"status": "LOGIN_REQUIRED", "channel_name": self.channel_id}
+            logger.warning(
+                f"[Instagram] {self.channel_id} 감지를 위해 sessionid 쿠키가 필요합니다. 확인을 건너뜁니다."
+            )
+            return False
         broadcast = await self._get_broadcast_info()
         return bool(broadcast and broadcast.get("broadcast_status") == "active")
 
     async def get_metadata(self) -> dict[str, Any]:
-        if not self.cookies or "sessionid" not in self.cookies:
+        if not has_valid_sessionid(self.cookies):
             logger.warning(
                 f"[Instagram] {self.channel_id} 조회를 위해 sessionid 쿠키가 필요합니다."
             )
-            return {"status": "CLOSE", "channel_name": self.channel_id}
+            self.last_metadata = {"status": "LOGIN_REQUIRED", "channel_name": self.channel_id}
+            return dict(self.last_metadata)
 
         broadcast = await self._get_broadcast_info()
         if not broadcast or broadcast.get("broadcast_status") != "active":

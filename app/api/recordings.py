@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException
 
 from app.api.schemas import ManualRecordRequest
 from app.core.logger import logger
+from app.extractors.instagram import has_valid_sessionid
 from app.services import recording_dashboard as dashboard
 from app.services.recorder import RecorderManager
 from app.services.session_manager import SessionManager
@@ -124,6 +125,12 @@ async def _execute_recording(
 ) -> dict[str, str]:
     from app.services.scheduler import trigger_recording
 
+    if platform == "instagram" and not has_valid_sessionid(extractor.cookies):
+        # 미로그인은 오프라인이 아니다 — 로그인 필요를 명확히 안내한다.
+        raise HTTPException(
+            status_code=400,
+            detail="Instagram 로그인이 필요합니다. 유효한 sessionid 쿠키를 설정한 뒤 다시 시도하세요.",
+        )
     is_live = await extractor.is_live()
     if not is_live:
         raise HTTPException(
