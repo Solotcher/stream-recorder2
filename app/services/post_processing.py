@@ -100,24 +100,42 @@ class DirectMp4Handler(PostProcessingHandler):
         def report_progress(sample: dict) -> None:
             report_job("integrity", output_path, "running", phase="checking_output", sample=sample)
 
-        report_phase("waiting")
+        basic = integrity.basic_trial()
+        report_phase("basic_check" if basic else "waiting")
         stop = start_job_heartbeat("integrity", output_path)
         try:
-            ok = await asyncio.to_thread(
-                integrity.finish,
-                settings.OUTPUT_DIR,
-                [],
-                output_path,
-                on_phase=report_phase,
-                on_progress=report_progress,
-            )
+            if basic:
+                ok = await asyncio.to_thread(
+                    integrity.basic_finish, settings.OUTPUT_DIR, output_path
+                )
+            else:
+                ok = await asyncio.to_thread(
+                    integrity.finish,
+                    settings.OUTPUT_DIR,
+                    [],
+                    output_path,
+                    on_phase=report_phase,
+                    on_progress=report_progress,
+                )
         finally:
             stop()
         if not ok:
             detail = integrity.describe(settings.OUTPUT_DIR, output_path)
-            report_job("integrity", output_path, "failed", detail=detail)
+            report_job(
+                "integrity",
+                output_path,
+                "failed",
+                detail=detail,
+                phase="basic_check" if basic else None,
+            )
             await send_error_alert(channel_name, "녹화 검사 보류", detail)
             return False
+        if basic:
+            report_job("integrity", output_path, "completed", phase="basic_ok")
+            await send_telegram_message(
+                f"<b>{channel_name}</b> MP4 기본 검사 통과 · 원본 보존 · 업로드 보류"
+            )
+            return True
         report_job("integrity", output_path, "completed", 100.0)
         platform_name = self.PLATFORM_NAMES.get(platform, platform)
         await send_telegram_message(f"<b>{channel_name}</b> {platform_name} 녹화 완료. (.mp4)")

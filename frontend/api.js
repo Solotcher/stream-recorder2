@@ -992,14 +992,14 @@ async function loadRemux() {
         const list = document.getElementById('work-jobs-list');
         if (!section || !list) return;
 
-        const jobs = data.jobs.filter(j => j.state !== 'completed');
+        const jobs = data.jobs.filter(j => j.state !== 'completed' || j.phase === 'basic_ok');
         const failures = data.remuxer_failures || [];
         const partial = Object.values(data.sources_ok ?? {}).includes(false);
         const active = jobs.filter(j => ['running', 'remuxing', 'queued'].includes(j.state));
         _setText('stat-work-value', partial ? '–' : String(active.length));
 
         // 실패 경로 스냅샷 — 앱 내부 실패 잡 + remuxer 실패 모두 전체 재시도 대상
-        const failedJobPaths = jobs.filter(j => j.state === 'failed').map(j => j.path).filter(Boolean);
+        const failedJobPaths = jobs.filter(canRetryJob).map(j => j.path).filter(Boolean);
         _lastFailedPaths = [...new Set([...failedJobPaths, ...failures.map(f => f.path).filter(Boolean)])];
         section.hidden = false;
         const warning = reconcileWork(active, data.jobs, failures, partial);
@@ -1024,6 +1024,7 @@ const _REMUX_KIND_LABELS = {
 };
 
 const phases = new Map([
+    ['basic_check', '기본 검사 중'],
     ['waiting', '작업 대기 중'], ['waiting_check', '검사 대기 중'],
     ['checking_source', '원본 검사 중'], ['checking_output', '무결성 검사 중'],
     ['remuxing', 'MP4 변환 중'], ['finalizing', 'MP4 마무리 중']
@@ -1065,19 +1066,27 @@ function jobProgress(job, name) {
     return `<div class="track-progress">${title}<span data-sampled-at="${sampled}">${meter}</span></div>`;
 }
 
+function canRetryJob(job) {
+    return job.state === 'failed' && /\.(ts|webm)$/i.test(job.path);
+}
+
 function _renderJobRow(job) {
     const meta = _REMUX_STATE_META[job.state] || { text: escapeHtml(job.state), color: 'var(--sub)' };
     const name = escapeHtml(_basename(job.path));
     const isRunning = job.state === 'running' || job.state === 'remuxing';
     const legacy = job.kind === 'integrity' ? '검사 대기 또는 진행 중' : meta.text;
-    const label = isRunning ? phases.get(job.phase) ?? legacy : meta.text;
+    const basicDone = job.state === 'completed' && job.phase === 'basic_ok';
+    const basic = job.phase === 'basic_check' || basicDone;
+    const label = basicDone ? '<span role="status">기본 검사 통과 · 원본 보존 · 업로드 보류</span>'
+        : basic && job.state === 'failed' ? '기본 검사 실패'
+        : isRunning ? phases.get(job.phase) ?? legacy : meta.text;
     const barHtml = isRunning ? jobProgress(job, name) : '';
 
     const detailHtml = !isRunning && job.detail
         ? `<div style="margin-top:6px; font-size:12px; color:var(--sub);">${escapeHtml(String(job.detail).slice(0, 80))}</div>` : '';
 
     // 실패한 앱 내부 잡도 remuxer 실패와 동일한 위임 패턴으로 개별 재시도 제공
-    const retryHtml = job.state === 'failed'
+    const retryHtml = canRetryJob(job)
         ? `<div style="margin-top:8px; text-align:right;">
                <button type="button" class="btn" data-action="retry-job" data-path="${escapeHtml(job.path)}"
                    aria-label="${name} 재시도">재시도</button>
@@ -1087,7 +1096,7 @@ function _renderJobRow(job) {
     return `
         <div class="vod-dl-card" style="margin-bottom:10px; padding:12px; border-radius:8px; background:var(--bg);">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
-                <span style="font-size:14px; font-weight:500;">${_kindBadge(job.kind)}${name}</span>
+                <span style="font-size:14px; font-weight:500;">${_kindBadge(basic ? 'MP4' : job.kind)}${name}</span>
                 <span style="font-size:12px; color:${meta.color};">${label}</span>
             </div>${barHtml}${detailHtml}${retryHtml}
         </div>

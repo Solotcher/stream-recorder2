@@ -128,6 +128,93 @@ def protect(root, path, state="pending"):
             return False
 
 
+def basic_trial():
+    """Docker 시험 모드에서만 신규 녹화에 기본 검사를 적용한다."""
+    return os.getenv("SR2_BASIC_TRIAL") == "1"
+
+
+def _basic_identity(root, path):
+    """기존 손상·실패·부분 녹화의 보호 기록은 덮어쓰지 않는다."""
+    record = _read(root, path)
+    identity = _identity(path)
+    if not Path(path).is_file() or not identity[2]:
+        return None
+    if not record or record.get("phase") == "pending":
+        return identity
+    if (
+        record.get("phase") == "held"
+        and record.get("state") in ("basic_ok", "basic_pending")
+        and record.get("identity") == identity
+    ):
+        return identity
+    return None
+
+
+def basic_source(root, path):
+    """변환 전 TS의 식별값을 고정하고 자동 정리·복구를 막는다."""
+    with claim(root, path) as held:
+        try:
+            if held and (identity := _basic_identity(root, path)):
+                _write(root, path, phase="held", state="basic_pending", identity=identity)
+                return identity
+        except ERRORS as exc:
+            logger.warning("기본 검사 입력 보류: %s", type(exc).__name__)
+    return None
+
+
+def _has_video(path):
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "csv=p=0",
+            path,
+        ],
+        capture_output=True,
+        timeout=30,
+    )
+    return result.returncode == 0 and b"video" in result.stdout.splitlines()
+
+
+def basic_finish(root, target, source=None, expected=None):
+    """기본 검사 성공은 정밀 검사 캐시나 해제 마커를 만들지 않는다."""
+    paths = [source, target] if source else [target]
+    try:
+        with ExitStack() as stack:
+            if not all(stack.enter_context(claim(root, p)) for p in paths):
+                return False
+            identity = _basic_identity(root, target)
+            if not identity or (source and not expected):
+                return False
+            _write(root, target, phase="held", state="basic_pending", identity=identity)
+            if not _has_video(target) or _identity(target) != identity:
+                return False
+            if source:
+                if _basic_identity(root, source) != expected:
+                    return False
+                _write(root, source, phase="held", state="basic_ok", identity=expected)
+            _write(root, target, phase="held", state="basic_ok", identity=identity)
+            return True
+    except ERRORS as exc:
+        logger.warning("기본 검사 보류: %s", type(exc).__name__)
+        return False
+
+
+def basic_generated(root, source, expected, target):
+    """이번에 생성한 결과만 실패 시 보관 이름으로 옮긴다."""
+    identity = _identity(target)
+    if basic_finish(root, target, source, expected):
+        return True
+    hold_generated(root, target, identity)
+    return False
+
+
 def _duration_us(streams):
     """단일 스트림에서 신뢰할 수 있는 길이만 마이크로초로 반환한다."""
     if len(streams) != 1:

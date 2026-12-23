@@ -84,6 +84,36 @@ def _make_worker(fake_redis) -> RemuxWorker:
     return worker
 
 
+def test_trial_retains_both_and_reports_once(tmp_path, fake_redis, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    worker = _make_worker(fake_redis)
+    monkeypatch.setenv("SR2_BASIC_TRIAL", "1")
+    monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
+    monkeypatch.setattr("scripts.remuxer.send_telegram_notification", lambda msg: None)
+    source = tmp_path / "live.ts"
+    source.write_bytes(b"x" * 8192)
+    assert integrity.protect(tmp_path, source)
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "ffprobe":
+            return SimpleNamespace(returncode=0, stdout=b"video\n")
+        assert "null" not in cmd
+        Path(cmd[-1]).write_bytes(source.read_bytes())
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("scripts.remuxer.subprocess.run", run)
+    assert worker.remux(str(source))
+    assert not worker.remux(str(source))
+    for p in (source, source.with_suffix(".mp4")):
+        assert p.exists() and not integrity.can_release(tmp_path, p)
+    completed = [
+        json.loads(v) for k, (v, _) in fake_redis.strings.items() if k.startswith("remux_job:")
+    ]
+    assert len(completed) == 1 and completed[0]["phase"] == "basic_ok"
+
+
 # ── 실패 기록 계약 (해시 remuxer:failures, 영속) ──────────────────────────
 
 

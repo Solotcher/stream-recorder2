@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -362,6 +363,19 @@ class RemuxWorker:
             return None
         return float(record["updated"]) if phase == "pending" else identity[3] / 1e9
 
+    def _report_basic_success(self, path):
+        payload = json.dumps(
+            dict(
+                kind="remuxer",
+                path=path,
+                state="completed",
+                phase="basic_ok",
+                updated_at=time.time(),
+            )
+        )
+        key = "remux_job:basic:" + hashlib.sha256(path.encode()).hexdigest()
+        self._redis_call(lambda client: client.set(key, payload, ex=600))
+
     def remux(self, ts_path: str) -> bool:
         root = self.config.WATCH_DIR
         final = ts_path[:-3] + ".mp4"
@@ -377,12 +391,18 @@ class RemuxWorker:
         def report_progress(sample):
             self._report_progress(ts_path, sample)
 
-        if (
-            integrity.verify(root, ts_path, on_phase=report_phase, on_progress=report_progress)[
-                "state"
-            ]
-            != "ok"
-        ):
+        basic = integrity.basic_trial()
+        if basic:
+            expected = integrity.basic_source(root, ts_path)
+            valid = bool(expected)
+        else:
+            valid = (
+                integrity.verify(root, ts_path, on_phase=report_phase, on_progress=report_progress)[
+                    "state"
+                ]
+                == "ok"
+            )
+        if not valid:
             detail = integrity.describe(root, ts_path)
             self._record_failure(ts_path, detail)
             return False
@@ -433,15 +453,28 @@ class RemuxWorker:
                     report_phase("finalizing")
                     os.link(mp4_path, final)
                     self._remove_partial(mp4_path)
-                    if not integrity.finish_generated(
-                        root, [ts_path], final, on_phase=report_phase, on_progress=report_progress
-                    ):
+                    if basic:
+                        report_phase("basic_check")
+                        valid = integrity.basic_generated(root, ts_path, expected, final)
+                    else:
+                        valid = integrity.finish_generated(
+                            root,
+                            [ts_path],
+                            final,
+                            on_phase=report_phase,
+                            on_progress=report_progress,
+                        )
+                    if not valid:
                         self._record_failure(ts_path, integrity.describe(root, ts_path, final))
                         return False
                     mp4_path = final
                     logger.info(f"리먹싱 성공 ({mp4_size // (1024 * 1024)}MB): {mp4_path}")
 
                     self._clear_failure(ts_path)
+                    if basic:
+                        self._report_basic_success(ts_path)
+                        send_telegram_notification("MP4 기본 검사 통과 · 원본 보존 · 업로드 보류")
+                        return True
 
                     # 텔레그램 완료 알림 전송
                     filename = os.path.basename(mp4_path)
