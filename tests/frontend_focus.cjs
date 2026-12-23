@@ -42,6 +42,35 @@ const path = require('node:path');
         });
         const expected = [['stop-channel', '중지', true], ['start-channel', '녹화', true], true];
         assert.deepEqual(states, [...expected, ...expected]);
+        const restored = await page.evaluate(async () => {
+            const { fetchChannels, updateChannelResolution } = await import('/api.js');
+            const channel = { id:'demo', name:'테스트', platform:'youtube', resolution:'720p' };
+            const results = [];
+            for (const failure of ['http', 'network', 'success', 'http']) {
+                window.fetch = async (_, options) => {
+                    if (options.method !== 'PATCH') return {ok:true, json:async () => ({data:[channel]})};
+                    if (failure === 'network') throw Error('offline');
+                    if (failure === 'success') {
+                        channel.resolution = JSON.parse(options.body).resolution;
+                        return {ok:true};
+                    }
+                    return {ok:false, status:503};
+                };
+                document.activeElement.blur();
+                await fetchChannels();
+                const select = document.querySelector('#channelTbody select');
+                select.focus();
+                select.value = channel.resolution === '480p' ? '720p' : '480p';
+                await updateChannelResolution(select.dataset.id, select.value);
+                results.push([select.value, document.activeElement === select]);
+                select.blur();
+                await fetchChannels();
+                results.push([...document.querySelectorAll('select')].map(el => el.value));
+            }
+            return results;
+        });
+        const expectedValues = value => [[value, true], [value, value]];
+        assert.deepEqual(restored, ['720p', '720p', '480p', '480p'].flatMap(expectedValues));
     } finally {
         await browser.close();
     }

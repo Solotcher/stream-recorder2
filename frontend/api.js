@@ -30,12 +30,16 @@ export async function apiFetch(path, { promptForKey = true, ...options } = {}) {
             return options.method && options.method !== 'GET' ? res :
                 apiFetch(path, { ...options, promptForKey: false });
         }
-        authVersion++;
+        const retryVersion = ++authVersion;
         const key = prompt('API Key를 입력하세요:');
         if (key !== null && key.trim()) {
             localStorage.setItem('sr2_api_key', key.trim());
             if (options.method && options.method !== 'GET') return res;
             const retry = await apiFetch(path, { ...options, promptForKey: false });
+            if (retryVersion !== authVersion || key.trim() !== getApiKey()) {
+                if (retry.ok) throw Error('인증 변경 전 응답');
+                return retry;
+            }
             if (retry.status === 401) showAuthRetry();
             else authErrorShown = false;
             return retry;
@@ -517,21 +521,34 @@ export async function deleteChannel(channel_id) {
 }
 
 
+function settleResolution(channelId, resolution, saved) {
+    for (const select of document.querySelectorAll('.ch-resolution')) {
+        if (select.dataset.id !== channelId) continue;
+        if (saved) {
+            for (const option of select.options) option.defaultSelected = option.value === resolution;
+            select.value = resolution;
+        } else if (select.value === resolution) {
+            select.value = select.querySelector('option[selected]').value;
+        }
+    }
+}
+
 export async function updateChannelResolution(channel_id, resolution) {
+    let saved = false;
     try {
         const res = await apiFetch(`${CONFIG.API_BASE}/channels/${channel_id}`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ resolution })
         });
-        if (res.ok) {
-            showToast('화질 설정이 변경되었습니다.', 'success');
-            fetchChannels();
-        } else {
-            showToast('화질 설정 변경 실패', 'error');
-        }
+        saved = res.ok;
+        if (saved) showToast('화질 설정이 변경되었습니다.', 'success');
+        else showToast('화질 설정 변경 실패', 'error');
     } catch (e) {
         showToast('서버 접속 에러: ' + e.message, 'error');
+    } finally {
+        settleResolution(channel_id, resolution, saved);
+        await fetchChannels();
     }
 }
 

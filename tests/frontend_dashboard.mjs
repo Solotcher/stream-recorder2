@@ -110,6 +110,26 @@ let posts = 0;
 globalThis.fetch = async () => {posts++; return {ok:false,status:401};};
 await api.apiFetch('/start',{method:'POST'});
 assert.equal(posts,1);
+const late = Promise.withResolvers();
+const retryStarted = Promise.withResolvers();
+const keys = ['invalid', 'valid'];
+globalThis.prompt = () => keys.shift();
+globalThis.fetch = async (path, options) => {
+    const sent = options.headers['X-API-Key'];
+    if (sent === 'valid') return response({data:[]});
+    if (path === '/slow' && sent === 'invalid') {
+        retryStarted.resolve();
+        return late.promise;
+    }
+    return {ok:false,status:401};
+};
+const slow = api.apiFetch('/slow');
+await retryStarted.promise;
+assert.ok((await api.apiFetch('/fast')).ok);
+late.resolve({ok:false,status:401});
+await slow;
+assert.equal(api.needsAuthentication(),false,'과거 401은 새 인증을 취소하지 않는다');
+assert.equal(key,'valid');
 let prompts = 0;
 globalThis.prompt = () => { prompts++; return null; };
 globalThis.fetch = async () => ({ok:false,status:401});
