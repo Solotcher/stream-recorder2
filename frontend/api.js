@@ -117,8 +117,15 @@ function patchRows(body, rows) {
         if (prev) {
             for (const cell of next.cells) {
                 const current = prev.cells[cell.cellIndex];
-                if (current.isEqualNode(cell) || current.contains(document.activeElement)) continue;
-                current.replaceWith(cell.cloneNode(true));
+                if (current.isEqualNode(cell)) continue;
+                const active = document.activeElement;
+                const hasFocus = current.contains(active);
+                if (hasFocus && active.matches('select')) continue;
+                // 녹화와 중지는 같은 위치의 버튼이므로 상태가 바뀌어도 초점을 이어 준다.
+                const focused = hasFocus ? Array.from(current.children).indexOf(active) : -1;
+                const replacement = cell.cloneNode(true);
+                current.replaceWith(replacement);
+                if (focused >= 0) replacement.children[focused]?.focus({ preventScroll: true });
             }
         }
         const row = prev || next;
