@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -142,6 +143,7 @@ async def get_remux_status() -> dict[str, Any]:
     failures = await _scan_remuxer_failures()
     return {
         "status": "success",
+        "server_time": time.time(),
         "jobs": jobs,
         "remuxer_failures": failures or [],
         "sources_ok": {

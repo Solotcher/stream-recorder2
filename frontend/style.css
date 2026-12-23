@@ -889,6 +889,10 @@ textarea:focus {
 .result-grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 20px; }
 .result-grid .panel { max-height: 360px; overflow: auto; overflow-wrap: anywhere; }
 .result-grid .section-title { margin-top: 0; }
+.track-progress { display: flex; gap: 12px; align-items: baseline; font-size: .875rem; font-variant-numeric: tabular-nums; }
+.track-progress span { flex: 1; min-width: 0; }
+.track-progress progress { width: max(40%, calc(100% - 6em)); vertical-align: middle; }
+.track-progress small { display: block; color: var(--sub); margin-top: 4px; }
 thead th { border-bottom: 1px solid var(--rule); }
 td, th { padding: 12px; }
 [data-started], .file-size { margin-left: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }

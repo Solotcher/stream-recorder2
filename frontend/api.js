@@ -280,7 +280,12 @@ function renderHistory(rows, seconds) {
 
 function elapsedTime(start) {
     const s = Math.floor((Date.now() - Date.parse(start)) / 1000);
-    return s >= 0 ? [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60]
+    return formatSeconds(s);
+}
+
+function formatSeconds(seconds) {
+    const s = Math.floor(seconds);
+    return Number.isFinite(s) && s >= 0 ? [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60]
         .map(n => String(n).padStart(2, '0')).join(':') : '—';
 }
 
@@ -288,6 +293,12 @@ export function updateTimers() {
     if (document.hidden) return;
     for (const clock of document.querySelectorAll('[data-started]')) {
         clock.textContent = elapsedTime(clock.dataset.started);
+    }
+    for (const meter of document.querySelectorAll('[data-sampled-at]')) {
+        if (serverNow() - Number(meter.dataset.sampledAt) >= STALE_SECONDS) {
+            meter.textContent = '진행 정보 갱신 지연';
+            delete meter.dataset.sampledAt;
+        }
     }
 }
 
@@ -967,10 +978,15 @@ function reconcileWork(active, jobs, failures, partial) {
     ).join('');
 }
 
+const STALE_SECONDS = 3 * CONFIG.POLL_ACTIVE / 1000;
+let serverOffset = 0;
+function serverNow() { return Date.now() / 1000 + serverOffset; }
+
 export function fetchRemuxJobs() { return refresh('remux', loadRemux); }
 async function loadRemux() {
     try {
         const data = await readList('/remux/status', 'jobs');
+        serverOffset = Number.isFinite(data.server_time) ? data.server_time - Date.now() / 1000 : 0;
 
         const section = document.getElementById('work-jobs-section');
         const list = document.getElementById('work-jobs-list');
@@ -1030,17 +1046,32 @@ function _kindBadge(kind) {
     return `<span style="display:inline-block; padding:1px 6px; margin-right:6px; border-radius:4px; font-size:11px; font-weight:600; background:var(--rule);">${label}</span>`;
 }
 
+function jobProgress(job, name) {
+    const {percent, sampled_at: sampled, track, track_index: index, track_count: count} = job;
+    const checking = job.phase === 'checking_source' || job.phase === 'checking_output';
+    const known = job.progress_known === true && Number.isFinite(percent) && percent > 0 && percent <= 99;
+    const bar = known ? `<progress aria-label="${name} 진행률" value="${percent}" max="100"></progress>
+        약 ${percent.toFixed(1)}%` : '';
+    if (!checking) return job.phase === 'remuxing' ? bar : '';
+    const video = track === 'video' && index === 1 && (count === 1 || count === 2);
+    const audio = track === 'audio' && index === 2 && count === 2;
+    if (!video && !audio) return '';
+    const title = `${video ? '영상' : '오디오'} ${index}/${count}`;
+    if (!Number.isFinite(sampled)) return title;
+    if (serverNow() - sampled >= STALE_SECONDS) return `${title} · 진행 정보 갱신 지연`;
+    const {processed_seconds: done, duration_seconds: total} = job;
+    const valid = known && Number.isFinite(done) && Number.isFinite(total) && done > 0 && done <= total;
+    const meter = valid ? `${bar}<small>처리 위치 ${formatSeconds(done)} / ${formatSeconds(total)}</small>` : '';
+    return `<div class="track-progress">${title}<span data-sampled-at="${sampled}">${meter}</span></div>`;
+}
+
 function _renderJobRow(job) {
     const meta = _REMUX_STATE_META[job.state] || { text: escapeHtml(job.state), color: 'var(--sub)' };
     const name = escapeHtml(_basename(job.path));
     const isRunning = job.state === 'running' || job.state === 'remuxing';
     const legacy = job.kind === 'integrity' ? '검사 대기 또는 진행 중' : meta.text;
     const label = isRunning ? phases.get(job.phase) ?? legacy : meta.text;
-    const percent = job.percent;
-    const known = isRunning && job.progress_known === true && Number.isFinite(percent)
-        && percent >= 0 && percent < 100;
-    const barHtml = known ? `<progress aria-label="${name} 진행률" value="${percent}" max="100"></progress>
-        ${job.phase === 'remuxing' ? '약 ' : ''}${percent.toFixed(1)}%` : '';
+    const barHtml = isRunning ? jobProgress(job, name) : '';
 
     const detailHtml = !isRunning && job.detail
         ? `<div style="margin-top:6px; font-size:12px; color:var(--sub);">${escapeHtml(String(job.detail).slice(0, 80))}</div>` : '';
