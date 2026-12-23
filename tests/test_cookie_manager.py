@@ -7,8 +7,6 @@ Run: pytest tests/test_cookie_manager.py -v
 import os
 import sys
 
-import pytest
-
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from unittest.mock import MagicMock, mock_open, patch
@@ -128,7 +126,7 @@ class TestGetPlatformCookies:
 
     @patch("app.utils.cookie_manager.load_all_cookies", return_value={})
     def test_returns_empty_dict_for_missing_platform(self, _):
-        assert get_platform_cookies("soop") == {}
+        assert get_platform_cookies("kick") == {}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -143,11 +141,11 @@ class TestUpdatePlatformCookies:
         update_platform_cookies("chzzk", {"NID_AUT": "abc"})
         mock_save.assert_called_once_with({"chzzk": {"NID_AUT": "abc"}})
 
-    @patch("app.utils.cookie_manager.load_all_cookies", return_value={"soop": {"old": "val"}})
+    @patch("app.utils.cookie_manager.load_all_cookies", return_value={"kick": {"old": "val"}})
     @patch("app.utils.cookie_manager.save_all_cookies", return_value=True)
     def test_merges_with_existing(self, mock_save, _):
         update_platform_cookies("chzzk", {"NID_AUT": "abc"})
-        mock_save.assert_called_once_with({"soop": {"old": "val"}, "chzzk": {"NID_AUT": "abc"}})
+        mock_save.assert_called_once_with({"kick": {"old": "val"}, "chzzk": {"NID_AUT": "abc"}})
 
     @patch("app.utils.cookie_manager.load_all_cookies", return_value={"chzzk": {"old": "val"}})
     @patch("app.utils.cookie_manager.save_all_cookies", return_value=True)
@@ -374,73 +372,3 @@ class TestParseRawCookie:
         raw = ".example.com"
         result = parse_raw_cookie(raw)
         assert result == {}
-
-
-# ─── SOOP 쿠키 검증 (2026-11-17 — 19+ 성인 인증 방송 지원) ──────────────────
-
-
-@pytest.fixture(autouse=True)
-def _probe_channel_configured(monkeypatch):
-    """프로브 채널은 설정 주입값 — 이 파일의 검증 테스트는 설정된 상태를 전제한다."""
-    from app.core.config import settings
-
-    monkeypatch.setattr(settings, "SOOP_PROBE_CHANNEL", "probe_bj")
-
-
-def test_validate_soop_cookie_valid():
-    """RESULT=1(성인 인증 통과) → ok True."""
-    with patch(
-        "app.utils.cookie_manager._probe_live_api",
-        return_value={"CHANNEL": {"RESULT": 1, "TITLE": "t"}},
-    ):
-        from app.utils.cookie_manager import validate_soop_cookie
-
-        r = validate_soop_cookie(cookies={"AuthTicket": "v"})
-    assert r["ok"] is True
-    assert r["status"] == "valid"
-
-
-def test_validate_soop_cookie_expired_returns_minus6():
-    """RESULT=-6(성인 게이트) → 만료/미인증 안내."""
-    with patch(
-        "app.utils.cookie_manager._probe_live_api",
-        return_value={"CHANNEL": {"RESULT": -6}},
-    ):
-        from app.utils.cookie_manager import validate_soop_cookie
-
-        r = validate_soop_cookie(cookies={"AuthTicket": "v"})
-    assert r["ok"] is False
-    assert r["status"] == "expired_or_insufficient"
-
-
-def test_validate_soop_cookie_unverifiable_when_offline(tmp_path):
-    """프로브 채널 RESULT=0(방송 종료) → 판정 불가(중립)."""
-    with patch(
-        "app.utils.cookie_manager._probe_live_api",
-        return_value={"CHANNEL": {"RESULT": 0}},
-    ):
-        from app.utils.cookie_manager import validate_soop_cookie
-
-        r = validate_soop_cookie(cookies={"AuthTicket": "v"})
-    assert r["ok"] is False
-    assert r["status"] == "unverifiable"
-
-
-def test_validate_soop_cookie_missing_auth_ticket():
-    from app.utils.cookie_manager import validate_soop_cookie
-
-    r = validate_soop_cookie(cookies={"_ga": "x"})
-    assert r["ok"] is False
-    assert r["status"] == "missing"
-
-
-def test_validate_soop_cookie_network_error_absorbed():
-    with patch(
-        "app.utils.cookie_manager._probe_live_api",
-        side_effect=OSError("dns fail"),
-    ):
-        from app.utils.cookie_manager import validate_soop_cookie
-
-        r = validate_soop_cookie(cookies={"AuthTicket": "v"})
-    assert r["ok"] is False
-    assert r["status"] == "network_error"

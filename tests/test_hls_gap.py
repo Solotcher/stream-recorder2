@@ -158,63 +158,6 @@ async def test_shared_download_budget():
         await gap._read_limited(Body(), budget)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("supported", [True, False])
-async def test_independent_recovery_overlaps_live_capture(tmp_path, monkeypatch, supported):
-    from unittest.mock import AsyncMock
-
-    from app.utils import recovery_parts
-    from scripts import soop_hls_recorder as h
-
-    first = tmp_path / "test.ts"
-    piece = tmp_path / "gap.piece"
-    piece.write_bytes(b"gap")
-    active = asyncio.Event()
-    meta = {"url": URL, "bno": "abc", "width": 1280, "height": 720, "name": "hd"}
-    monkeypatch.setattr(
-        h,
-        "resolve_recording_stream",
-        AsyncMock(side_effect=[meta, dict(meta, height=720 if supported else 360)]),
-    )
-
-    async def recover(root, previous, current, *args, **kwargs):
-        assert previous == str(first) and Path(current).exists()
-        active.set()
-        return dict(
-            parts=[str(piece)],
-            saved=[str(piece)],
-            missing_seconds=5.76,
-            remaining_seconds=5.76,
-            recovered_seconds=0,
-            duplicates=0,
-            reason="candidate",
-        )
-
-    async def capture(info, path, remaining):
-        Path(path).write_bytes(b"live")
-        if path != str(first) and supported:
-            await asyncio.wait_for(active.wait(), 0.5)
-        return 0, b""
-
-    def merge(parts, target):
-        assert (str(piece) in parts) == supported
-        Path(target).write_bytes(b"merged")
-        return supported
-
-    monkeypatch.setattr(gap, "recover_gap", recover)
-    monkeypatch.setattr(h, "_capture", capture)
-    monkeypatch.setattr(h, "_duration", lambda p: 12)
-    monkeypatch.setattr(h, "_ended", AsyncMock(return_value=False))
-    monkeypatch.setattr(recovery_parts, "merge_recovery_parts", merge)
-    monkeypatch.setattr(h.integrity, "_inspect", lambda p: {"state": "ok", "audio": True})
-    result = await h.record_hls("test", str(first), 24)
-    assert active.is_set() == supported
-    if supported:
-        assert result["status"] == "completed" and result["gaps"][0]["recovered_seconds"] == 5.76
-    else:
-        assert result["status"] == "partial"
-
-
 @pytest.mark.parametrize(
     ("cmd", "expected"),
     [

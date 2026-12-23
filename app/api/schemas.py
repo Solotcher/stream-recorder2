@@ -16,6 +16,7 @@ class ChannelCreateRequest(BaseModel):
     id: str
     name: str
     resolution: str | None = "best"
+    is_active: bool = True
     scheduled_check: bool = False
     check_interval_minutes: int = Field(10, ge=1, le=1440)
     duration_seconds: int | None = Field(None, ge=1, le=86400)
@@ -38,7 +39,6 @@ class ManualRecordRequest(BaseModel):
     id: str
     name: str
     resolution: str | None = "best"
-    stream_password: str | None = None
     duration_seconds: int | None = Field(None, ge=1, le=86400)
 
 

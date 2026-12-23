@@ -178,6 +178,6 @@ class KickExtractor(BaseExtractor):
         # 글로벌 프록시 적용
         proxy_url = getattr(settings, "GLOBAL_PROXY", "")
         if proxy_url:
-            args.extend(["--proxy", proxy_url])
+            args.extend(["--http-proxy", proxy_url])
 
         return args

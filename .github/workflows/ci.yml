@@ -52,6 +52,11 @@ jobs:
           pip install -r requirements.txt
           pip install pytest pytest-asyncio pytest-cov
 
+      - name: 대시보드 링크 및 재연결 검증
+        run: |
+          node tests/frontend_youtube_url.mjs
+          node tests/ws_reconnect.mjs
+
       - name: Run tests
         run: python -m pytest tests/ -v --tb=short --cov=app --cov-report=term-missing
         # API_KEY env 변수를 여기서 주입하지 않는다 — pydantic-settings는 환경변수가

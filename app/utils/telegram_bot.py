@@ -47,8 +47,8 @@ async def send_telegram_message(message: str) -> bool:
     """
     await _post_discord(message)
 
-    token = settings.TELEGRAM_BOT_TOKEN
-    chat_id = settings.TELEGRAM_CHAT_ID
+    token = (settings.TELEGRAM_BOT_TOKEN or "").strip()
+    chat_id = (settings.TELEGRAM_CHAT_ID or "").strip()
 
     if not token or not chat_id:
         logger.warning("Telegram Bot Token 혹은 Chat ID가 설정되지 않아 알림을 보낼 수 없습니다.")

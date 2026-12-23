@@ -88,6 +88,65 @@ def test_update_channel_toggles_schedule():
 # ── API: 생성/PATCH/검증 ──────────────────────────────────────────────────────
 
 
+def test_same_id_other_platform_keeps_legacy_row(monkeypatch):
+    from app.services.recorder import RecorderManager
+    from app.utils.channel_db import get_channel
+
+    monkeypatch.setattr(RecorderManager, "_instances", {})
+    assert _add_channel("same_user")
+    with patch("app.services.scheduler.EXTRACTOR_MAP", {}):
+        for platform, status in [("kick", 200), ("twitch", 400), ("kick", 400)]:
+            data = {"platform": platform, "id": "same_user", "name": "same"}
+            assert client.post("/api/channels", json=data).status_code == status
+    key = "kick:same_user"
+    assert get_channel(key)["platform"] == "kick"
+    first = RecorderManager.get_instance("same_user")
+    second = RecorderManager.get_instance(key)
+    for manager, platform in [(first, "twitch"), (second, "kick")]:
+        manager.is_recording = True
+        manager.session_platform = platform
+    with patch("app.api.recordings.get_platform_cookies", return_value={}):
+        for platform in ("twitch", "kick"):
+            data = {"platform": platform, "id": "same_user", "name": "same"}
+            assert (
+                client.post("/api/records/manual/start", json=data).json()["code"]
+                == "already_recording"
+            )
+        assert client.post(f"/api/channel/{key}/start").json()["code"] == "already_recording"
+    assert client.post(f"/api/channel/{key}/stop").status_code == 200
+    assert second._stop_requested and not first._stop_requested
+    assert client.delete(f"/api/channels/{key}").status_code == 200
+    assert get_channel("same_user")["platform"] == "twitch"
+
+
+def test_restore_same_external_id_keeps_separate_sessions(monkeypatch):
+    from app.services.recorder import RecorderManager
+    from app.services.session_manager import SessionManager
+
+    monkeypatch.setattr(RecorderManager, "_instances", {})
+    monkeypatch.setattr(SessionManager, "_sessions", {})
+    keys = {"restored_user": "twitch", "kick:restored_user": "kick"}
+    processes = {}
+    for key, platform in keys.items():
+        SessionManager.start_session(key, platform, "same", {})
+        processes[key] = {"metadata": {"platform": platform}, "process": None}
+    SessionManager._sessions.clear()
+    try:
+        SessionManager.restore_all_sessions()
+        with patch(
+            "app.utils.process_state.cleanup_and_get_active_processes", return_value=processes
+        ):
+            RecorderManager.restore_active_processes()
+        for key, platform in keys.items():
+            assert SessionManager.get_session(key).platform == platform
+            assert RecorderManager.get_instance(key).session_platform == platform
+        SessionManager.end_session("kick:restored_user")
+        assert SessionManager.get_session("restored_user").platform == "twitch"
+    finally:
+        for key in keys:
+            SessionManager.end_session(key)
+
+
 def test_api_create_channel_with_schedule():
     with patch("app.services.scheduler.EXTRACTOR_MAP", {}):
         resp = client.post(
@@ -103,7 +162,8 @@ def test_api_create_channel_with_schedule():
         )
     assert resp.status_code == 200
     listed = client.get("/api/channels").json()["data"]
-    row = next(c for c in listed if c["id"] == "sched_api_1")
+    row = next(c for c in listed if c["id"] == "twitch:sched_api_1")
+    assert row["external_id"] == "sched_api_1"
     assert row["scheduled_check"] is True
     assert row["check_interval_minutes"] == 15
     assert row["duration_seconds"] == 3600
@@ -154,65 +214,6 @@ def clean_sweep_state():
     yield sch
     sch._last_scheduled_check.clear()
     sch._scheduled_check_state.clear()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_soop_auto_opt_in(clean_sweep_state, monkeypatch, enabled):
-    sch = clean_sweep_state
-    if enabled:
-        monkeypatch.setattr(sch.settings, "SOOP_AUTO_ENABLED", True, raising=False)
-    channels = [
-        {"id": f"{p}-{scheduled}", "platform": p, "scheduled_check": scheduled}
-        for p in ("soop", "chzzk", "twitch", "youtube")
-        for scheduled in (False, True)
-    ]
-    monkeypatch.setattr(sch, "get_all_channels", lambda: channels)
-    with (
-        patch.object(sch, "_check_single", new=AsyncMock()) as regular,
-        patch.object(sch, "_run_scheduled_check", new=AsyncMock()) as scheduled,
-    ):
-        await sch.check_all_channels()
-        await sch._scheduled_check_sweep()
-    expected = {"chzzk", "twitch", "youtube"} | ({"soop"} if enabled else set())
-    for check in (regular, scheduled):
-        assert {call.args[0]["platform"] for call in check.await_args_list} == expected
-    assert ("soop-True" in sch._last_scheduled_check) == enabled
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("soop_auto", "instagram_auto"),
-    [(False, False), (False, True), (True, False), (True, True)],
-)
-async def test_platform_auto_opt_in_independent(
-    clean_sweep_state, monkeypatch, soop_auto, instagram_auto
-):
-    """SOOP·Instagram 자동 허용은 각 플래그로 독립 판정 — 자동 폴러·예약 스윕 모두 필터."""
-    sch = clean_sweep_state
-    monkeypatch.setattr(sch.settings, "SOOP_AUTO_ENABLED", soop_auto, raising=False)
-    monkeypatch.setattr(sch.settings, "INSTAGRAM_AUTO_ENABLED", instagram_auto, raising=False)
-    channels = [
-        {"id": f"{p}-{scheduled}", "platform": p, "scheduled_check": scheduled}
-        for p in ("soop", "instagram", "chzzk")
-        for scheduled in (False, True)
-    ]
-    monkeypatch.setattr(sch, "get_all_channels", lambda: channels)
-    with (
-        patch.object(sch, "_check_single", new=AsyncMock()) as regular,
-        patch.object(sch, "_run_scheduled_check", new=AsyncMock()) as scheduled,
-    ):
-        await sch.check_all_channels()
-        await sch._scheduled_check_sweep()
-    expected = (
-        {"chzzk"}
-        | ({"soop"} if soop_auto else set())
-        | ({"instagram"} if instagram_auto else set())
-    )
-    for check in (regular, scheduled):
-        assert {call.args[0]["platform"] for call in check.await_args_list} == expected
-    assert ("soop-True" in sch._last_scheduled_check) == soop_auto
-    assert ("instagram-True" in sch._last_scheduled_check) == instagram_auto
 
 
 def _mock_extractor_map(live: bool):
@@ -357,60 +358,6 @@ async def test_poller_excludes_scheduled_channels():
 
 
 # ── C-7: 예약 체크 상태 기록 (스윕이 언제 무엇을 확인했는지 노출) ──────────────
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["ADULT_GATE", "ERROR"])
-async def test_scheduled_soop_reports_indeterminate_detection(clean_sweep_state, status):
-    from app.extractors.soop import SoopExtractor
-    from app.services import scheduler as sch
-
-    with patch.object(
-        SoopExtractor, "get_metadata", new=AsyncMock(return_value={"status": status})
-    ):
-        await sch._run_scheduled_check({"id": "probe_bj", "platform": "soop"})
-
-    state = sch.scheduled_check_state()["probe_bj"]
-    assert state["result"] == "error"
-    assert state["detail"]
-
-
-@pytest.mark.asyncio
-async def test_soop_access_gate_does_not_reset_failure_streak():
-    from app.extractors.soop import SoopExtractor
-    from app.services import scheduler as sch
-    from app.utils.alert_suppressor import soop_failure_gate
-
-    assert soop_failure_gate.should_alert("probe_bj")
-    with patch.object(
-        SoopExtractor, "get_metadata", new=AsyncMock(return_value={"status": "ADULT_GATE"})
-    ):
-        await sch._check_single({"id": "probe_bj", "platform": "soop"})
-
-    assert not soop_failure_gate.should_alert("probe_bj")
-
-
-@pytest.mark.asyncio
-async def test_scheduled_instagram_login_required_reports_indeterminate_detection(
-    clean_sweep_state,
-):
-    """미로그인 Instagram 예약 감지: 네트워크 없이 건너뛰고 오프라인이 아닌 error로 기록한다."""
-    from app.extractors.instagram import InstagramExtractor
-
-    sch = clean_sweep_state
-    with (
-        patch("app.utils.cookie_manager.get_platform_cookies", return_value={}),
-        patch.object(
-            InstagramExtractor,
-            "_fetch_json",
-            new=AsyncMock(side_effect=AssertionError("네트워크 호출 금지")),
-        ),
-    ):
-        await sch._run_scheduled_check({"id": "probe_ig", "platform": "instagram", "name": "IG"})
-
-    state = sch.scheduled_check_state()["probe_ig"]
-    assert state["result"] == "error"
-    assert "로그인" in state["detail"]
 
 
 @pytest.mark.asyncio

@@ -120,58 +120,6 @@ services:
       - path: ./data/.env
         required: false
 
-  soop_worker:
-    # SOOP 고화질 녹화 전용 브라우저 워커(Playwright + Chromium — Canvas capture → WebM).
-    # profiles로 기본 기동(up -d)에서 완전 격리한다:
-    #  (a) 워커 스크립트(scripts/soop_browser_worker.py)는 Task 5에서 생성되므로
-    #      그 전까지 이 이미지 빌드는 실패하고,
-    #  (b) Playwright 이미지(2GB급) 빌드가 일반 기동에 매번 트리거되지 않게 한다.
-    # 기동: docker compose --profile soop up -d (또는 프로젝트 루트 .env에
-    # COMPOSE_PROFILES=soop). 워커 미기동/정지 시 기존 streamlink 녹화 경로가
-    # 유지된다(롤백 전략과 정합 — 앱 디스패치 연동은 Task 6).
-    profiles:
-      - soop
-    build:
-      context: .
-      dockerfile: Dockerfile.soop
-    container_name: stream-recorder-soop
-    restart: unless-stopped
-    logging: *default-logging
-    # D-5 수정 (Fix Round 4 — 컨트롤러 승인 방안 (b)): Playwright v1.63.0-noble
-    # 이미지의 pwuser는 실제 uid 1001이다. Task 4의 "pwuser uid 1000(appuser
-    # 정합)" 가정이 실제 이미지와 어긋나, 워커 생성 디렉터리(1001 소유)에 앱
-    # (1000)이 mp4를 못 쓰고 앱 소유 디렉터리에 워커가 webm을 못 쓰는 양방향
-    # 차단이 발생했다(Task 8 실배포 실측). 컨테이너 uid/gid를 1000:1000으로
-    # 강제 정합해 출력 볼륨 접근을 구조적으로 해소한다. /home/pwuser는 1001
-    # 소유라 uid 1000의 Chromium이 프로파일을 못 쓰므로 HOME을 휘발성 /tmp로
-    # 오버라이드한다(Chromium은 매 기동 새 프로파일을 생성하므로 /tmp로 충분).
-    user: "1000:1000"
-    # Redis 큐 폴링 데몬 - HTTP를 서빙하지 않아 헬스체크를 명시적으로 끈다
-    # (celery_worker/remuxer 관례와 정합).
-    healthcheck:
-      disable: true
-    # Playwright 공식 권장(--init) - Chromium 자식 프로세스 시그널 전달/좀비 정리
-    # (bgutil-pot과 동일 관례).
-    init: true
-    volumes:
-      # 녹화된 WebM 파트 저장 위치(remuxer가 감시하는 출력 디렉터리 공유)
-      - ./output:/app/output
-    environment:
-      - TZ=Asia/Seoul
-      - REDIS_URL=redis://redis:6379/0
-      # 큐 신뢰경계(검수 I9) — output_dir는 이 루트 안으로만 허용
-      - OUTPUT_DIR=/app/output
-      # 동시 녹화 탭(채널) 상한 — 초과 요청은 큐에서 대기
-      - SOOP_MAX_TABS=4
-      # 파트 분할 크기(MB, SOOPtalking 방식) — 워커는 큐 메시지 대신 자체 env 사용
-      - SOOP_SPLIT_SIZE_MB=500
-      # D-5: uid 1000 정합 시 Chromium 프로파일 경로 — /home/pwuser(1001 소유) 대체
-      - HOME=/tmp/soop-worker-home
-    depends_on:
-      - redis
-    # Chromium의 /dev/shm 사용이 Docker 기본값(64MB)을 초과하면 크래시하므로 여유 할당
-    shm_size: 512mb
-
   # 녹화 파일 자동 복구 워커 (2026-10-20) — 손상 mp4 주기 검사 후
   # untrunc/리먹스로 복구. 녹화 중 파일은 3중 안전 장치로 절대 손대지 않는다.
   recovery_init:
@@ -194,7 +142,7 @@ services:
     container_name: stream-recorder-recovery
     restart: unless-stopped
     logging: *default-logging
-    # SIGTERM 처리를 위한 init (레포 선례 — bgutil-pot/soop_worker와 동일,
+    # SIGTERM 처리를 위한 init (레포 선례 — bgutil-pot과 동일,
     # 리뷰 #10): 파이썬 PID1의 기본 SIGTERM 무시로 인한 10초 지연+SIGKILL 방지
     init: true
     volumes:

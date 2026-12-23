@@ -21,6 +21,24 @@ def _isolate_env(monkeypatch, tmp_path):
     settings.DATA_DIR = old
 
 
+def test_data_dir_isolates_settings_and_log_level(tmp_path, monkeypatch):
+    import runpy
+
+    from app.api import log_level
+    from app.core import config
+
+    env = tmp_path / ".env"
+    env.write_text("TELEGRAM_CHAT_ID=fixture_only\nLOG_LEVEL=INFO\n", encoding="utf-8")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OUTPUT_DIR", str(tmp_path))
+    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
+    monkeypatch.setattr(config.settings, "BASE_DIR", str(tmp_path / "unused"))
+    isolated = runpy.run_path(config.__file__)["settings"]
+    assert isolated.TELEGRAM_CHAT_ID == "fixture_only"
+    log_level._persist_log_level_to_env("WARNING")
+    assert "LOG_LEVEL=WARNING" in env.read_text(encoding="utf-8")
+
+
 def test_update_env_file_new_file():
     """update_env_file creates a new .env if none exists."""
     from app.utils.env_manager import update_env_file

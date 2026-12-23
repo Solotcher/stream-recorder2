@@ -75,7 +75,7 @@ def test_repository_add_duplicate():
 def test_repository_update():
     """채널 정보 업데이트 검증"""
     repo = ChannelRepository()
-    data = {"id": "update_ch", "platform": "soop", "name": "Old Name", "resolution": "720p"}
+    data = {"id": "update_ch", "platform": "twitch", "name": "Old Name", "resolution": "720p"}
     repo.add(data)
     assert repo.update("update_ch", {"name": "New Name", "resolution": "1080p"}) is True
     updated = repo.get_by_id("update_ch")

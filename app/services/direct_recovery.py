@@ -11,7 +11,7 @@ from app.core.config import settings
 from app.core.logger import logger
 from app.services.storage_manager import StorageManager
 from app.utils import hls_gap
-from app.utils.recovery_parts import merge_recovery_parts
+from app.utils.recovery_parts import merge_recovery_parts, youtube_clock_evidence
 from app.utils.telegram_bot import send_error_alert
 from app.utils.youtube_retry import YOUTUBE_STALL
 from scripts import media_integrity as integrity
@@ -209,4 +209,9 @@ class DirectRecovery:
                 self.status = "partial"
                 integrity.protect(settings.OUTPUT_DIR, manager.output_path, "partial")
                 return
-        await manager._handle_completion(code, b"", name)
+        evidence = (
+            youtube_clock_evidence(error)
+            if len(parts) == 1 and manager.session_platform == "youtube"
+            else b""
+        )
+        await manager._handle_completion(code, evidence, name)

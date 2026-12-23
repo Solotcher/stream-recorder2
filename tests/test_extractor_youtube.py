@@ -231,6 +231,45 @@ def test_get_streamlink_args_prefers_muxed_format(channel_extractor):
     )
 
 
+def test_separate_audio_preserves_relative_clock_on_all_attempts(channel_extractor):
+    from app.commands.ytdlp_builder import YtdlpCommandBuilder
+
+    attempts = YtdlpCommandBuilder("youtube").build_command_attempts(
+        "https://www.youtube.com/watch?v=abcdefghijk",
+        "out.mp4",
+        extra_args=channel_extractor.get_streamlink_args(),
+    )
+    for attempt in attempts:
+        cmd = attempt["cmd"]
+        assert "ffmpeg_i2:-isync 0" in cmd
+        assert any("-avoid_negative_ts make_non_negative" in arg for arg in cmd)
+        assert cmd[cmd.index("ffmpeg_i2:-isync 0") - 1] == "--downloader-args"
+
+
+@pytest.mark.parametrize(
+    "quality,expected",
+    [
+        ("480p", "[height=480]"),
+        ("1080p60", "[height=1080][fps>=59]"),
+        ("worst", "worstvideo"),
+    ],
+)
+def test_youtube_quality_survives_retries(channel_extractor, quality, expected):
+    from app.commands.ytdlp_builder import YtdlpCommandBuilder
+
+    attempts = YtdlpCommandBuilder("youtube").build_command_attempts(
+        "https://www.youtube.com/watch?v=abcdefghijk",
+        "out.mp4",
+        quality,
+        channel_extractor.get_streamlink_args(),
+    )
+    for attempt in attempts:
+        cmd = attempt["cmd"]
+        fmt = cmd[cmd.index("-f") + 1]
+        assert expected in fmt
+        assert "bestaudio" in fmt
+
+
 def test_get_streamlink_args_no_live_from_start(channel_extractor):
     """--live-from-start 금지: DASH 강제로 멀싱을 우회하고 과거 백로그를 몰아와
     duration 종료(kill) 시 병합 미실행 무음 파일을 남긴다(2026-09-24 E2E 실측).

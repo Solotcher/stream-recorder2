@@ -5,6 +5,8 @@ yt-dlp 기반 녹화 커맨드 빌더.
 기존 scheduler.py L128-140의 유튜브/틱톡 커맨드 조립 로직을 이관합니다.
 """
 
+import re
+
 from app.commands.base import CommandBuilder
 from app.core.config import settings
 from app.utils.safe_id import assert_safe_for_url
@@ -29,6 +31,22 @@ def _replace_flag_value(args: list[str], flag: str, new_value: str) -> list[str]
             return out
     out.extend([flag, new_value])
     return out
+
+
+def _youtube_quality(args: list[str], resolution: str, *, split: bool = False) -> list[str]:
+    """재시도에서도 선택한 영상 조건을 유지하고 음성은 별도로 선택한다."""
+    if resolution == "best":
+        return _replace_flag_value(args, "-f", _ATTEMPT2_FORMAT) if split else args
+    if resolution == "worst":
+        muxed, video = "worst", "worstvideo[ext=mp4]"
+    else:
+        match = re.fullmatch(r"(\d{3,4})p(60)?", resolution)
+        if not match:
+            raise ValueError("지원하지 않는 YouTube 화질입니다.")
+        filters = f"[height={match[1]}]" + ("[fps>=59]" if match[2] else "")
+        muxed, video = f"best{filters}", f"bestvideo[ext=mp4]{filters}"
+    separate = f"{video}+bestaudio[ext=m4a]/{video}+bestaudio[ext=mp4]"
+    return _replace_flag_value(args, "-f", separate if split else f"{muxed}/{separate}")
 
 
 def _merge_extractor_arg(args: list[str], ie_key: str, arg_value: str) -> list[str]:
@@ -71,7 +89,9 @@ class YtdlpCommandBuilder(CommandBuilder):
         if self.platform == "tiktok":
             return self._build_tiktok_command(output_path, extra_args)
 
-        return self._build_youtube_command(stream_url, output_path, extra_args)
+        return self._build_youtube_command(
+            stream_url, output_path, _youtube_quality(extra_args or [], resolution)
+        )
 
     def build_command_attempts(
         self,
@@ -98,7 +118,7 @@ class YtdlpCommandBuilder(CommandBuilder):
                 }
             ]
 
-        base_args = list(extra_args) if extra_args else []
+        base_args = _youtube_quality(list(extra_args or []), resolution)
         attempts = [
             {
                 "cmd": self._build_youtube_command(stream_url, output_path, base_args),
@@ -108,7 +128,7 @@ class YtdlpCommandBuilder(CommandBuilder):
                 "cmd": self._build_youtube_command(
                     stream_url,
                     output_path,
-                    _replace_flag_value(base_args, "-f", _ATTEMPT2_FORMAT),
+                    _youtube_quality(base_args, resolution, split=True),
                 ),
                 "note": "분리 포맷",
             },

@@ -42,17 +42,6 @@ class TestAsyncToSyncBridge:
             process_remuxing_celery_task("/tmp/nonexistent.ts", "test_channel")
             mock_log.assert_called_once()
 
-    @patch("app.worker.tasks._sync_send_telegram")
-    def test_soop_concat_logs_warning_on_missing_chunks(self, mock_telegram):
-        """SOOP concat 태스크가 청크 미발견 시 warning을 로깅."""
-        from app.worker.tasks import process_soop_concat_celery_task
-
-        with patch("app.core.logger.logger.warning") as mock_warn:
-            process_soop_concat_celery_task(
-                "/tmp/nonexistent_chunks", "stream_20260101", "test_channel"
-            )
-            mock_warn.assert_called_once()
-
 
 class TestFastApiHealthEndpoint:
     """FastAPI async 엔드포인트 기본 동작 검증 (TestClient)."""
@@ -129,7 +118,6 @@ class TestCeleryAppConfig:
         expected = {
             "tasks.download_vod",
             "tasks.process_remuxing",
-            "tasks.process_soop_concat",
         }
         for name in expected:
             assert name in registered, f"태스크 '{name}'이(가) Celery 앱에 등록되어야 함"

@@ -5,9 +5,8 @@ recorder.py의 start_record() 내부에 하드코딩되어 있던 플랫폼별 �
 전략(Strategy) 패턴 기반 핸들러로 분리합니다.
 
 각 핸들러는 녹화 종료 이벤트를 수신하고, 플랫폼에 맞는 후처리를 수행합니다:
-- RemuxingHandler: .ts → .mp4 리먹싱 (치지직, 트위치, 인스타)
+- RemuxingHandler: .ts → .mp4 리먹싱 (치지직, 트위치)
 - DirectMp4Handler: 업로드만 수행 (유튜브, 틱톡)
-- SoopPartHandler: 파트 대기 알림 (SOOP)
 """
 
 import asyncio
@@ -36,7 +35,7 @@ class PostProcessingHandler(ABC):
 class RemuxingHandler(PostProcessingHandler):
     """
     .ts → .mp4 리먹싱 후처리.
-    대상: 치지직(Chzzk), 트위치(Twitch), 인스타그램(Instagram)
+    대상: 치지직(Chzzk), 트위치(Twitch)
     Celery 우선, 실패 시 로컬 Fallback.
     """
 
@@ -117,29 +116,13 @@ class DirectMp4Handler(PostProcessingHandler):
         return True
 
 
-class SoopPartHandler(PostProcessingHandler):
-    """
-    SOOP 분할 파트 종료 후처리.
-    방송 종료(방종) 시점의 일괄 병합은 scheduler.py에서 담당하므로,
-    여기서는 파트 종료 알림만 전송합니다.
-    """
-
-    async def handle(
-        self, output_path: str, channel_name: str, platform: str, session_part: int = 0
-    ) -> None:
-        await send_telegram_message(
-            f"<b>{channel_name}</b> 녹화 파트({session_part}) 종료. 방종 대기 중..."
-        )
-
-
 # 플랫폼 → 핸들러 매핑 (Strategy 디스패치)
 _HANDLER_MAP = {
     "youtube": DirectMp4Handler(),
     "tiktok": DirectMp4Handler(),
-    "soop": SoopPartHandler(),
 }
 
-# 기본 핸들러 (치지직, 트위치, 인스타 등 Streamlink 플랫폼)
+# 기본 핸들러 (치지직, 트위치 등 Streamlink 플랫폼)
 _DEFAULT_HANDLER = RemuxingHandler()
 
 

@@ -1,8 +1,6 @@
 import asyncio
 import contextlib
-import glob
 import inspect
-import json
 import os
 import shlex
 import signal
@@ -11,26 +9,16 @@ from typing import Any
 
 import psutil
 
-from app.commands.filename_generator import safe_text
 from app.core.config import settings
 from app.core.logger import logger
 from app.services import recording_dashboard
-from app.services.merger import process_soop_concat
-from app.services.webm_converter import (
-    convert_webm_to_mp4,
-    derive_base_filename,
-    should_auto_merge,
-)
-from app.utils.alert_suppressor import soop_failure_gate
 from app.utils.async_tasks import spawn_background_task
 from app.utils.event_bus import broadcast_event
 from app.utils.process_state import register_process, unregister_process
 from app.utils.recovery_parts import youtube_tracks_aligned
-from app.utils.soop_dispatcher import await_soop_completion
 from app.utils.telegram_bot import send_error_alert, send_telegram_message
 from app.utils.youtube_retry import YOUTUBE_STALL
 from scripts import media_integrity as integrity
-from scripts.soop_browser_worker import DONE_RECORD_PREFIX, build_done_record_path
 
 FLV_MIN_VALID_BYTES = 4096
 YOUTUBE_START_SECONDS = 150  # 방송 준비 대기 최대 1회(120초)와 초기 수신 여유
@@ -38,90 +26,10 @@ YOUTUBE_STALL_SECONDS = 60
 YOUTUBE_POLL_SECONDS = 5
 
 
-# ── 티켓 C — SOOP 완료 기록 회수 (Redis 완료 통지 유실·앱 재시작 대비) ────────
-
-
-def _validate_done_record(record: Any, output_dir: str, recording_id: str | None) -> dict | None:
-    """완료 기록 구조·소유·경계 검증 — 불충분하면 None(회수 거부).
-
-    recording_id가 지정되면 기록의 ID가 일치해야 하고, parts는 output_dir
-    안의 경로여야 한다. 경계 밖이나 다른 요청의 기록은 절대 회수하지 않는다.
-    """
-    if not isinstance(record, dict):
-        return None
-    rid, bj_id, parts = record.get("recording_id"), record.get("bj_id"), record.get("parts")
-    if not rid or not bj_id or not isinstance(parts, list) or not parts:
-        return None
-    if not all(isinstance(p, str) and p for p in parts):
-        return None
-    if recording_id is not None and rid != recording_id:
-        return None
-    base = os.path.abspath(output_dir)
-    if any(not os.path.abspath(p).startswith(base + os.sep) for p in parts):
-        return None
-    return {"recording_id": rid, "bj_id": bj_id, "parts": list(parts)}
-
-
-def load_done_record(output_dir: str, recording_id: str) -> dict | None:
-    """녹화 ID로 완료 기록을 읽어 검증한다 — 없거나 불충분하면 None."""
-    try:
-        with open(build_done_record_path(output_dir, recording_id), encoding="utf-8") as f:
-            raw = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return None
-    return _validate_done_record(raw, output_dir, recording_id)
-
-
-def _discard_done_record(output_dir: str, recording_id: str | None) -> None:
-    """후처리 성공 후 완료 기록을 정리한다 — 기록이 없으면 조용히 넘어간다."""
-    if not recording_id:
-        return
-    with contextlib.suppress(OSError):
-        os.remove(build_done_record_path(output_dir, recording_id))
-
-
-async def _recover_pending_done_records() -> None:
-    """재시작 후 미처리 완료 기록을 스캔해 같은 후처리 경로로 회수한다(티켓 C).
-
-    기록 파일의 위치(스트리머 디렉터리)가 곧 채널 디렉터리다 — 파일명 추측이나
-    열려 있는 파트 검색은 하지 않는다. 검증 실패 기록은 판단 없이 보존한다.
-    """
-    root = os.path.abspath(settings.OUTPUT_DIR)
-    pattern = os.path.join(root, "**", f"{DONE_RECORD_PREFIX}*.json")
-    for path in glob.glob(pattern, recursive=True):
-        record_dir = os.path.dirname(path)
-        try:
-            with open(path, encoding="utf-8") as f:
-                raw = json.load(f)
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning(f"SOOP 완료 기록 해석 실패 — 보존({path}): {exc}")
-            continue
-        record = _validate_done_record(raw, record_dir, None)
-        if record is None:
-            logger.warning(f"SOOP 완료 기록 검증 실패 — 보존({path})")
-            continue
-        channel_name = os.path.basename(record_dir)
-        manager = RecorderManager.get_instance(record["bj_id"])
-        if manager.is_recording and manager.session_recording_id == record["recording_id"]:
-            continue
-        logger.info(f"[{channel_name}] 재시작 완료 기록 회수 — 파트 {len(record['parts'])}개")
-        await manager._handle_soop_parts(
-            record["bj_id"],
-            channel_name,
-            record["parts"],
-            recording_id=record["recording_id"],
-        )
-
-
 # 정지 grace(초): 1단계 SIGTERM 후 ffmpeg가 mp4 trailer(moov)를 기록하고
 # 정상 마감할 때까지 기다리는 상한. 이 내에 종료하지 않으면 SIGKILL로 마무리한다.
 # (2026-10-20 tiktok moov 파손 실증 — SIGKILL-only 정지가 파일 전체를 파손했다)
 STOP_GRACE_SECONDS = 8.0
-
-# SOOP 위임 녹화 결과 폴링 간격(초) — Ruling T6-1
-SOOP_RESULT_POLL_SECONDS = 15
-# 위임 녹화 최대 대기 버퍼(초) — 워커 duration + 여유 (워커 종료 처리 시간 흡수)
-SOOP_AWAIT_BUFFER_SECONDS = 300
 
 
 def _is_valid_recording(output_path: str) -> bool:
@@ -145,6 +53,16 @@ class RecorderManager:
     """
 
     _instances: dict[str, "RecorderManager"] = {}
+
+    @classmethod
+    def recording_youtube_video(cls, video_id: str | None) -> bool:
+        """채널 핸들과 고유 ID가 달라도 같은 영상의 시작 및 녹화 여부를 확인한다."""
+        return bool(video_id) and any(
+            manager.is_recording
+            and manager.session_platform == "youtube"
+            and manager.session_broadcast_id == video_id
+            for manager in cls._instances.values()
+        )
 
     @classmethod
     def get_instance(cls, channel_id: str) -> "RecorderManager":
@@ -190,15 +108,6 @@ class RecorderManager:
                 spawn_background_task(manager._watch_restored(info), name=f"restore-{ch_id}")
             except psutil.NoSuchProcess:
                 pass
-
-        # 티켓 C — 재시작 전 미처리 SOOP 완료 기록을 같은 처리기 경로로 회수한다.
-        # 기동은 실행 루프가 필요하며 운영 호출부(lifespan)는 항상 루프 안이다.
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            logger.warning("실행 루프 없는 복구 호출 — 완료 기록 회수 기동 생략")
-        else:
-            spawn_background_task(_recover_pending_done_records(), name="soop-done-recovery")
 
     async def _watch_restored(self, info: dict) -> None:
         """권한 보류를 재확인하고, 원래 녹화 태스크가 없는 재부착 세션을 정리한다."""
@@ -251,12 +160,11 @@ class RecorderManager:
         self.session_started_at = None
         self.session_part = 0
         self.session_platform = ""
+        self.session_broadcast_id: str | None = None
         self.session_channel_name = ""
         self.session_title = ""
         self.session_category = ""
         self.session_record_type = "scheduled"
-        # SOOP 위임 녹화 소유 식별(티켓 B1) — 결과 매칭과 정지 대상 특정에 사용
-        self.session_recording_id: str | None = None
 
     def _reset_session_state(self) -> None:
         """세션 관련 상태를 모두 초기화합니다."""
@@ -270,7 +178,6 @@ class RecorderManager:
         self.session_title = ""
         self.session_category = ""
         self.output_path = ""
-        self.session_recording_id = None
 
     def try_mark_recording(self) -> bool:
         """녹화 플래그를 await 없이 동기 선점한다(30초 폴러 재진입 레이스 방지)."""
@@ -427,243 +334,6 @@ class RecorderManager:
             else:
                 reset_trace_id(token)
 
-    async def run_delegated_recording(
-        self,
-        bj_id: str,
-        channel_name: str,
-        duration_seconds: float,
-        record_type: str = "scheduled",
-        *,
-        flag_pre_acquired: bool = False,
-        recording_id: str | None = None,
-    ) -> None:
-        """브라우저 워커 위임 녹화 러너 — start_record와 동일한 세션 수명을 미러링한다.
-
-        서브프로세스 대신 Redis 결과 큐 폴링으로 완료를 회수한다 (Ruling T6-1):
-          플래그 소유 → _notify_start → await_soop_completion(duration+300초 상한)
-          → completed: _handle_soop_parts seam 호출
-          → error/타임아웃: 에러 알림(send_error_alert)
-          → finally: _finalize_recording (recording_stopped 브로드캐스트 + 세션 정리)
-        워커 무응답/크래시에도 세션이 영구 유지되지 않는다 (Review Focus #2).
-        """
-        from app.core.logger import reset_trace_id, set_trace_id
-
-        token = set_trace_id(f"REC-{self.session_platform.upper()}-{channel_name}")
-        owns_recording = False
-
-        try:
-            if not flag_pre_acquired and not self.try_mark_recording():
-                logger.warning(f"[{channel_name}] 이미 녹화 중입니다.")
-                return
-            owns_recording = True
-
-            self.session_record_type = record_type
-            # 녹화 ID(티켓 B1) — 매개변수 우선, 없으면 발행부가 이미 설정한 값을 쓴다
-            if recording_id:
-                self.session_recording_id = recording_id
-
-            await self._notify_start(channel_name, record_type)
-            result = await await_soop_completion(
-                bj_id,
-                recording_id=self.session_recording_id,
-                poll_seconds=SOOP_RESULT_POLL_SECONDS,
-                max_wait_seconds=duration_seconds + SOOP_AWAIT_BUFFER_SECONDS,
-            )
-            if result is None:
-                # 티켓 C — 발행 유실 가능성: 완료 기록이 남아 있으면 회수한다
-                if await self._recover_soop_parts_from_record(bj_id, channel_name):
-                    return
-                # 타임아웃 — 워커 크래시/무응답: 세션을 회수해 재트리거를 허용한다
-                max_wait = duration_seconds + SOOP_AWAIT_BUFFER_SECONDS
-                logger.error(
-                    f"[{channel_name}]({bj_id}) 워커 결과 대기 타임아웃({max_wait}초) — 세션 회수."
-                )
-                # P1: 실패 streak당 첫 알림만 — 30초 폴러의 재트리거마다 스팸 방지
-                if soop_failure_gate.should_alert(bj_id):
-                    await send_error_alert(
-                        channel_name,
-                        "SOOP 브라우저 워커 위임 녹화",
-                        f"{max_wait}초 내 워커 완료 결과 없음",
-                    )
-            elif result.get("status") == "completed":
-                parts = result.get("parts") or []
-                await self._handle_soop_parts(
-                    bj_id, channel_name, parts, recording_id=self.session_recording_id
-                )
-            else:
-                reason = str(result.get("reason", "알 수 없는 오류"))
-                logger.error(f"[{channel_name}]({bj_id}) 워커 녹화 오류: {reason}")
-                # P1: 실패 streak당 첫 알림만 (재시도 자체는 계속 — 사용자 선택 B)
-                if soop_failure_gate.should_alert(bj_id):
-                    await send_error_alert(channel_name, "SOOP 브라우저 워커 위임 녹화", reason)
-
-        except asyncio.CancelledError:
-            logger.info(f"[{channel_name}] 위임 녹화 대기 중 강제 종료(Cancelled) 요청 받음.")
-        except Exception as e:
-            # 로그는 매번, 알림은 streak당 1회 (P1)
-            self._handle_record_error(channel_name, e, alert=soop_failure_gate.should_alert(bj_id))
-        finally:
-            # 조기 반환 시 플래그/세션은 다른 태스크의 소유물이므로 정리하지 않는다
-            if owns_recording:
-                await self._finalize_recording(channel_name, token)
-            else:
-                reset_trace_id(token)
-
-    async def _recover_soop_parts_from_record(self, bj_id: str, channel_name: str) -> bool:
-        """대기 시간 초과 시 완료 기록으로 후처리를 회수한다(티켓 C).
-
-        일치하는 기록이 있으면 기존 변환·병합 파이프라인(`_handle_soop_parts`)으로
-        넘기고 True를 반환한다 — 오류 알림 대신 정상 후처리가 진행된다. 기록이
-        없거나 검증에 실패하면 False(기존 타임아웃 알림 경로 유지).
-        """
-        if not self.session_recording_id:
-            return False
-        output_dir = os.path.join(settings.OUTPUT_DIR, safe_text(channel_name))
-        record = load_done_record(output_dir, self.session_recording_id)
-        if record is None or record["bj_id"] != bj_id:
-            return False
-        logger.info(
-            f"[{channel_name}]({bj_id}) SOOP 완료 기록 회수 — 파트 {len(record['parts'])}개 후처리"
-        )
-        await self._handle_soop_parts(
-            bj_id, channel_name, record["parts"], recording_id=self.session_recording_id
-        )
-        return True
-
-    async def _handle_soop_parts(
-        self, bj_id: str, channel_name: str, parts: list[str], recording_id: str | None = None
-    ) -> None:
-        """워커 완료 결과 처리 체인 (Ruling T6-1 seam → Task 7 완성 동작).
-
-        WebM→MP4 변환 → 자동 병합 → 완료 텔레그램 연결 (Ruling T7-1):
-          - 각 webm 파트를 순서대로 변환 (성공 → 원본 삭제, 실패 → 보존하고 계속)
-          - 전 파트 변환 성공 + should_auto_merge("soop") → process_soop_concat 자동
-            병합 (Ruling T7-1 수정 — 부분 실패 시 병합 금지). 병합+완료 텔레그램+
-            업로드는 기존 merger가 이미 수행한다(L195 패턴).
-          - 부분 실패(0 < 성공 < 전체) → 병합 스킵 + 카운트 error_alert.
-            webm 잔존 상태로 glob 병합하면 `{base}_part*.*`가 mp4+webm을 모두
-            수집해 혼합 코덱 concat(데이터 손실+허위 완료 알림)이 된다.
-            성공 mp4는 보관한다(다음 기회에 수동 병합 가능).
-          - 잔존 webm 이중 게이트(최종 리뷰 #1): 성공 카운트 게이트는 디스크
-            상태를 보지 못한다 — os.remove 실패로 webm이 남아 있으면 병합 직전
-            `{base}_part*.webm` glob으로 잡아내 부분 실패와 동일하게 병합 스킵 +
-            카운트 error_alert로 우회한다.
-          - SOOP_AUTO_MERGE=false → 병합 스킵 + 파트별 보관 안내 텔레그램 1회
-          - 전멸(변환 0성공) / 병합 중 예외 → send_error_alert
-        세션 종료는 러너 finally의 _finalize_recording이 담당한다.
-        """
-        logger.info(
-            f"[{channel_name}]({bj_id}) SOOP 워커 녹화 완료 — 파트 {len(parts)}개 변환 시작"
-        )
-
-        converted: list[str] = []
-        owner = self.session_owner
-        current_session = self.is_recording and recording_id == self.session_recording_id
-        for part in parts:
-            # 티켓 C — 이미 변환된 파트(원본 없음+MP4 존재)는 재처리하지 않는다:
-            # 재회수 재시도가 기존 결과물을 덮어쓰지 않게 하는 안전망이다.
-            done_mp4 = os.path.splitext(part)[0] + ".mp4"
-            if integrity.intermediate(settings.OUTPUT_DIR, part, done_mp4) or (
-                not os.path.exists(part) and os.path.exists(done_mp4)
-            ):
-                converted.append(done_mp4)
-                continue
-            # convert_webm_to_mp4는 내부에서 asyncio.run을 쓰는 동기 함수 —
-            # 러너의 실행 중 루프와 충돌하지 않도록 워커 스레드에서 실행한다
-            mp4_path = await asyncio.to_thread(convert_webm_to_mp4, part)
-            if mp4_path is not None:
-                converted.append(mp4_path)
-
-        # 시작 시 회수한 이전 녹화는 같은 채널의 현재 세션과 관리자를 공유한다.
-        if (
-            current_session
-            and owner is self.session_owner
-            and recording_id == self.session_recording_id
-        ):
-            self.dashboard_parts = converted + [
-                p for p in parts if os.path.splitext(p)[0] + ".mp4" not in converted
-            ]
-        if not converted:
-            # 0-파트와 변환 전멸은 알림 문구를 나눈다 (Fix Round 3 ③):
-            # 파트가 애초에 없으면 "원본 WebM 보존됨"은 허위 단서가 된다.
-            # P1: streak당 첫 알림만 — 폴러 재트리거마다 스팸 방지
-            if soop_failure_gate.should_alert(bj_id):
-                if parts:
-                    # 전멸 — 원본 WebM은 보존되어 있다 (Review Focus #3)
-                    await send_error_alert(
-                        channel_name,
-                        "SOOP WebM→MP4 변환",
-                        f"변환 성공 0/{len(parts)} — 원본 WebM 보존됨",
-                    )
-                else:
-                    await send_error_alert(
-                        channel_name,
-                        "SOOP 브라우저 워커 녹화",
-                        "녹화된 파트 없음 — 워커에서 스트림 미감지/조기 종료",
-                    )
-            return
-
-        if len(converted) < len(parts):
-            # 부분 실패 — 혼합 glob 병합은 구조적으로 성공 불가능하므로 시도하지
-            # 않는다 (Ruling T7-1 수정). 성공 mp4는 보존하고 실패 webm 원본도
-            # 그대로 둔다 — 원본은 전부 디스크에 남아 수동 병합이 가능하다.
-            failed_count = len(parts) - len(converted)
-            if soop_failure_gate.should_alert(bj_id):
-                await send_error_alert(
-                    channel_name,
-                    "SOOP WebM→MP4 변환",
-                    f"부분 변환 실패 {failed_count}/{len(parts)} — 자동 병합 스킵, 원본 WebM 보존됨",
-                )
-            return
-
-        if not should_auto_merge("soop"):
-            # 파트별 보관 안내 — 정확히 1회 (완료 알림을 대신하는 유일한 발송)
-            # 변환은 성공했으므로 실패 streak 초기화 (P1)
-            soop_failure_gate.reset(bj_id)
-            # 티켓 C — 검증된 변환 성공이므로 완료 기록을 정리한다
-            _discard_done_record(os.path.dirname(parts[0]), recording_id)
-            await send_telegram_message(
-                f"<b>{channel_name}</b> WebM→MP4 변환 완료 — 자동 병합 비활성화(SOOP_AUTO_MERGE=false).\n"
-                f"- 파트 {len(converted)}개를 MP4로 보관합니다"
-            )
-            return
-
-        # base 파생은 워커가 보고한 원본 파트명으로 — 파일 삭제 여부와 무관하게
-        # `{base}_part*.*` glob과 호환된다 (Ruling T7-5)
-        output_dir = os.path.dirname(parts[0])
-        base_filename = derive_base_filename(parts[0])
-
-        # 잔존 webm 이중 게이트 (최종 리뷰 Important #1): 성공 카운트 게이트는
-        # 디스크 상태를 보지 못한다. 변환은 성공했으나 os.remove가 실패해 webm이
-        # 남아 있으면 glob 병합이 mp4+webm을 혼합 수집해 혼합 코덱 concat(미정의
-        # 동작)이 된다 — 1KB 검증을 통과한 깨진 병합이 보존 webm까지 삭제하고
-        # 허위 "병합 완료" 알림을 보내는 분기(RF#3/#6)를 여기서 막는다.
-        residual_webm = glob.glob(os.path.join(output_dir, f"{base_filename}_part*.webm"))
-        if any(
-            not integrity.intermediate(settings.OUTPUT_DIR, p, os.path.splitext(p)[0] + ".mp4")
-            for p in residual_webm
-        ):
-            if soop_failure_gate.should_alert(bj_id):
-                await send_error_alert(
-                    channel_name,
-                    "SOOP WebM→MP4 변환",
-                    f"변환 후 WebM 잔존 {len(residual_webm)}/{len(parts)} — "
-                    "자동 병합 스킵, 원본 WebM 보존됨",
-                )
-            return
-
-        try:
-            if not await process_soop_concat(output_dir, base_filename, channel_name):
-                return
-            # 병합까지 성공 — 녹화 성공으로 실패 streak 초기화 (P1)
-            soop_failure_gate.reset(bj_id)
-            # 티켓 C — 최종 산출물까지 확인됐으므로 완료 기록을 정리한다
-            _discard_done_record(output_dir, recording_id)
-        except Exception as e:
-            logger.error(f"[{channel_name}] SOOP 자동 병합 중 예외: {e}")
-            if soop_failure_gate.should_alert(bj_id):
-                await send_error_alert(channel_name, "SOOP 자동 병합", str(e))
-
     async def _finalize_recording(self, channel_name: str, token) -> None:
         from app.core.logger import reset_trace_id
 
@@ -778,15 +448,13 @@ class RecorderManager:
 
         sensitive_patterns = re.compile(
             r"(Cookie=.*|Authorization=.*|po_token=\S+.*|visitor_data=\S+.*"
-            r"|--soop-stream-password\s+\S+|base_url=\S+.*)"
+            r"|base_url=\S+.*)"
         )
         masked: list[str] = []
-        for i, arg in enumerate(cmd):
+        for arg in cmd:
             if sensitive_patterns.search(arg):
                 # 값 부분(= 다음)을 ***로 치환
                 masked.append(re.sub(r"=(.*)$", "=***", arg))
-            elif i > 0 and cmd[i - 1] == "--soop-stream-password":
-                masked.append("***")
             else:
                 masked.append(arg)
         return masked
@@ -800,7 +468,9 @@ class RecorderManager:
             and self.output_path
             and (
                 stderr_bytes.startswith(YOUTUBE_STALL)
-                or not await asyncio.to_thread(youtube_tracks_aligned, self.output_path)
+                or not await asyncio.to_thread(
+                    youtube_tracks_aligned, self.output_path, stderr_bytes
+                )
             )
         ):
             if self.recovery:

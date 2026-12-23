@@ -13,7 +13,8 @@ from app.core.config import settings
 DB_DIR = os.environ.get("STREAMREC_DB_DIR") or os.path.join(settings.BASE_DIR, "data")
 os.makedirs(DB_DIR, exist_ok=True)
 
-SQLALCHEMY_DATABASE_URL = f"sqlite:///{os.path.join(DB_DIR, 'stream_record.db')}"
+DB_PATH = os.path.join(DB_DIR, "stream_record.db")
+SQLALCHEMY_DATABASE_URL = f"sqlite:///{DB_PATH}"
 
 # SQLite는 멀티 스레드 접속을 허용하려면 check_same_thread=False가 필요
 # StaticPool: SQLite는 단일 connection만 write가 가능하므로 thread-safe 단일 pool 사용

@@ -50,14 +50,13 @@ def test_reattach_isolates_denied_and_rejects_reused_pid(monkeypatch):
     assert RecorderManager.get_instance("6").process is procs[6]
 
 
-async def test_pending_stop_never_dispatches_soop(monkeypatch):
+async def test_pending_stop_waits_for_permission(monkeypatch):
     from app.api import recordings
     from app.services.recorder import RecorderManager
 
     monkeypatch.setattr(RecorderManager, "_instances", {})
     recorder = RecorderManager.get_instance("test")
     recorder.restore_pending = recorder.is_recording = True
-    monkeypatch.setattr(recordings, "dispatch_soop_stop", lambda *a, **kw: pytest.fail("SOOP"))
     result = await recordings.stop_recording_manual("test")
     assert result["status"] == "unsupported"
     assert recorder.is_recording

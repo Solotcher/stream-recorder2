@@ -38,65 +38,26 @@ class TestDetectPlatform:
 
         assert _detect_platform("https://kick.com/streamer") == "kick"
 
-    def test_soop_new_domain_play_vod(self):
-        """SOOP 신규 도메인(play.sooplive.com/{채널}/{영상번호}) → soop (D-6).
-
-        2026-11-17 사용자 보고: 강제 시작에 이 URL을 넣으면 chzzk로
-        잘못 라우팅되어 'forbidden characters' 오류가 발생했다.
-        """
+    def test_unknown_rejected(self):
         from app.services.vod_downloader import _detect_platform
 
-        assert _detect_platform("https://play.sooplive.com/qkrgkdms01/298646381") == "soop"
+        for url in (
+            "https://example.com/video",
+            "https://notyoutube.com/watch?v=abc",
+            "https://twitch.tv/videos/123",
+        ):
+            with pytest.raises(ValueError):
+                _detect_platform(url)
 
-    def test_soop_new_domain_bare(self):
+    def test_empty_url_rejected(self):
         from app.services.vod_downloader import _detect_platform
 
-        assert _detect_platform("https://www.sooplive.com/qkrgkdms01") == "soop"
-
-    def test_soop_legacy_domain_still_works(self):
-        from app.services.vod_downloader import _detect_platform
-
-        assert _detect_platform("https://vod.sooplive.co.kr/123456") == "soop"
-        assert _detect_platform("https://play.sooplive.co.kr/qkrgkdms01") == "soop"
-
-    def test_sooplive(self):
-        from app.services.vod_downloader import _detect_platform
-
-        assert _detect_platform("https://www.sooplive.co.kr/vod/123") == "soop"
-
-    def test_afreecatv(self):
-        from app.services.vod_downloader import _detect_platform
-
-        assert _detect_platform("https://play.afreecatv.com/user/vod") == "soop"
-
-    def test_unknown_defaults_to_youtube(self):
-        from app.services.vod_downloader import _detect_platform
-
-        assert _detect_platform("https://example.com/video") == "youtube"
-
-    def test_empty_url_defaults_to_youtube(self):
-        from app.services.vod_downloader import _detect_platform
-
-        assert _detect_platform("") == "youtube"
+        with pytest.raises(ValueError):
+            _detect_platform("")
 
 
 class TestBuildVodCommand:
     """플랫폼별 VOD 다운로드 커맨드 조립"""
-
-    def test_soop_command(self):
-        from app.services.vod_downloader import _build_vod_command
-
-        with patch("app.services.vod_downloader.settings.YTDLP_PATH", "yt-dlp"):
-            cmd = _build_vod_command(
-                "https://www.sooplive.co.kr/vod/123",
-                "/output",
-                "soop",
-            )
-        assert cmd[0] == "yt-dlp"
-        assert "--no-playlist" in cmd
-        assert "--newline" in cmd
-        # --newline 추가로 인덱스 1 증가: 경로는 -o 다음 원소
-        assert "/output" in str(cmd)
 
     def test_tiktok_command(self):
         from app.services.vod_downloader import _build_vod_command
@@ -305,8 +266,9 @@ def test_celery_task_uses_runner_once(monkeypatch, fake_runner):
     from app.core.config import settings
     from app.worker.tasks import download_vod_celery_task
 
-    download_vod_celery_task("u")
-    assert fake_runner.calls == [("u", settings.OUTPUT_DIR, "youtube")]
+    url = "https://www.youtube.com/watch?v=abcdefghijk"
+    download_vod_celery_task(url)
+    assert fake_runner.calls == [(url, settings.OUTPUT_DIR, "youtube")]
 
 
 def test_heartbeat_thread_covers_silent_merge(fake_progress, monkeypatch):

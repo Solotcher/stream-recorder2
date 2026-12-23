@@ -60,11 +60,8 @@ def generate_filename(
     platform: str,
     extension: str,
     session_part: int = 0,
-    is_soop: bool = False,
 ) -> str:
     filename_base = _build_filename_base(started_at, channel_name, title, display_quality, platform)
-    if is_soop and session_part > 0:
-        return f"{filename_base}_part{session_part}{extension}"
     return f"{filename_base}{extension}"
 
 

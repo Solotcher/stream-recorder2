@@ -40,6 +40,21 @@ class TestConfigHealthEndpoint:
         if "database" in components:
             assert components["database"]["details"]["engine"] == "sqlite"
 
+    def test_health_database_path_matches_db_session(self, client):
+        """회귀(2026-12-23): STREAMREC_DB_DIR 격리 시 health가 실제 DB 세션
+        모듈(app/db/session.py)과 같은 경로를 보고해야 한다 — 과거에는
+        settings.DATA_DIR을 하드코딩해 격리 경로가 어긋났다."""
+        import os
+
+        from app.db.session import DB_PATH
+
+        resp = client.get("/api/health")
+        details = resp.json()["components"]["database"]["details"]
+        assert details["path"] == DB_PATH
+        assert os.path.normcase(os.path.dirname(DB_PATH)) == os.path.normcase(
+            os.path.normpath(os.environ["STREAMREC_DB_DIR"])
+        )
+
 
 class TestHealthCache:
     """GET /api/health TTL 캐시 — kombu ping 2~6초가 대시보드 폴링마다

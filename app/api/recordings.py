@@ -8,20 +8,19 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException
 
-from app.api.schemas import ManualRecordRequest
+from app.api import vod, youtube_links
+from app.api.schemas import ManualRecordRequest, VodDownloadRequest
 from app.core.logger import logger
-from app.extractors.instagram import has_valid_sessionid
 from app.services import recording_dashboard as dashboard
 from app.services.recorder import RecorderManager
 from app.services.session_manager import SessionManager
 from app.services.storage_manager import StorageManager
-from app.utils.channel_db import get_channel
+from app.utils.channel_db import channel_key, get_channel
 from app.utils.cookie_manager import get_platform_cookies
 from app.utils.event_bus import broadcast_event
-from app.utils.safe_id import sanitize_basic, validate_channel_id
-from app.utils.soop_dispatcher import dispatch_soop_stop
+from app.utils.safe_id import external_channel_id, validate_channel_id, validate_channel_key
 
 router = APIRouter()
 
@@ -63,13 +62,27 @@ async def _initiate_recording(
     ch_name: str,
     resolution: str,
     record_type: str,
-    stream_password: str | None = None,
     duration_seconds: int | None = None,
+    video_meta: dict | None = None,
 ) -> dict[str, Any]:
 
-    channel_id, extractor = _prepare_recording_setup(channel_id, platform, stream_password)
+    if record_type == "scheduled":
+        try:
+            external_id = external_channel_id(platform, channel_id)
+        except ValueError:
+            raise HTTPException(404, "지원하지 않는 채널입니다.") from None
+        _, extractor = _prepare_recording_setup(external_id, platform)
+    else:
+        external_id, extractor = _prepare_recording_setup(channel_id, platform)
+        channel_id = channel_key(platform, external_id)
+    if video_meta:
+        extractor.video_id = video_meta["broadcast_id"]
     recorder = RecorderManager.get_instance(channel_id)
     if recorder.is_recording:
+        if video_meta and recorder.session_broadcast_id != video_meta["broadcast_id"]:
+            raise HTTPException(
+                409, "이 채널은 녹화 중입니다. 요청한 영상은 새로 시작하지 않았습니다."
+            )
         return {
             "status": "success",
             "code": "already_recording",
@@ -86,6 +99,7 @@ async def _initiate_recording(
             extractor,
             recorder,
             duration_seconds=duration_seconds,
+            meta=video_meta,
         )
     except HTTPException:
         raise
@@ -94,9 +108,7 @@ async def _initiate_recording(
         raise HTTPException(status_code=500, detail=str(e)) from None
 
 
-def _prepare_recording_setup(
-    channel_id: str, platform: str, stream_password: str | None = None
-) -> tuple[str, Any]:
+def _prepare_recording_setup(channel_id: str, platform: str) -> tuple[str, Any]:
     from app.services.scheduler import EXTRACTOR_MAP
 
     try:
@@ -108,8 +120,6 @@ def _prepare_recording_setup(
         raise HTTPException(status_code=400, detail="Unsupported platform")
     cookies = get_platform_cookies(platform)
     extractor = extractor_class(channel_id=channel_id, cookies=cookies)
-    if stream_password:
-        extractor.stream_password = stream_password
     return channel_id, extractor
 
 
@@ -122,21 +132,31 @@ async def _execute_recording(
     extractor: Any,
     recorder: RecorderManager,
     duration_seconds: int | None = None,
+    meta: dict | None = None,
 ) -> dict[str, str]:
     from app.services.scheduler import trigger_recording
 
-    if platform == "instagram" and not has_valid_sessionid(extractor.cookies):
-        # 미로그인은 오프라인이 아니다 — 로그인 필요를 명확히 안내한다.
-        raise HTTPException(
-            status_code=400,
-            detail="Instagram 로그인이 필요합니다. 유효한 sessionid 쿠키를 설정한 뒤 다시 시도하세요.",
-        )
-    is_live = await extractor.is_live()
-    if not is_live:
+    if meta is None and not await extractor.is_live():
         raise HTTPException(
             status_code=400, detail="방송이 오프라인 상태이거나 정보를 가져올 수 없습니다."
         )
-    meta = await extractor.get_metadata()
+    if meta is None:
+        meta = await extractor.get_metadata()
+    if platform == "youtube" and RecorderManager.recording_youtube_video(meta.get("broadcast_id")):
+        return {
+            "status": "success",
+            "code": "already_recording",
+            "message": "이미 녹화 중인 영상입니다.",
+        }
+    choices = meta.get("available_qualities", [])
+    if platform == "youtube" and resolution not in ("best", "worst") and resolution not in choices:
+        detail = (
+            f"확인된 화질: {', '.join(choices)}." if choices else "제공 화질을 확인할 수 없습니다."
+        )
+        raise HTTPException(
+            400,
+            f"선택한 화질로 녹화를 시작할 수 없습니다. {detail} 최고 화질(자동)을 선택해 주세요.",
+        )
     final_ch_name = meta.get("channel_name", ch_name)
     started = await trigger_recording(
         channel_id,
@@ -151,6 +171,8 @@ async def _execute_recording(
         user_requested=True,
     )
     if not started:
+        if recorder._stop_requested is True:
+            raise HTTPException(409, "녹화 준비를 취소했습니다.")
         # 디스크 게이트 등으로 미기동 — 성공으로 포장하지 않고 400으로 안내한다.
         raise HTTPException(
             status_code=400,
@@ -171,9 +193,20 @@ async def _execute_recording(
 
 
 @router.post("/records/manual/start")
-async def start_manual_record(request: ManualRecordRequest) -> dict[str, Any]:
+async def start_manual_record(
+    request: ManualRecordRequest, background_tasks: BackgroundTasks
+) -> dict[str, Any]:
     """수동 전용 녹화 시작 (DB 등록 거치지 않음)"""
     channel_id = request.id
+    meta = None
+    if request.platform == "youtube" and "/" in channel_id:
+        meta = await youtube_links.resolve_video(channel_id)
+        if youtube_links.is_vod(meta):
+            result = await vod.trigger_vod_download(
+                VodDownloadRequest(url=meta["stream_url"]), background_tasks
+            )
+            return {**result, "code": "vod_queued"}
+        channel_id = youtube_links.channel_id(meta)
 
     return await _initiate_recording(
         channel_id=channel_id,
@@ -181,8 +214,8 @@ async def start_manual_record(request: ManualRecordRequest) -> dict[str, Any]:
         ch_name=request.name,
         resolution=request.resolution or "best",
         record_type="manual",
-        stream_password=getattr(request, "stream_password", None),
         duration_seconds=request.duration_seconds,
+        video_meta=meta,
     )
 
 
@@ -201,6 +234,7 @@ async def start_recording_scheduled_manual(channel_id: str) -> dict[str, Any]:
         ch_name=ch.get("name", channel_id),
         resolution=ch.get("resolution", "best"),
         record_type="scheduled",
+        duration_seconds=ch.get("duration_seconds"),
     )
 
 
@@ -208,34 +242,19 @@ async def start_recording_scheduled_manual(channel_id: str) -> dict[str, Any]:
 async def stop_recording_manual(channel_id: str) -> dict[str, str]:
     """실행 중인 녹화 프로세스 강제 종료"""
     try:
-        channel_id = sanitize_basic(channel_id, max_length=64)
+        channel_id = validate_channel_key(channel_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=f"Invalid channel_id: {e}") from None
 
     recorder = RecorderManager.get_instance(channel_id)
     if recorder.is_recording:
-        if (
-            recorder.process is None
-            and getattr(recorder, "recovery", None) is not None
-            and not recorder.session_recording_id
-        ):
-            await recorder.stop_record("사용자 수동 정지")
-            return {"status": "stop_requested", "detail": "재연결 중지"}
         if recorder.process is None:
             if getattr(recorder, "restore_pending", False) is True:
                 return {"status": "unsupported", "detail": "프로세스 권한 확인 중 — 정지 보류"}
-            # 위임 녹화(SOOP 브라우저 워커) — 앱→워커 정지 프로토콜 (P2):
-            # 요청 큐에 정지 제어 메시지를 발행한다. 발행은 비동기 요청이며
-            # 워커가 마감·변환·병합·텔레그램까지 기존 파이프라인으로 처리한다.
-            # 세션 종료/이벤트 방송은 위임 러너가 결과 회수 시 수행(소유권 존중).
-            if await dispatch_soop_stop(channel_id, recording_id=recorder.session_recording_id):
-                return {
-                    "status": "stop_requested",
-                    "detail": "정지 요청 전송 — 워커에서 마감 후 자동 변환·병합됩니다",
-                }
+            await recorder.stop_record("사용자 정지")
             return {
-                "status": "unsupported",
-                "detail": "정지 요청 전달 실패 — 워커 큐에 발행 불가 (워커/Redis 상태 확인)",
+                "status": "stop_requested",
+                "detail": "녹화 준비 또는 재연결 중지를 요청했습니다.",
             }
         await recorder.stop_record("사용자 강제 종료")
     else:
@@ -244,5 +263,6 @@ async def stop_recording_manual(channel_id: str) -> dict[str, str]:
 
         SessionManager.end_session(channel_id)
         await broadcast_event("recording_stopped", {"id": channel_id})
+        return {"status": "success", "code": "already_stopped"}
 
     return {"status": "success"}

@@ -12,7 +12,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.worker.tasks import (  # noqa: E402
     process_remuxing_celery_task,
-    process_soop_concat_celery_task,
 )
 
 
@@ -23,18 +22,6 @@ def test_remux_failure_escapes_channel_name():
         patch("app.worker.tasks._sync_send_telegram") as mock_tg,
     ):
         process_remuxing_celery_task.run("/out/a.ts", "<b>채널&</b>")
-
-    msg = mock_tg.call_args.args[0]
-    assert "&lt;b&gt;채널&amp;&lt;/b&gt;" in msg
-
-
-def test_soop_concat_failure_escapes_channel_name():
-    """SOOP 병합 예외 메시지의 채널명 HTML 특수문자가 이스케이프된다."""
-    with (
-        patch("app.services.merger.process_soop_concat", side_effect=RuntimeError("boom")),
-        patch("app.worker.tasks._sync_send_telegram") as mock_tg,
-    ):
-        process_soop_concat_celery_task.run("/chunks", "base", "<b>채널&</b>")
 
     msg = mock_tg.call_args.args[0]
     assert "&lt;b&gt;채널&amp;&lt;/b&gt;" in msg

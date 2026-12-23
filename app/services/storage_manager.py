@@ -14,7 +14,7 @@ from app.utils.alert_suppressor import FailureStreakGate
 _PROTECTED_FILES = {".key", ".env", ".db", ".db-wal", ".db-shm"}
 _MIN_CLEANUP_AGE_HOURS = 1  # 최소 1시간 미만 파일은 절대 삭제하지 않음
 
-# 저용량 차단 경고 억제 — soop_failure_gate와 동일한 streak 게이트 패턴.
+# 저용량 차단 경고 억제 — streak 게이트 패턴.
 # 같은 채널의 저용량 에피소드당 첫 1회만 WARNING, 공간 회복 시 리셋.
 _low_disk_warn_gate = FailureStreakGate()
 

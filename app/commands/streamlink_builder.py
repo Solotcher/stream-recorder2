@@ -1,6 +1,6 @@
 """
 Streamlink 기반 녹화 커맨드 빌더.
-대상 플랫폼: 치지직(Chzzk), 트위치(Twitch), SOOP, 인스타그램(Instagram)
+대상 플랫폼: 치지직(Chzzk), 트위치(Twitch)
 
 기존 scheduler.py L141-145의 Streamlink 커맨드 조립 로직을 이관합니다.
 """

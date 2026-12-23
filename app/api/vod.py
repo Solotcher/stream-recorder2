@@ -34,7 +34,13 @@ async def trigger_vod_download(
     if not request.url:
         raise HTTPException(status_code=400, detail="URL is required")
 
-    logger.info(f"VOD 다운로드 요청 접수: {request.url}")
+    from app.services.vod_downloader import _detect_platform
+
+    try:
+        platform = _detect_platform(request.url)
+    except ValueError:
+        raise HTTPException(400, "지원하지 않는 다시보기 주소입니다.") from None
+    logger.info(f"VOD 다운로드 요청 접수: {platform}")
 
     try:
         download_vod_celery_task.apply_async(args=[request.url, settings.OUTPUT_DIR], expires=300)

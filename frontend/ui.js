@@ -21,7 +21,7 @@ export function showToast(message, type = 'success') {
     
     const iconSpan = document.createElement('span');
     iconSpan.className = 'toast-icon';
-    iconSpan.textContent = type === 'success' ? '완료' : '실패';
+    iconSpan.textContent = type === 'info' ? '진행' : type === 'success' ? '완료' : '실패';
     toast.appendChild(iconSpan);
     toast.appendChild(document.createTextNode(' '));
     const msgSpan = document.createElement('span');

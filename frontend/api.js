@@ -35,49 +35,57 @@ export async function apiFetch(path, { promptForKey = true, ...options } = {}) {
     return res;
 }
 
-/**
- * URL 정규식 기반 채널 ID 자동 파싱 유틸리티
- */
-export function parseChannelUrl(inputStr, fallbackPlatform) {
-    let platform = fallbackPlatform;
-    let ch_id = inputStr.trim();
-    let is_vod = false;
-
-    // VOD 및 특정 영상 다운로드 전용 우회 (원본 URL 훼손 방지)
-    const isYoutubeVOD = ch_id.includes("youtube.com/watch") || ch_id.includes("youtu.be") || ch_id.includes("youtube.com/shorts");
-    const isSoopVOD = ch_id.includes("vod.sooplive.co.kr") || ch_id.includes("/vod/") || ch_id.includes("/vods/") || (ch_id.includes("sooplive.") && ch_id.includes("/player/"));
-    const isChzzkVOD = ch_id.includes("chzzk.naver.com/video/");
-
-    if (isYoutubeVOD || isSoopVOD || isChzzkVOD) {
-        if (isYoutubeVOD) platform = "youtube";
-        if (isSoopVOD) platform = "soop";
-        if (isChzzkVOD) platform = "chzzk";
-        return { platform, ch_id, is_vod: true };
+/** 주소의 호스트와 경로를 함께 확인하고, 모호하면 녹화하지 않는다. */
+export function parseChannelUrl(inputStr, fallbackPlatform = 'auto') {
+    const raw = inputStr.trim();
+    const fail = error => ({ error, is_vod: false });
+    const result = (platform, ch_id, is_vod = false) =>
+        fallbackPlatform !== 'auto' && fallbackPlatform !== platform
+            ? fail('선택한 플랫폼과 주소가 다릅니다. 자동 인식을 선택해 주세요.')
+            : { platform, ch_id, is_vod };
+    if (!raw) return fail('방송 주소를 입력해 주세요.');
+    if (!raw.includes('/')) {
+        if (raw.startsWith('@') && fallbackPlatform === 'auto') {
+            return fail('핸들만 입력할 때는 플랫폼을 선택해 주세요.');
+        }
+        if (!/^@?[\w.-]+$/.test(raw)) return fail('주소나 채널 ID를 확인해 주세요.');
+        return result(fallbackPlatform === 'auto' ? 'chzzk' : fallbackPlatform, raw.replace(/^@/, ''));
     }
-
-    const chzzkMatch = inputStr.match(/(?:chzzk\.naver\.com\/live\/|chzzk\.naver\.com\/)([a-zA-Z0-9_.-]+)/);
-    if (chzzkMatch) { platform = 'chzzk'; ch_id = chzzkMatch[1]; }
-
-    const soopMatch = inputStr.match(/(?:ch\.sooplive\.co\.kr\/|play\.sooplive\.co\.kr\/|sooplive\.co\.kr\/|bj\.afreecatv\.com\/|play\.sooplive\.com\/|sooplive\.com\/)([a-zA-Z0-9_]+)/);
-    if (soopMatch) { platform = 'soop'; ch_id = soopMatch[1]; }
-
-    const twitchMatch = inputStr.match(/twitch\.tv\/([a-zA-Z0-9_]+)/);
-    if (twitchMatch) { platform = 'twitch'; ch_id = twitchMatch[1]; }
-
-    const youtubeMatch = inputStr.match(/youtube\.com\/(?:@([a-zA-Z0-9_-]+)|channel\/([a-zA-Z0-9_-]+)|live\/([a-zA-Z0-9_-]+))/);
-    if (youtubeMatch) { platform = 'youtube'; ch_id = youtubeMatch[1] || youtubeMatch[2] || youtubeMatch[3]; }
-
-    const tiktokMatch = inputStr.match(/(?:tiktok\.com\/@|^@)([a-zA-Z0-9_.-]+)/);
-    if (tiktokMatch) { platform = 'tiktok'; ch_id = tiktokMatch[1]; }
-
-    // http가 없는 순수 ID 모드에서만 슬래시 컷팅 수행
-    if (!ch_id.startsWith('http') && ch_id.includes('/')) {
-        ch_id = ch_id.split('/')[0];
+    let url;
+    try {
+        url = new URL(raw.includes('://') ? raw : `https://${raw}`);
+    } catch {
+        return fail('주소 형식을 확인해 주세요.');
     }
-
-    if (platform === 'auto') platform = 'chzzk';
-
-    return { platform, ch_id, is_vod };
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port) {
+        return fail('일반 웹 주소만 사용할 수 있습니다.');
+    }
+    const host = url.hostname.replace(/^www\./, '');
+    const path = url.pathname.replace(/\/$/, '');
+    if (host === 'youtu.be') return result('youtube', url.href);
+    if (['youtube.com', 'm.youtube.com', 'music.youtube.com'].includes(host)) {
+        if (/^\/(watch|(?:live|shorts|embed)\/[^/]+)$/.test(path)) return result('youtube', url.href);
+        const channel = path.match(/^\/(?:@|channel\/)([\w.-]+)(?:\/live)?$/);
+        if (channel) return result('youtube', channel[1]);
+    }
+    if (host === 'chzzk.naver.com') {
+        if (/^\/video\/\d+$/.test(path)) return result('chzzk', url.href, true);
+        const channel = path.match(/^\/(?:live\/)?([\w.-]+)$/);
+        if (channel) return result('chzzk', channel[1]);
+    }
+    if (['twitch.tv', 'm.twitch.tv', 'clips.twitch.tv'].includes(host)) {
+        if (host !== 'clips.twitch.tv' && /^\/\w+$/.test(path) && !/^\/(videos|clips|directory)$/i.test(path)) {
+            return result('twitch', path.slice(1));
+        }
+        return fail('Twitch는 라이브만 지원합니다. 채널 주소를 입력해 주세요.');
+    }
+    if (host === 'kick.com' && /^\/[\w-]+$/.test(path)) return result('kick', path.slice(1));
+    if (['tiktok.com', 'm.tiktok.com'].includes(host)) {
+        const channel = path.match(/^\/@([\w.-]+)(?:\/live)?$/);
+        if (channel) return result('tiktok', channel[1]);
+        return fail('TikTok은 프로필 또는 라이브 주소를 입력해 주세요.');
+    }
+    return fail('지원하지 않는 주소입니다. 방송 채널 링크를 확인해 주세요.');
 }
 
 export async function fetchChannels() {
@@ -106,16 +114,14 @@ export async function fetchChannels() {
 
             let actionButtons = `
                 <button class="btn" style="color:var(--accent); border-color:var(--accent); margin-right:4px;" data-action="start-channel" data-id="${escapeHtml(ch.id)}"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg> 녹화</button>
-                <button class="btn" style="color:#58a6ff; border-color:#58a6ff; margin-right:4px; padding:3px 8px; font-size:0.85em;" data-action="toggle-schedule" data-id="${escapeHtml(ch.id)}" data-next="${!ch.scheduled_check}" title="주기 체크 후 자동 녹화">${ch.scheduled_check ? '예약 끄기' : '예약 켜기'}</button>
-                <button class="btn" style="color:var(--text-secondary); border-color:var(--glass-border); margin-right:4px; padding:3px 8px; font-size:0.85em;" data-action="edit-schedule" data-id="${escapeHtml(ch.id)}" data-scheduled="${ch.scheduled_check}" data-interval="${ch.check_interval_minutes || 10}" data-duration="${ch.duration_seconds || 0}" title="예약 주기·종료 설정">⏱ 주기</button>
+                <button class="btn" data-action="edit-schedule" data-id="${escapeHtml(ch.id)}" data-active="${ch.is_active !== false}" data-scheduled="${ch.scheduled_check}" data-interval="${ch.check_interval_minutes || 10}" data-duration="${ch.duration_seconds || 0}" title="자동 녹화 설정">${ch.is_active === false ? '자동 녹화 꺼짐' : ch.scheduled_check ? '주기 검사' : '자동 감지'} · 변경</button>
                 <button class="btn" style="color:var(--danger); border-color:rgba(218,54,51,0.5);" data-action="delete-channel" data-id="${escapeHtml(ch.id)}">삭제</button>
             `;
 
             if (ch.is_recording) {
                 actionButtons = `
                     <button class="btn" style="color:var(--text-secondary); border-color:var(--glass-border); margin-right:4px;" data-action="stop-channel" data-id="${escapeHtml(ch.id)}"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg> 중지</button>
-                    <button class="btn" style="color:#58a6ff; border-color:#58a6ff; margin-right:4px; padding:3px 8px; font-size:0.85em;" data-action="toggle-schedule" data-id="${escapeHtml(ch.id)}" data-next="${!ch.scheduled_check}" title="주기 체크 후 자동 녹화">${ch.scheduled_check ? '예약 끄기' : '예약 켜기'}</button>
-                    <button class="btn" style="color:var(--text-secondary); border-color:var(--glass-border); margin-right:4px; padding:3px 8px; font-size:0.85em;" data-action="edit-schedule" data-id="${escapeHtml(ch.id)}" data-scheduled="${ch.scheduled_check}" data-interval="${ch.check_interval_minutes || 10}" data-duration="${ch.duration_seconds || 0}" title="예약 주기·종료 설정">⏱ 주기</button>
+                    <button class="btn" data-action="edit-schedule" data-id="${escapeHtml(ch.id)}" data-active="${ch.is_active !== false}" data-scheduled="${ch.scheduled_check}" data-interval="${ch.check_interval_minutes || 10}" data-duration="${ch.duration_seconds || 0}" title="자동 녹화 설정">${ch.is_active === false ? '자동 녹화 꺼짐' : ch.scheduled_check ? '주기 검사' : '자동 감지'} · 변경</button>
                     <button class="btn" style="color:var(--danger); border-color:rgba(218,54,51,0.5);" data-action="delete-channel" data-id="${escapeHtml(ch.id)}">삭제</button>
                 `;
             }
@@ -124,7 +130,7 @@ export async function fetchChannels() {
 
             const scheduleTitle = `주기 ${ch.check_interval_minutes || 10}분`
                 + (ch.duration_seconds ? ` · ${ch.duration_seconds}초 후 자동 종료` : '');
-            const schedBadge = ch.scheduled_check
+            const schedBadge = ch.is_active !== false && ch.scheduled_check
                 ? `<span class="sched-note" title="${scheduleTitle}">예약</span>`
                 : '';
 
@@ -133,7 +139,7 @@ export async function fetchChannels() {
                 live: '#7ee787', recording: '#7ee787', offline: 'var(--text-secondary)', error: 'var(--danger)'
             };
             let lastCheckLine = '';
-            if (ch.scheduled_check && ch.last_check) {
+            if (ch.is_active !== false && ch.scheduled_check && ch.last_check) {
                 const mins = Math.floor((Date.now() - new Date(ch.last_check.checked_at).getTime()) / 60000);
                 const ago = mins < 1 ? '방금' : `${mins}분 전`;
                 const label = resultLabel[ch.last_check.result] || ch.last_check.result;
@@ -144,7 +150,7 @@ export async function fetchChannels() {
 
             tr.innerHTML = `
                 <td><span class="platform-name">${escapeHtml(ch.platform).toUpperCase()}</span> ${schedBadge}</td>
-                <td><strong>${escapeHtml(ch.name)}</strong><br><small style="color:var(--text-secondary)">${escapeHtml(ch.id)}</small>${lastCheckLine}</td>
+                <td><strong>${escapeHtml(ch.name)}</strong><br><small style="color:var(--text-secondary)">${escapeHtml(ch.external_id ?? ch.id)}</small>${lastCheckLine}</td>
                 <td><select class="ch-resolution" data-id="${escapeHtml(ch.id)}" aria-label="녹화 화질" style="width: 130px;">
                     ${RESOLUTIONS.map(q => `<option value="${q}" ${rawResolution === q ? 'selected' : ''}>${
                         q === 'best' ? '최고 화질' : q === 'worst' ? '최저 화질' : q.toUpperCase()
@@ -280,11 +286,11 @@ export async function submitManualRecord() {
     const rawInput = document.getElementById('manual_url_input').value;
     const rawPlatform = document.getElementById('manual_platform').value;
     const resolution = document.getElementById('manual_resolution')?.value || 'best';
-    const streamPassword = document.getElementById('manual_stream_password').value;
 
     if (!rawInput) return showToast('방송국 URL 또는 ID를 입력하세요.', 'error');
 
-    const { platform, ch_id, is_vod } = parseChannelUrl(rawInput, rawPlatform);
+    const { platform, ch_id, is_vod, error } = parseChannelUrl(rawInput, rawPlatform);
+    if (error) return showToast(error, 'error');
 
     try {
         // VOD 다운로드 전용 패스 (수동 녹화 라우터 우회)
@@ -292,15 +298,20 @@ export async function submitManualRecord() {
             const res = await apiFetch(`${CONFIG.API_BASE}/vod/download`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ url: rawInput })
+                body: JSON.stringify({ url: ch_id })
             });
             if (res.ok) {
-                showToast('VOD 비동기 다운로드를 시작했습니다. (워커 실행 중)', 'success');
+                showToast('다시보기 다운로드를 요청했습니다.', 'success');
                 document.getElementById('manual_url_input').value = '';
             } else {
                 showToast('VOD 다운로드 명령에 실패했습니다.', 'error');
             }
             return;
+        }
+
+        // YouTube는 서버가 라이브 여부를 확인하는 데 수 초가 걸릴 수 있어 진행 안내를 먼저 표시
+        if (platform === 'youtube') {
+            showToast('YouTube 방송 상태를 확인 중입니다.', 'info');
         }
 
         const startRes = await apiFetch(`${CONFIG.API_BASE}/records/manual/start`, {
@@ -310,24 +321,28 @@ export async function submitManualRecord() {
                 platform: platform,
                 id: ch_id,
                 name: `수동녹화_${ch_id}`,
-                resolution: resolution,
-                stream_password: streamPassword
+                resolution
             })
         });
 
-        if (startRes.ok) {
+        // 응답 code 분기: started / vod_queued / already_recording (예약·오류는 HTTP detail)
+        const startData = await startRes.json().catch(() => ({}));
+        if (startData.code === 'already_recording') {
+            showToast('이미 녹화 중인 채널입니다. 현황을 확인하세요.', 'success');
+        } else if (startData.code === 'vod_queued') {
+            showToast('라이브가 아닌 영상으로 판단되어 VOD 대기열에 등록했습니다.', 'success');
+        } else if (startRes.ok) {
             showToast('녹화 시작을 요청했습니다. 현황을 확인하세요.', 'success');
-            document.getElementById('manual_url_input').value = '';
-            fetchActiveJobs();
-            switchView('dashboard');
         } else {
-            let errorMsg = '녹화 명령 실패. 오프라인이거나 이미 녹화 중일 수 있습니다.';
-            try {
-                const errData = await startRes.json();
-                if (errData.detail) errorMsg = `오류: ${errData.detail}`;
-            } catch (e) { }
+            const errorMsg = startData.detail
+                ? `오류: ${startData.detail}`
+                : '녹화 명령 실패. 오프라인이거나 이미 녹화 중일 수 있습니다.';
             showToast(errorMsg, 'error');
+            return; // 오류 시 입력 보존
         }
+        document.getElementById('manual_url_input').value = '';
+        fetchActiveJobs();
+        switchView('dashboard');
     } catch (e) {
         showToast('서버 처리 중 에러 발생: ' + e.message, 'error');
     }
@@ -338,12 +353,14 @@ export async function submitChannel() {
     const rawInput = document.getElementById('modal_channel_id').value;
     const name = document.getElementById('modal_channel_name').value;
     const resolution = document.getElementById('modal_resolution').value;
-    const scheduledCheck = document.getElementById('modal_scheduled_check')?.checked || false;
+    const mode = document.getElementById('modal_scheduled_check').value;
     const checkInterval = parseInt(document.getElementById('modal_check_interval')?.value, 10) || 10;
     const rawDuration = parseInt(document.getElementById('modal_duration')?.value, 10) || 0;
 
     if (!rawInput) return showToast('채널 ID 또는 주소를 입력하세요.', 'error');
-    const { platform, ch_id } = parseChannelUrl(rawInput, rawPlatform);
+    const { platform, ch_id, is_vod, error } = parseChannelUrl(rawInput, rawPlatform);
+    if (error) return showToast(error, 'error');
+    if (is_vod) return showToast('다시보기 대신 채널 주소를 입력해 주세요.', 'error');
 
     try {
         const res = await apiFetch(`${CONFIG.API_BASE}/channels`, {
@@ -351,7 +368,8 @@ export async function submitChannel() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 platform, id: ch_id, name: name || ch_id, resolution,
-                scheduled_check: scheduledCheck,
+                is_active: mode !== 'off',
+                scheduled_check: mode === 'scheduled',
                 check_interval_minutes: checkInterval,
                 duration_seconds: rawDuration > 0 ? rawDuration : null,
             })
@@ -361,12 +379,15 @@ export async function submitChannel() {
             fetchChannels();
             document.getElementById('modal_channel_id').value = '';
             document.getElementById('modal_channel_name').value = '';
-            document.getElementById('modal_scheduled_check').checked = false;
+            document.getElementById('modal_scheduled_check').value = 'auto';
             document.getElementById('modal_check_interval').value = 10;
             document.getElementById('modal_duration').value = 0;
             showToast('채널이 성공적으로 등록/업데이트 되었습니다!', 'success');
         } else {
-            showToast('등록 실패! 이미 있는 채널인지 확인하세요.', 'error');
+            const errData = await res.json().catch(() => ({}));
+            showToast(errData.detail
+                ? `등록 실패: ${errData.detail}`
+                : '등록 실패! 이미 있는 채널인지 확인하세요.', 'error');
         }
     } catch (e) {
         showToast('서버 접속 또는 처리 중 에러가 발생했습니다.', 'error');
@@ -380,29 +401,15 @@ export async function deleteChannel(channel_id) {
         if (res.ok) {
             fetchChannels();
             showToast('채널이 삭제되었습니다.', 'success');
+        } else {
+            showToast(res.status === 404 ? '이미 삭제된 채널입니다.' : '채널 삭제에 실패했습니다.', 'error');
+            fetchChannels();
         }
     } catch (e) {
         showToast('삭제 실패', 'error');
     }
 }
 
-export async function toggleChannelSchedule(channel_id, next) {
-    try {
-        const res = await apiFetch(`${CONFIG.API_BASE}/channels/${channel_id}`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ scheduled_check: next })
-        });
-        if (res.ok) {
-            showToast(next ? '예약녹화가 켜졌습니다.' : '예약녹화가 꺼졌습니다.', 'success');
-            fetchChannels();
-        } else {
-            showToast('예약 설정 변경 실패', 'error');
-        }
-    } catch (e) {
-        showToast('서버 접속 에러: ' + e.message, 'error');
-    }
-}
 
 export async function updateChannelResolution(channel_id, resolution) {
     try {
@@ -426,7 +433,8 @@ let _editingScheduleChannelId = null;
 
 export function openScheduleEdit(channel) {
     _editingScheduleChannelId = channel.id;
-    document.getElementById('modal_sched_enabled').checked = !!channel.scheduled_check;
+    document.getElementById('modal_sched_enabled').value =
+        channel.is_active === false ? 'off' : channel.scheduled_check ? 'scheduled' : 'auto';
     document.getElementById('modal_sched_interval').value = channel.check_interval_minutes || 10;
     document.getElementById('modal_sched_duration').value = channel.duration_seconds || 0;
     openModal('scheduleModal');
@@ -434,7 +442,7 @@ export function openScheduleEdit(channel) {
 
 export async function saveScheduleEdit() {
     if (!_editingScheduleChannelId) return;
-    const enabled = document.getElementById('modal_sched_enabled').checked;
+    const mode = document.getElementById('modal_sched_enabled').value;
     const interval = parseInt(document.getElementById('modal_sched_interval').value, 10);
     const rawDuration = parseInt(document.getElementById('modal_sched_duration').value, 10) || 0;
 
@@ -450,7 +458,8 @@ export async function saveScheduleEdit() {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                scheduled_check: enabled,
+                is_active: mode !== 'off',
+                scheduled_check: mode === 'scheduled',
                 check_interval_minutes: interval,
                 duration_seconds: rawDuration > 0 ? rawDuration : null
             })
@@ -458,7 +467,7 @@ export async function saveScheduleEdit() {
         if (res.ok) {
             closeModal('scheduleModal');
             _editingScheduleChannelId = null;
-            showToast('예약 설정이 저장되었습니다.', 'success');
+            showToast(mode === 'off' ? '자동 녹화를 껐습니다. 진행 중인 녹화는 유지됩니다.' : '자동 녹화 설정을 저장했습니다.', 'success');
             fetchChannels();
         } else {
             showToast('예약 설정 저장 실패 (범위를 확인하세요)', 'error');
@@ -472,7 +481,8 @@ export async function startChannel(channel_id) {
     try {
         const res = await apiFetch(`${CONFIG.API_BASE}/channel/${channel_id}/start`, { method: 'POST' });
         if (res.ok) {
-            showToast('녹화 시작 요청 성공!', 'success');
+            const data = await res.json();
+            showToast(data.code === 'already_recording' ? '이미 녹화 중입니다.' : '녹화 시작을 요청했습니다.', 'success');
             fetchChannels();
             fetchActiveJobs();
         } else {
@@ -492,13 +502,13 @@ export async function stopChannel(channel_id) {
     try {
         const res = await apiFetch(`${CONFIG.API_BASE}/channel/${channel_id}/stop`, { method: 'POST' });
         if (res.ok) {
-            // 응답 status에 따라 토스트 분기 (P2): success=직접 종료,
-            // stop_requested=워커 마감 대기(비동기), 그 외=정지 실패 상세.
             const data = await res.json().catch(() => ({}));
-            if (data.status === 'success') {
+            if (data.code === 'already_stopped') {
+                showToast('이미 종료된 녹화입니다.', 'info');
+            } else if (data.status === 'success') {
                 showToast('녹화 중단 완료!', 'success');
             } else if (data.status === 'stop_requested') {
-                showToast('정지 요청 전송 — 워커에서 마감 후 자동 변환·병합됩니다', 'success');
+                showToast(data.detail || '정지를 요청했습니다.', 'info');
             } else {
                 showToast(data.detail || '정지 실패', 'error');
             }
@@ -516,7 +526,7 @@ export async function stopChannel(channel_id) {
 // 환경 설정(5탭 모달) 및 쿠키 관련 함수 모음
 // =====================================================================
 
-const PLATFORM_LABELS = { chzzk: '치지직', twitch: '트위치', soop: '숲', youtube: '유튜브', tiktok: '틱톡', kick: '킥' };
+const PLATFORM_LABELS = { chzzk: '치지직', twitch: '트위치', youtube: '유튜브', tiktok: '틱톡', kick: '킥' };
 
 // 열림 시점에 GET /log-level 로 확인한 값 — 저장 시 변경된 경우에만 POST 하기 위한 기준
 let _loadedLogLevel = null;
@@ -988,7 +998,7 @@ export async function fetchSummary() {
     // 등록 채널
     if (channels.status === 'fulfilled' && Array.isArray(channels.value?.data)) {
         const list = channels.value.data;
-        const scheduled = list.filter(ch => ch.scheduled_check).length;
+        const scheduled = list.filter(ch => ch.is_active !== false && ch.scheduled_check).length;
         _setText('stat-channels-value', String(list.length));
         _setText('stat-channels-sub', scheduled > 0 ? `예약 감시 ${scheduled}개` : '예약 감시 없음');
     } else {
