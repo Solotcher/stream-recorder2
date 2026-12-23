@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -117,15 +118,130 @@ def protect(root, path, state="pending"):
             return False
 
 
-def _inspect(path):
+def _duration_us(streams):
+    """단일 스트림에서 신뢰할 수 있는 길이만 마이크로초로 반환한다."""
+    if len(streams) != 1:
+        return None
+    try:
+        length = int(float(streams[0].get("duration")) * 1_000_000)
+        return length if length > 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _track_percent(out_time_us, duration_us):
+    if not duration_us or not 0 < out_time_us <= duration_us:
+        return None
+    return min(99.0, round(out_time_us / duration_us * 100, 1)) or None
+
+
+def _progress_sink(track, count, duration, callback):
+    """시간축이 역행하거나 길이를 초과하면 해당 트랙은 단계만 표시한다."""
+    last = 0
+
+    def emit(value):
+        nonlocal last, duration, callback
+        if not callback:
+            return
+        if value < last or (duration and value > duration):
+            duration = None
+        last = value
+        percent = _track_percent(value, duration)
+        try:
+            callback(
+                dict(
+                    track=track,
+                    track_index=1 if track == "video" else 2,
+                    track_count=count,
+                    sampled_at=time.time(),
+                    progress_known=percent is not None,
+                    percent=percent or 0.0,
+                    processed_seconds=max(0, value) / 1e6,
+                    duration_seconds=duration / 1e6 if duration else None,
+                )
+            )
+        except Exception:
+            callback = None
+            logger.warning("진행 정보 전달 중단, 검사는 계속합니다")
+
+    return emit
+
+
+def _read_progress(stream, emit):
+    """표시 여부와 무관하게 판정용 양수 시간과 마지막 손상 위치를 보존한다."""
+    decoded, position = False, None
+    for line in stream:
+        if match := re.match(rb"out_time_us=(-?\d{1,20})\s*$", line):
+            value = int(match[1])
+            decoded |= value > 0
+            emit(value)
+        elif match := re.match(rb"out_time=(\d+:\d\d:\d\d)", line):
+            position = match[1].decode()
+    return decoded, position
+
+
+def _read_errors(stream):
+    """파이프 경계에 걸친 오류도 인식하되 전체 오류 로그는 보관하지 않는다."""
+    tail, failed, damaged = b"", False, False
+    while block := stream.read(8192):
+        text = tail + block.lower()
+        failed |= bool(block.strip())
+        damaged |= bool(
+            re.search(
+                rb"corrupt|invalid data|error while decoding|error submitting packet|decode_slice_header",
+                text,
+            )
+        )
+        tail = text[-32:]
+    return failed, damaged
+
+
+def _decode_track(cmd, timeout, track, count, duration, on_progress):
+    """두 파이프를 병렬로 비워 출력이 멎어도 검사 시간 제한을 유지한다."""
+    emit = _progress_sink(track, count, duration, on_progress)
+    with (
+        subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc,
+        ThreadPoolExecutor(max_workers=2) as readers,
+    ):
+        try:
+            emit(0)
+            stdout = readers.submit(_read_progress, proc.stdout, emit)
+            stderr = readers.submit(_read_errors, proc.stderr)
+            code = proc.wait(timeout=timeout)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        decoded, position = stdout.result()
+        failed, damaged = stderr.result()
+    if damaged:
+        return {"state": "damaged", "track": track, "position": position}
+    if code or failed:
+        return FAILED.copy()
+    if not decoded:
+        return {"state": "damaged", "track": track}
+    return None
+
+
+def _inspect(path, *, on_progress=None):
     probe = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", path],
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,duration",
+            "-of",
+            "json",
+            path,
+        ],
         capture_output=True,
         timeout=30,
     )
     if probe.returncode:
         return {"state": "damaged" if b"Invalid data" in probe.stderr else "failed"}
-    kinds = {s["codec_type"] for s in json.loads(probe.stdout)["streams"]}
+    streams = json.loads(probe.stdout)["streams"]
+    kinds = {s["codec_type"] for s in streams}
     if "video" not in kinds:
         return {"state": "damaged", "track": "video"}
     for track in ("video", "audio"):
@@ -152,28 +268,23 @@ def _inspect(path):
             "null",
             "-",
         ]
-        result = subprocess.run(
-            cmd, capture_output=True, timeout=max(600, path.stat().st_size // 100000)
+        duration = _duration_us([s for s in streams if s["codec_type"] == track])
+        error = _decode_track(
+            cmd,
+            max(600, path.stat().st_size // 100000),
+            track,
+            2 if "audio" in kinds else 1,
+            duration,
+            on_progress,
         )
-        if result.returncode or result.stderr.strip():
-            return _diagnose(result, track)
-        if not any(int(n) > 0 for n in re.findall(rb"(?m)^out_time_us=(\d+)", result.stdout)):
-            return {"state": "damaged", "track": track}
+        if error:
+            return error
     return {"state": "ok", "audio": "audio" in kinds}
 
 
-def _diagnose(result, track):
-    err = result.stderr.lower()
-    if not re.search(
-        rb"corrupt|invalid data|error while decoding|error submitting packet|decode_slice_header",
-        err,
-    ):
-        return FAILED.copy()
-    times = re.findall(rb"out_time=(\d+:\d\d:\d\d)", result.stdout)
-    return {"state": "damaged", "track": track, "position": times[-1].decode() if times else None}
-
-
-def _verify_locked(root, path, require_audio=False, on_phase=None, phase="checking_source"):
+def _verify_locked(
+    root, path, require_audio=False, on_phase=None, phase="checking_source", on_progress=None
+):
     path = Path(path)
     old = _read(root, path)
     if old.get("phase") in ("recording", "partial"):
@@ -189,7 +300,7 @@ def _verify_locked(root, path, require_audio=False, on_phase=None, phase="checki
             with _lock(_record(root, path)[0].parent / "decoder.lock", wait=True):
                 if on_phase:
                     on_phase(phase)
-                result = _inspect(path)
+                result = _inspect(path, on_progress=on_progress) if on_progress else _inspect(path)
         except ERRORS as exc:
             result = {"state": "failed", "reason": type(exc).__name__}
         if _identity(path) != identity:
@@ -208,12 +319,12 @@ def _verify_locked(root, path, require_audio=False, on_phase=None, phase="checki
     return result
 
 
-def verify(root, path, require_audio=False, *, on_phase=None):
+def verify(root, path, require_audio=False, *, on_phase=None, on_progress=None):
     """전체 디코딩 판정을 기록한다. 이것만으로 삭제를 허용하지 않는다."""
     with claim(root, path) as held:
         if held:
             try:
-                return _verify_locked(root, path, require_audio, on_phase)
+                return _verify_locked(root, path, require_audio, on_phase, on_progress=on_progress)
             except ERRORS as exc:
                 logger.warning("녹화 검사 불가: %s", type(exc).__name__)
     return FAILED.copy()
@@ -321,7 +432,9 @@ def finish_generated(root, sources, target, **kwargs):
     return False
 
 
-def finish(root, sources, target, *, retain=False, require_audio=False, on_phase=None):
+def finish(
+    root, sources, target, *, retain=False, require_audio=False, on_phase=None, on_progress=None
+):
     """모든 입력과 결과가 동일한 상태로 검사를 통과해야 해제한다."""
     paths = list(dict.fromkeys(Path(p) for p in [*sources, target]))
     target = Path(target)
@@ -337,7 +450,11 @@ def finish(root, sources, target, *, retain=False, require_audio=False, on_phase
                     and old.get("identity") != _identity(p)
                 ):
                     return False
-            results = [_verify_locked(root, p, on_phase=on_phase) for p in paths if p != target]
+            results = [
+                _verify_locked(root, p, on_phase=on_phase, on_progress=on_progress)
+                for p in paths
+                if p != target
+            ]
             results.append(
                 _verify_locked(
                     root,
@@ -345,6 +462,7 @@ def finish(root, sources, target, *, retain=False, require_audio=False, on_phase
                     require_audio or any(r.get("audio") for r in results),
                     on_phase,
                     "checking_output",
+                    on_progress,
                 )
             )
             if any(r["state"] != "ok" for r in results) or not all(

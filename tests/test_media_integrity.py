@@ -8,6 +8,68 @@ import pytest
 from scripts import media_integrity as mi
 
 
+def test_track_percent():
+    assert mi._track_percent(38500000, 100000000) == 38.5
+    assert mi._track_percent(100, 100) == 99.0
+    for value, duration in [(0, None), (-1, 5), (10, 0), (1, 100000), (12, 10)]:
+        assert mi._track_percent(value, duration) is None
+    for duration in ["N/A", "nan", "inf", "-1", None, "0"]:
+        assert mi._duration_us([{"duration": duration}]) is None
+    assert mi._duration_us([{"duration": "1.5"}]) == 1500000
+    assert mi._duration_us([{"duration": "1"}, {"duration": "1"}]) is None
+
+
+def test_progress_before_exit(tmp_path):
+    marker = tmp_path / "received"
+    samples = []
+
+    def receive(sample):
+        samples.append(sample)
+        if sample.get("percent") == 38.5:
+            marker.touch()
+
+    code = """
+import sys, time, pathlib
+print('out_time_us=38500000', flush=True)
+for _ in range(100):
+    if pathlib.Path(sys.argv[1]).exists():
+        break
+    time.sleep(.01)
+else:
+    sys.exit(2)
+print('out_time_us=100')
+print('out_time_us=40000000')
+"""
+    cmd = [sys.executable, "-c", code, str(marker)]
+    assert mi._decode_track(cmd, 5, "video", 2, 100000000, receive) is None
+    assert samples[0]["progress_known"] is False
+    assert not samples[-1]["progress_known"]
+    assert samples[-1]["track_index"] == 1
+
+
+def test_progress_timeout():
+    with pytest.raises(subprocess.TimeoutExpired):
+        mi._decode_track(
+            [sys.executable, "-c", "import time;time.sleep(10)"], 0.2, "video", 1, None, None
+        )
+
+
+def test_progress_diagnostic_and_callback_failure():
+    def broken(sample):
+        raise ValueError("display")
+
+    cmd = [sys.executable, "-c", "print('out_time_us=123456')"]
+    assert mi._decode_track(cmd, 5, "video", 1, None, broken) is None
+    cmd[-1] = "print('progress=end')"
+    assert mi._decode_track(cmd, 5, "video", 1, None, None)["state"] == "damaged"
+    cmd[-1] = "import sys;sys.stderr.write('x'*200000+'corrupt');print('out_time=00:01:23.42')"
+    assert mi._decode_track(cmd, 5, "audio", 2, None, None) == {
+        "state": "damaged",
+        "track": "audio",
+        "position": "00:01:23",
+    }
+
+
 @pytest.fixture
 def clip(tmp_path):
     path = tmp_path / "clip.ts"
