@@ -12,7 +12,7 @@ celery[redis]==5.6.3
 redis==6.4.0
 streamlink==8.2.1
 yt-dlp==2026.10.21
-watchdog==6.0.0
+watchdog==7.1.1
 prometheus-client==0.25.0
 websockets==16.0
 curl-cffi==0.17.0
