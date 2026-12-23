@@ -77,6 +77,13 @@ class TestRemuxStatusApi:
                     "percent": 33.5,
                     "phase": "remuxing",
                     "progress_known": True,
+                    "sampled_at": 123,
+                    "track": "video",
+                    "track_index": 1,
+                    "track_count": 2,
+                    "processed_seconds": 33.5,
+                    "duration_seconds": 100,
+                    "output": "private.tmp.mp4",
                 }
             ]
         )
@@ -93,6 +100,10 @@ class TestRemuxStatusApi:
         assert jobs[0]["percent"] == 33.5
         assert jobs[0]["phase"] == "remuxing"
         assert jobs[0]["progress_known"] is True
+        assert jobs[0]["track"] == "video" and jobs[0]["sampled_at"] == 123
+        assert jobs[0]["processed_seconds"] == 33.5 and jobs[0]["duration_seconds"] == 100
+        assert jobs[0]["track_index"] == 1 and jobs[0]["track_count"] == 2
+        assert "output" not in jobs[0]
 
     def test_status_tolerates_malformed_remuxer_status(self, client):
         """remuxer:status가 malformed/비배열이어도 200 + jobs는 유지된다."""

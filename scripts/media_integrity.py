@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -17,6 +18,15 @@ from uuid import uuid4
 logger = logging.getLogger("integrity")
 FAILED = {"state": "failed"}
 ERRORS = (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError)
+PROGRESS_INTERVAL = 3
+PROGRESS_FIELDS = (
+    "track",
+    "track_index",
+    "track_count",
+    "processed_seconds",
+    "duration_seconds",
+    "sampled_at",
+)
 
 
 def _record(root, path):
@@ -135,15 +145,59 @@ def _track_percent(out_time_us, duration_us):
     return min(99.0, round(out_time_us / duration_us * 100, 1)) or None
 
 
+@contextmanager
+def _sample_publisher(publish):
+    """검사 한 번에 표본 하나만 보관하고, 단계 변경 전 발행을 종료한다."""
+    if not publish:
+        yield None
+        return
+    wake = threading.Event()
+    latest = None
+    closed = False
+
+    def push(sample):
+        nonlocal latest
+        if latest is None:
+            writer.start()
+        changed = latest is None or latest["track"] != sample["track"]
+        latest = sample
+        if changed:
+            wake.set()
+
+    def run():
+        sent = None
+        while True:
+            wake.wait(PROGRESS_INTERVAL)
+            wake.clear()
+            if closed:
+                return
+            sample = latest
+            if sample is not sent:
+                try:
+                    publish(sample)
+                except Exception:
+                    logger.warning("검사 진행 정보 발행 실패")
+                sent = sample
+
+    writer = threading.Thread(target=run, daemon=True)
+    try:
+        yield push
+    finally:
+        closed = True
+        wake.set()
+        if writer.ident is not None:
+            writer.join()
+
+
 def _progress_sink(track, count, duration, callback):
     """시간축이 역행하거나 길이를 초과하면 해당 트랙은 단계만 표시한다."""
-    last = 0
+    last = None
 
     def emit(value):
         nonlocal last, duration, callback
-        if not callback:
+        if not callback or value == last:
             return
-        if value < last or (duration and value > duration):
+        if (last is not None and value < last) or (duration and value > duration):
             duration = None
         last = value
         percent = _track_percent(value, duration)
@@ -297,10 +351,13 @@ def _verify_locked(
         try:
             if on_phase:
                 on_phase("waiting_check")
-            with _lock(_record(root, path)[0].parent / "decoder.lock", wait=True):
+            with (
+                _sample_publisher(on_progress) as push,
+                _lock(_record(root, path)[0].parent / "decoder.lock", wait=True),
+            ):
                 if on_phase:
                     on_phase(phase)
-                result = _inspect(path, on_progress=on_progress) if on_progress else _inspect(path)
+                result = _inspect(path, on_progress=push) if push else _inspect(path)
         except ERRORS as exc:
             result = {"state": "failed", "reason": type(exc).__name__}
         if _identity(path) != identity:

@@ -234,6 +234,24 @@ def test_status_publish_shape_and_ttl(fake_redis):
     assert [e["file"] for e in entries] == ["/app/output/a.ts"]
 
 
+def test_track_switch(fake_redis):
+    worker = _make_worker(fake_redis)
+    path = "/app/output/demo.ts"
+    worker._set_status(path, "remuxing", phase="checking_source")
+    video = dict(track="video", percent=40.5, progress_known=True, sampled_at=123)
+    worker._report_progress(path, video)
+    assert json.loads(fake_redis.strings[STATUS_KEY][0])[0]["percent"] == 40.5
+    worker._report_progress(path, dict(track="audio", progress_known=False, percent=0))
+    job = json.loads(fake_redis.strings[STATUS_KEY][0])[0]
+    assert job["track"] == "audio" and not job["progress_known"]
+    worker._set_status(path, "remuxing", phase="finalizing")
+    worker._report_progress(path, video)
+    assert "track" not in json.loads(fake_redis.strings[STATUS_KEY][0])[0]
+    worker._remove_status(path)
+    worker._report_progress(path, video)
+    assert not json.loads(fake_redis.strings[STATUS_KEY][0])
+
+
 def test_status_empty_publishes_empty_array(fake_redis):
     """유휴 상태에서도 하트비트(빈 배열)를 발행해 TTL을 유지한다."""
     worker = _make_worker(fake_redis)
@@ -302,7 +320,7 @@ def _setup_remux_failure(tmp_path, worker, monkeypatch, *, timeout=False, partia
     mp4 = tmp_path / "a.mp4"
     monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
     monkeypatch.setattr(
-        "scripts.media_integrity._inspect", lambda p: {"state": "ok", "audio": True}
+        "scripts.media_integrity._inspect", lambda p, **kwargs: {"state": "ok", "audio": True}
     )
 
     if timeout:

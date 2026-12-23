@@ -181,6 +181,14 @@ class RemuxWorker:
             }
         self._publish_status()
 
+    def _report_progress(self, ts_path: str, sample: dict):
+        with self.lock:
+            entry = self._status.get(ts_path)
+            if not entry or entry["phase"] not in ("checking_source", "checking_output"):
+                return
+            entry["sample"] = sample
+        self._publish_status()
+
     def _remove_status(self, ts_path: str):
         """처리 종료(성공/실패/대상 아님) 시 상태에서 제거."""
         with self.lock:
@@ -203,6 +211,7 @@ class RemuxWorker:
                     "phase": entry["phase"],
                     "progress_known": entry["progress_known"],
                     "updated_at": time.time(),
+                    **entry.get("sample", {}),
                 }
                 for path, entry in self._status.items()
             ]
@@ -356,7 +365,15 @@ class RemuxWorker:
         def report_phase(phase):
             self._set_status(ts_path, "remuxing", phase=phase)
 
-        if integrity.verify(root, ts_path, on_phase=report_phase)["state"] != "ok":
+        def report_progress(sample):
+            self._report_progress(ts_path, sample)
+
+        if (
+            integrity.verify(root, ts_path, on_phase=report_phase, on_progress=report_progress)[
+                "state"
+            ]
+            != "ok"
+        ):
             detail = integrity.describe(root, ts_path)
             self._record_failure(ts_path, detail)
             return False
@@ -408,7 +425,7 @@ class RemuxWorker:
                     os.link(mp4_path, final)
                     self._remove_partial(mp4_path)
                     if not integrity.finish_generated(
-                        root, [ts_path], final, on_phase=report_phase
+                        root, [ts_path], final, on_phase=report_phase, on_progress=report_progress
                     ):
                         self._record_failure(ts_path, integrity.describe(root, ts_path, final))
                         return False

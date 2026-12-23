@@ -16,6 +16,7 @@ from fastapi import APIRouter, HTTPException
 
 from app.api.schemas import RemuxRetryRequest
 from app.core.logger import logger
+from scripts.media_integrity import PROGRESS_FIELDS
 
 router = APIRouter()
 
@@ -87,6 +88,7 @@ async def _scan_remuxer_status() -> list[dict] | None:
                 "updated_at": entry.get("updated_at"),
                 "phase": entry.get("phase"),
                 "progress_known": entry.get("progress_known"),
+                **{key: entry[key] for key in PROGRESS_FIELDS if key in entry},
             }
             for entry in entries
             if isinstance(entry, dict) and entry.get("file")

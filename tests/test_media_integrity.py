@@ -19,6 +19,23 @@ def test_track_percent():
     assert mi._duration_us([{"duration": "1"}, {"duration": "1"}]) is None
 
 
+def test_progress_publisher_limits_writes_and_resets_on_track_change():
+    received, first, audio = [], Event(), Event()
+
+    def publish(sample):
+        received.append(sample)
+        (first if sample["track"] == "video" else audio).set()
+
+    with mi._sample_publisher(publish) as push:
+        push({"track": "video", "percent": 1})
+        assert first.wait(2)
+        for n in range(2, 100):
+            push({"track": "video", "percent": n})
+        push({"track": "audio", "percent": 0})
+        assert audio.wait(2)
+    assert [s["percent"] for s in received] == [1, 0]
+
+
 def test_progress_before_exit(tmp_path):
     marker = tmp_path / "received"
     samples = []

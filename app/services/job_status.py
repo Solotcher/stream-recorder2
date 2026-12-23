@@ -32,7 +32,9 @@ def _get_sync_redis():
 
     from app.core.config import settings
 
-    return sync_redis.from_url(settings.REDIS_URL, decode_responses=True)
+    return sync_redis.from_url(
+        settings.REDIS_URL, decode_responses=True, socket_connect_timeout=2, socket_timeout=2
+    )
 
 
 def report_job(
@@ -43,6 +45,7 @@ def report_job(
     detail: str = "",
     *,
     phase: str | None = None,
+    sample: dict | None = None,
 ) -> None:
     """변환/병합 작업 상태를 Redis에 기록한다 (동기).
 
@@ -59,6 +62,11 @@ def report_job(
     }
     if phase:
         payload.update(phase=phase, progress_known=False)
+    if sample and kind == "integrity" and state == "running":
+        from scripts.media_integrity import PROGRESS_FIELDS
+
+        payload.update({k: sample[k] for k in PROGRESS_FIELDS if k in sample})
+        payload.update(percent=sample["percent"], progress_known=sample["progress_known"])
     ttl = RUNNING_TTL_SECONDS if state == "running" else TERMINAL_TTL_SECONDS
     try:
         client = _get_sync_redis()

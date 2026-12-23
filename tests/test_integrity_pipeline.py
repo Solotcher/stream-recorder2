@@ -13,7 +13,9 @@ def source(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
     path = tmp_path / "stream.ts"
     path.write_bytes(b"x" * 8192)
-    monkeypatch.setattr(mi, "_inspect", lambda path: {"state": "damaged", "track": "video"})
+    monkeypatch.setattr(
+        mi, "_inspect", lambda path, **kwargs: {"state": "damaged", "track": "video"}
+    )
     return path
 
 
@@ -99,7 +101,7 @@ def test_failed_conversion_keeps_bytes_and_frees_target(source, monkeypatch, ext
 
     part = source if extension == "ts" else source.rename(source.with_suffix(".webm"))
     target = part.with_suffix(".mp4")
-    monkeypatch.setattr(mi, "_inspect", lambda p: {"state": "ok", "audio": p == part})
+    monkeypatch.setattr(mi, "_inspect", lambda p, **kwargs: {"state": "ok", "audio": p == part})
     if extension == "webm":
 
         def convert(src, dst):
