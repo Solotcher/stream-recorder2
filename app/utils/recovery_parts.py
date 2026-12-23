@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import re
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -73,8 +74,17 @@ def _bounds(stream, packets):
 _INVALID = (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError)
 
 
-def youtube_tracks_aligned(path):
-    """완성된 YouTube 파일의 영상·음성 시작과 끝이 250ms 이내인지 확인한다."""
+_CLOCK = re.compile(rb"Adjusted ts offset for Input #1 by (-?\d{1,10}) us to sync with Input #0\.")
+
+
+def youtube_clock_evidence(stderr):
+    """단일 입력 쌍의 FFmpeg 보정 기록만 전달한다."""
+    matches = list(_CLOCK.finditer(stderr))
+    return matches[0].group() if len(matches) == 1 else b""
+
+
+def youtube_tracks_aligned(path, stderr=b""):
+    """시작은 실제 보정량과 비교하고 끝은 기존 250ms 제한을 유지한다."""
     try:
         streams = _probe(path, "-show_entries", "stream=codec_type,start_time,duration")["streams"]
         edges = {}
@@ -87,7 +97,16 @@ def youtube_tracks_aligned(path):
             if kind in edges or not math.isfinite(start + duration) or duration <= 0:
                 return False
             edges[kind] = (start, start + duration)
-        return all(abs(v - a) <= 0.25 for v, a in zip(edges["video"], edges["audio"], strict=True))
+        video, audio = edges["video"], edges["audio"]
+        if abs(audio[1] - video[1]) > 0.25:
+            return False
+        delta = audio[0] - video[0]
+        clock = _CLOCK.fullmatch(youtube_clock_evidence(stderr))
+        if not clock:
+            return abs(delta) <= 0.25
+        expected = int(clock[1]) / 1_000_000
+        # 한 세그먼트 수준을 넘는 공백은 보정 기록이 있어도 보호한다.
+        return abs(expected) <= 2.05 and abs(delta - expected) <= 0.05
     except _INVALID:
         return False
 

@@ -51,12 +51,10 @@
                     <select id="manual_platform" aria-label="플랫폼 선택" style="width: 150px;">
                         <option value="auto">자동 탐지</option>
                         <option value="chzzk">치지직</option>
-                        <option value="soop">숲(SOOP)</option>
                         <option value="twitch">트위치</option>
                         <option value="youtube">유튜브</option>
                         <option value="tiktok">틱톡</option>
                         <option value="kick">킥 (Kick)</option>
-                        <option value="instagram">인스타그램 (Instagram)</option>
                     </select>
                     <select id="manual_resolution" aria-label="녹화 화질" style="width: 130px;">
                         <option value="best">최고 화질</option>
@@ -67,9 +65,6 @@
                         <option value="480p">480P</option>
                         <option value="worst">최저 화질</option>
                     </select>
-                    <input type="password" id="manual_stream_password" name="stream_password"
-                        aria-label="비밀번호 방 입장 비밀번호 (선택)" placeholder="비밀번호 방인 경우 입력 (선택)" autocomplete="new-password"
-                        style="flex: 1; min-width: 200px;">
                     <button id="btn_manual_record" class="btn btn-primary">시작</button>
                 </div>
             </section>
@@ -215,12 +210,10 @@
                 <select id="modal_platform">
                     <option value="auto">자동 탐지 (Auto)</option>
                     <option value="chzzk">치지직 (Chzzk)</option>
-                    <option value="soop">숲 (SOOP)</option>
                     <option value="twitch">트위치 (Twitch)</option>
                     <option value="youtube">유튜브 (YouTube)</option>
                     <option value="tiktok">틱톡 (TikTok)</option>
                     <option value="kick">킥 (Kick)</option>
-                    <option value="instagram">인스타그램 (Instagram)</option>
                 </select>
             </div>
             <div class="input-group">
@@ -244,10 +237,12 @@
                 </select>
             </div>
             <div class="input-group">
-                <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
-                    <input type="checkbox" id="modal_scheduled_check" style="width: auto;">
-                    예약녹화 사용 (주기적으로 라이브를 체크해 자동 녹화)
-                </label>
+                <label for="modal_scheduled_check">자동 녹화 방식</label>
+                <select id="modal_scheduled_check">
+                    <option value="auto">자동 감지 — 방송 시작 시 녹화</option>
+                    <option value="scheduled">주기 검사 — 지정한 간격으로 확인</option>
+                    <option value="off">끔 — 수동 녹화만</option>
+                </select>
             </div>
             <div class="input-group">
                 <label for="modal_check_interval">체크 주기 (분) · 녹화 자동 종료 (초, 0 = 무제한)</label>
@@ -268,10 +263,12 @@
         <div class="modal-content">
             <h3 id="sched-modal-title">예약 설정</h3>
             <div class="input-group">
-                <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
-                    <input type="checkbox" id="modal_sched_enabled" style="width: auto;">
-                    예약녹화 사용 (주기적으로 라이브를 체크해 자동 녹화)
-                </label>
+                <label for="modal_sched_enabled">자동 녹화 방식</label>
+                <select id="modal_sched_enabled">
+                    <option value="auto">자동 감지 — 방송 시작 시 녹화</option>
+                    <option value="scheduled">주기 검사 — 지정한 간격으로 확인</option>
+                    <option value="off">끔 — 수동 녹화만</option>
+                </select>
             </div>
             <div class="input-group">
                 <label for="modal_sched_interval">체크 주기 (분, 1~1440)</label>
@@ -365,7 +362,6 @@
 <select id="cookie_platform">
     <option value="chzzk">치지직</option>
     <option value="twitch">트위치</option>
-    <option value="soop">숲</option>
     <option value="youtube">유튜브</option>
     <option value="tiktok">틱톡</option>
     <option value="kick">킥</option>

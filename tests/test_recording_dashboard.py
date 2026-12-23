@@ -6,43 +6,6 @@ import pytest
 from app.services import recording_dashboard as dash
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["startup", "overlap", "current"])
-async def test_soop_dashboard_session_isolation(
-    history, tmp_path, valid_media, monkeypatch, scenario
-):
-    from unittest.mock import AsyncMock
-
-    from app.services import recorder
-
-    manager = recorder.RecorderManager("test")
-    manager.is_recording = scenario != "startup"
-    manager.session_recording_id = "live" if manager.is_recording else None
-    if scenario == "overlap":
-        manager.dashboard_parts = [history.output_path]
-        history.output_path.write_bytes(b"live")
-        assert dash.integrity.protect(tmp_path, history.output_path)
-    old = tmp_path / "previous_part1.mp4"
-    old.write_bytes(b"previous")
-    assert dash.integrity.finish(tmp_path, [], old)
-    monkeypatch.setattr(recorder, "should_auto_merge", lambda _: False)
-    monkeypatch.setattr(recorder, "send_telegram_message", AsyncMock())
-    monkeypatch.setattr(recorder, "_discard_done_record", lambda *_: None)
-    monkeypatch.setattr(recorder.soop_failure_gate, "reset", lambda _: None)
-    await manager._handle_soop_parts(
-        "test",
-        "test",
-        [str(old.with_suffix(".webm"))],
-        recording_id="live" if scenario == "current" else "previous",
-    )
-    manager.session_recording_id = "live"
-    dash.remember(manager, "test")
-    assert (
-        dash.recent()[0]["state"]
-        == {"startup": "unknown", "overlap": "pending", "current": "ok"}[scenario]
-    )
-
-
 def test_rate_reset(tmp_path):
     path = tmp_path / "a.ts"
     path.write_bytes(b"a")

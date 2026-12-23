@@ -7,8 +7,8 @@ from time import monotonic as _monotonic
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
-from app.core.config import settings
 from app.core.logger import logger
+from app.db.session import DB_PATH
 from app.services.monitor_service import check_system_health, get_metrics, utc_timestamp
 from app.utils.event_bus import ws_manager
 
@@ -108,9 +108,11 @@ def _add_websocket_status(health: dict) -> None:
 
 
 def _add_database_status(health: dict) -> None:
+    # 실제 DB 세션 모듈(app/db/session.py)의 경로를 재사용한다 —
+    # STREAMREC_DB_DIR 격리 시에도 health가 같은 DB를 가리키도록 한다.
     import os
 
-    db_path = f"{settings.DATA_DIR}/stream_record.db"
+    db_path = DB_PATH
     db_ok = os.path.exists(db_path)
     health["components"]["database"] = {
         "status": "ok" if db_ok else "error",

@@ -1,6 +1,6 @@
 """앱 내부 변환/병합 작업 상태 보고 (Task 8).
 
-webm_converter(SOOP WebM 트랜스코딩)와 merger.process_remuxing(.ts→.mp4)의
+merger.process_remuxing(.ts→.mp4) 등 변환/병합 작업의
 진행 상태를 Redis에 기록해, 대시보드가 GET /api/remux/status로 폴링하게 한다.
 
 Redis 구조:

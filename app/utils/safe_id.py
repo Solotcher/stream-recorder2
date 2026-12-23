@@ -17,45 +17,10 @@ _SAFE_CHANNEL_ID = re.compile(r"^[A-Za-z0-9_\-\.]{1,64}$")
 _PLATFORM_PLACEHOLDERS = {
     "chzzk": {"regex": _SAFE_CHANNEL_ID, "prefix_strip": None},
     "twitch": {"regex": _SAFE_CHANNEL_ID, "prefix_strip": None},
-    "soop": {"regex": re.compile(r"^[A-Za-z0-9_\-\./:?=&%@]{1,256}$"), "prefix_strip": None},
     "youtube": {"regex": _SAFE_CHANNEL_ID, "prefix_strip": "@"},
     "tiktok": {"regex": _SAFE_CHANNEL_ID, "prefix_strip": "@"},
     "kick": {"regex": _SAFE_CHANNEL_ID, "prefix_strip": None},
-    "instagram": {"regex": _SAFE_CHANNEL_ID, "prefix_strip": "@"},
 }
-
-
-# 플랫폼별 clean_id (path segment) 검증용 strict regex
-_STRICT_SEGMENT = re.compile(r"^[A-Za-z0-9_\-\.]{1,64}$")
-
-
-def validate_clean_id(platform: str, clean_id: str) -> str:
-    """
-    URL parse 후 추출된 clean_id를 strict 정규식으로 검증한다.
-    soop.py 같이 URL을 입력받은 뒤 parser로 ID를 추출하는 플랫폼용.
-
-    Args:
-        platform: 플랫폼 이름
-        clean_id: 파싱 후 추출된 단일 channel ID (path segment 형태)
-
-    Returns:
-        검증 후 정제된 clean_id
-
-    Raises:
-        ValueError: 검증 실패
-    """
-    if not clean_id or not isinstance(clean_id, str):
-        raise ValueError("clean_id must be non-empty string")
-    stripped = clean_id.strip()
-    if not stripped:
-        raise ValueError("clean_id is empty after strip")
-    if ".." in stripped:
-        raise ValueError(f"Path traversal in clean_id: {stripped!r}")
-    if not _STRICT_SEGMENT.match(stripped):
-        raise ValueError(
-            f"clean_id contains forbidden characters for {platform}: {stripped[:50]!r}"
-        )
-    return stripped
 
 
 def validate_channel_id(platform: str, raw: str) -> str:
@@ -93,7 +58,7 @@ def _validate_against_rules(cleaned: str, platform: str, rule: dict, raw: str) -
         raise ValueError(f"Empty channel_id after sanitization for platform {platform}")
     if len(cleaned) > _MAX_LENGTH:
         raise ValueError(f"channel_id too long for {platform}: {len(cleaned)} > {_MAX_LENGTH}")
-    if not rule["regex"].match(cleaned):
+    if ".." in cleaned or cleaned == "." or not rule["regex"].match(cleaned):
         raise ValueError(f"channel_id contains forbidden characters for {platform}: {raw[:50]!r}")
 
 
@@ -109,6 +74,22 @@ def is_valid_channel_id(platform: str, raw: str) -> bool:
 def get_all_supported_platforms() -> list:
     """지원하는 플랫폼 목록 반환 (config 검증 등에 사용)."""
     return list(_PLATFORM_PLACEHOLDERS.keys())
+
+
+def external_channel_id(platform: str, key: str) -> str:
+    """저장 키의 플랫폼을 확인하고 추출기에 전달할 ID만 반환한다."""
+    raw = key.removeprefix(f"{platform}:")
+    return validate_channel_id(platform, raw)
+
+
+def validate_channel_key(key: str) -> str:
+    """기존 단일 ID와 새 플랫폼별 키를 구분해서 검사한다."""
+    platform, separator, raw = key.partition(":")
+    if not separator:
+        return sanitize_basic(key)
+    if validate_channel_id(platform, raw) != raw:
+        raise ValueError("잘못된 채널 키입니다.")
+    return key
 
 
 def sanitize_basic(raw: str, max_length: int = 64) -> str:

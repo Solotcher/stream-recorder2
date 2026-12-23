@@ -75,6 +75,20 @@ def test_audio_boundary(tmp_path, monkeypatch, start, expected):
     assert recovery.continuous_parts(paths) is expected
 
 
+def test_youtube_clock_proof_does_not_prove_continuity(tmp_path, monkeypatch):
+    streams = [
+        dict(codec_type="video", start_time=0, duration=4),
+        dict(codec_type="audio", start_time=0.992, duration=3.018594),
+    ]
+    proof = b"Adjusted ts offset for Input #1 by 993000 us to sync with Input #0."
+    meta = {"streams": streams, "format": {"start_time": 0, "duration": 4.010594}}
+    monkeypatch.setattr(recovery, "_probe", lambda *_: meta)
+    parts = [str(tmp_path / f"{i}.mp4") for i in range(2)]
+    for part in parts:
+        assert recovery.youtube_tracks_aligned(part, proof)
+    assert not recovery.continuous_parts(parts)
+
+
 def test_failed_merge_preserves_sources(tmp_path, monkeypatch):
     parts = [str(tmp_path / f"{i}.ts") for i in range(2)]
     for path in parts:

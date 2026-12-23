@@ -61,6 +61,16 @@ class TestEscapeHtml:
 
 class TestSendTelegramMessage:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("token,chat", [("", "123"), ("  ", "123"), ("test", "  ")])
+    async def test_blank_credentials_never_connect(self, token, chat, monkeypatch):
+        monkeypatch.setattr("app.utils.telegram_bot.settings.TELEGRAM_BOT_TOKEN", token)
+        monkeypatch.setattr("app.utils.telegram_bot.settings.TELEGRAM_CHAT_ID", chat)
+        monkeypatch.setattr("app.utils.telegram_bot.settings.DISCORD_WEBHOOK_URL", "")
+        with patch("app.utils.telegram_bot.aiohttp.ClientSession") as client:
+            assert await send_telegram_message("test") is False
+            client.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_returns_false_when_no_token(self):
         """토큰 미설정 시 False 반환"""
         with patch("app.utils.telegram_bot.settings") as mock_settings:

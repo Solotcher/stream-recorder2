@@ -42,12 +42,15 @@ class FakeRecorder:
     def __init__(self):
         self.is_recording = False
         self.mark_count = 0
+        self.session_owner = None
+        self._stop_requested = False
 
     def try_mark_recording(self) -> bool:
         if self.is_recording:
             return False
         self.is_recording = True
         self.mark_count += 1
+        self.session_owner = object()
         return True
 
     def release_recording_flag(self) -> None:
@@ -91,19 +94,6 @@ async def test_blocked_under_5gb_no_flag_no_session_no_spawn():
     assert recorder.mark_count == 0  # 플래그 선점 자체 없음 → 누수 원천 차단
     assert SessionManager._sessions == {}  # 세션 생성 없음
     spawn.assert_not_called()  # 녹화·워치독 기동 없음
-
-
-async def test_blocked_soop_dispatch_not_called():
-    recorder = FakeRecorder()
-    with (
-        _gate_patch(LOW_FREE_GB),
-        patch("app.services.scheduler._try_dispatch_soop", new=AsyncMock()) as dispatch,
-    ):
-        result = await trigger_recording(
-            "ch1", "soop", "스트리머", object(), recorder, {}, record_type="scheduled"
-        )
-    assert result is False
-    dispatch.assert_not_awaited()  # SOOP 워커 발행 전에 차단
 
 
 # ─── 저용량 경고 반복 억제 (기존 FailureStreakGate 패턴) ───────────────────

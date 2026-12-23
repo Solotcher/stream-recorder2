@@ -94,6 +94,22 @@ def _check_youtube_live_html(html: str, channel_id: str) -> bool:
     return False
 
 
+def _available_qualities(formats: list[dict]) -> list[str]:
+    """실제 영상이 있는 형식에서 해상도와 60fps 제공 여부를 추린다."""
+    choices = set()
+    for item in formats:
+        if not item.get("url") or item.get("has_drm") or item.get("vcodec") == "none":
+            continue
+        height = item.get("height")
+        if not isinstance(height, (int, float)) or height <= 0:
+            continue
+        choices.add(f"{height:g}p")
+        fps = item.get("fps")
+        if isinstance(fps, (int, float)) and fps >= 59:
+            choices.add(f"{height:g}p60")
+    return sorted(choices)
+
+
 class YouTubeExtractor(BaseExtractor):
     """
     유튜브 라이브 스트림 추출기.
@@ -110,9 +126,12 @@ class YouTubeExtractor(BaseExtractor):
         super().__init__(validated, cookies)
         # @핸들인지 채널 ID(UC로 시작)인지 판별하여 URL 결정
         self._is_handle = not validated.startswith("UC")
+        self.video_id: str | None = None
 
     def _get_live_url(self) -> str:
         """채널의 라이브 URL을 반환합니다."""
+        if self.video_id:
+            return f"https://www.youtube.com/watch?v={self.video_id}"
         if self._is_handle:
             return self.HANDLE_LIVE_URL.format(self.channel_id)
         return self.CHANNEL_LIVE_URL.format(self.channel_id)
@@ -146,6 +165,9 @@ class YouTubeExtractor(BaseExtractor):
 
         with self._cookie_file_context() as cookie_file:
             cmd = _build_ytdlp_cmd(url, cookie_file)
+            if self.video_id:
+                # 예약 방송은 아직 재생 형식이 없어도 상태를 확인해야 한다.
+                cmd.insert(1, "--ignore-no-formats-error")
             try:
                 rc, stdout_bytes, stderr_bytes = await _exec_ytdlp(cmd)
                 if rc == 0 and stdout_bytes:
@@ -200,7 +222,7 @@ class YouTubeExtractor(BaseExtractor):
         url = self._get_live_url()
         meta = await self._run_ytdlp_json(url)
 
-        if not meta:
+        if not meta or (self.video_id and meta.get("id") != self.video_id):
             return {"status": "CLOSE", "channel_name": self.channel_id}
 
         is_live = meta.get("is_live", False)
@@ -216,7 +238,15 @@ class YouTubeExtractor(BaseExtractor):
             "confirmed_end": meta.get("live_status") in ("was_live", "post_live"),
             "status": "OPEN" if is_live else "CLOSE",
             "thumbnail": meta.get("thumbnail", ""),
-            "stream_url": meta.get("webpage_url", url),
+            "stream_url": url if self.video_id else meta.get("webpage_url", url),
+            "channel_id": meta.get("channel_id"),
+            "availability": meta.get("availability"),
+            "live_status": meta.get("live_status"),
+            "available_qualities": _available_qualities(meta.get("formats") or [meta]),
+            "playable": any(
+                f.get("url") and f.get("vcodec") != "none" and not f.get("has_drm")
+                for f in meta.get("formats") or [meta]
+            ),
         }
 
     async def get_channel_info(self) -> dict[str, Any]:
@@ -247,7 +277,11 @@ class YouTubeExtractor(BaseExtractor):
             # 라이브 기본 TS 대신 정지 시에도 완료된 조각을 읽을 수 있는 MP4로 저장한다.
             "--no-hls-use-mpegts",
             "--downloader-args",
-            "ffmpeg_o:-bsf:a aac_adtstoasc -movflags +frag_keyframe+delay_moov+default_base_moof -flush_packets 1",
+            "ffmpeg_o:-bsf:a aac_adtstoasc -avoid_negative_ts make_non_negative "
+            "-movflags +frag_keyframe+delay_moov+default_base_moof -flush_packets 1",
+            # 분리 HLS의 공통 시계 유지. 각 입력을 따로 0초로 맞추면 음성이 앞당겨진다.
+            "--downloader-args",
+            "ffmpeg_i2:-isync 0",
             "--merge-output-format",
             "mp4",
         ]

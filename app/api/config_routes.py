@@ -18,8 +18,8 @@ from app.utils.cookie_manager import (
     parse_raw_cookie,
     update_platform_cookies,
     validate_chzzk_cookie,
-    validate_soop_cookie,
 )
+from app.utils.safe_id import get_all_supported_platforms
 
 router = APIRouter()
 
@@ -27,6 +27,8 @@ router = APIRouter()
 @router.post("/cookies/{platform}")
 async def update_cookie(platform: str, req: CookieRequest) -> dict[str, Any]:
     """플랫폼별 쿠키 업데이트"""
+    if platform not in get_all_supported_platforms():
+        raise HTTPException(400, "지원하지 않는 플랫폼입니다.")
     try:
         parsed = parse_raw_cookie(req.raw_cookie)
         update_platform_cookies(platform, parsed)
@@ -44,7 +46,7 @@ async def update_cookie(platform: str, req: CookieRequest) -> dict[str, Any]:
 @router.get("/cookies/status")
 async def get_cookies_status() -> dict[str, Any]:
     """각 플랫폼별 쿠키 적용 상태를 조회합니다."""
-    platforms = ["chzzk", "twitch", "soop", "youtube", "tiktok", "kick"]
+    platforms = get_all_supported_platforms()
     status = {}
     for p in platforms:
         cookies = get_platform_cookies(p)
@@ -57,14 +59,12 @@ async def get_cookies_status() -> dict[str, Any]:
 
 @router.post("/cookies/{platform}/validate")
 async def validate_cookie(platform: str) -> dict[str, Any]:
-    """저장된 플랫폼 쿠키의 유효성을 검사한다 (19+ 성인 인증 포함).
+    """저장된 플랫폼 쿠키의 유효성을 검사한다.
 
-    soop: 19+ 라이브 채널 프로브로 RESULT 판정(유효/만료/판정불가),
     chzzk: Naver 유저 API로 로그인 세션 확인. 미지원 플랫폼은 400.
     """
     # 호출 시점 조회 — 테스트 패치 호환(모듈 전역을 늦게 읽는다)
     validators = {
-        "soop": validate_soop_cookie,
         "chzzk": validate_chzzk_cookie,
     }
     validator = validators.get(platform)

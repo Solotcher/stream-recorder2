@@ -31,8 +31,6 @@ updates:
       # (CI docker-build는 앱 Dockerfile만 빌드해 자동 검증이 불가)
       - dependency-name: "ubuntu"
         update-types: ["version-update:semver-major"]
-      # soop_worker 베이스 — pwuser UID 정합(D-5)이 이미지 버전에 묶여 있다
-      - dependency-name: "playwright/python"
 
   - package-ecosystem: github-actions
     directory: /

@@ -7,6 +7,7 @@ from pydantic_settings import BaseSettings
 from app.utils.secret_manager import decrypt_secret_value, is_encrypted
 
 _BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_DATA_DIR = os.environ.get("DATA_DIR") or os.path.join(_BASE_DIR, "data")
 
 
 class Settings(BaseSettings):
@@ -15,7 +16,7 @@ class Settings(BaseSettings):
     DEBUG: bool = False
 
     BASE_DIR: str = _BASE_DIR
-    DATA_DIR: str = os.path.join(_BASE_DIR, "data")
+    DATA_DIR: str = _DATA_DIR
     OUTPUT_DIR: str = ""
 
     TELEGRAM_BOT_TOKEN: str = ""
@@ -29,13 +30,6 @@ class Settings(BaseSettings):
 
     RCLONE_PATH: str = "rclone"
     RCLONE_REMOTE: str = ""
-
-    # SOOP 19+ 쿠키 검증 프로브 채널(운영자가 확인한 상시 19+ 채널 ID) —
-    # 미설정 시 soop 쿠키 검증은 unverifiable로 생략된다(네트워크 호출 없음).
-    SOOP_PROBE_CHANNEL: str = ""
-    SOOP_AUTO_ENABLED: bool = False
-    # Instagram 자동 감지(폴러·예약 스윕) 허용 — 기본 차단, 수동 녹화는 항상 가능.
-    INSTAGRAM_AUTO_ENABLED: bool = False
 
     FILENAME_PATTERN: str = "{date}_{time}_{streamer}_{title}_{quality}"
 
@@ -59,14 +53,6 @@ class Settings(BaseSettings):
     # bgutil HTTP 서버(pot provider) 주소 — compose의 bgutil-pot 서비스명으로 DNS 도달
     YOUTUBE_POT_SERVER_URL: str = "http://bgutil-pot:4416"
 
-    # SOOP 브라우저 워커(scripts/soop_browser_worker.py) 연동 설정 —
-    # 워커 컨테이너는 자체 env(SOOP_SPLIT_SIZE_MB)을 읽지만, 앱 측 병합
-    # 파이프라인(Task 7)이 이 기본값들을 참조한다.
-    # 녹화 완료 후 WebM→MP4 변환 + process_soop_concat 자동 병합이 기본 동작(선택지 A).
-    SOOP_AUTO_MERGE: bool = True
-    # 파트 분할 크기(MB) — SOOPtalking 원본 기본값.
-    SOOP_SPLIT_SIZE_MB: int = 500
-
     STORAGE_RETENTION_DAYS: int = 30
     STORAGE_CLEANUP_THRESHOLD: float = 95.0
     STORAGE_AUTO_CLEANUP_INTERVAL_MINUTES: int = 1440
@@ -74,7 +60,8 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
     LOG_LEVEL: str = ""
 
-    model_config = ConfigDict(env_file=os.path.join(_BASE_DIR, "data", ".env"))
+    # 기존 설정 파일에 지원이 끝난 옵션이 남아 있어도 기동한다.
+    model_config = ConfigDict(env_file=os.path.join(_DATA_DIR, ".env"), extra="ignore")
 
     def model_post_init(self, __context: Any) -> None:
         if not self.OUTPUT_DIR:

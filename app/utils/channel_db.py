@@ -144,6 +144,14 @@ def get_channel(channel_id: str) -> dict | None:
     return _repo.get_by_id(channel_id)
 
 
+def channel_key(platform: str, external_id: str) -> str:
+    """기존 등록 채널은 예전 키를 유지하고 그 외에는 플랫폼을 구분한다."""
+    legacy = get_channel(external_id)
+    if legacy and legacy["platform"] == platform:
+        return external_id
+    return f"{platform}:{external_id}"
+
+
 def add_channel(channel_data: dict) -> bool:
     """하위 호환용 래퍼: channel_db.add_channel()"""
     return _repo.add(channel_data)

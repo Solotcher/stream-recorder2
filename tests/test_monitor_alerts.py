@@ -42,18 +42,6 @@ async def test_disk_warning_no_alert_and_resets_gate(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_disabled_soop_skips_background_cookie_probe(monkeypatch):
-    from app.services import monitor_service as ms
-
-    with patch.object(ms, "get_platform_cookies", return_value={}) as load:
-        await ms.check_cookie_expiry()
-        load.assert_called_once_with("chzzk")
-        monkeypatch.setattr(ms.settings, "SOOP_AUTO_ENABLED", True)
-        await ms.check_cookie_expiry()
-        load.assert_any_call("soop")
-
-
-@pytest.mark.asyncio
 async def test_cookie_expired_alerts_failed_platform_only(monkeypatch):
     from app.services import monitor_service as ms
 
@@ -62,7 +50,7 @@ async def test_cookie_expired_alerts_failed_platform_only(monkeypatch):
         ms,
         "_COOKIE_VALIDATORS",
         {
-            "soop": lambda cookies: {"ok": True, "status": "ok"},
+            "kick": lambda cookies: {"ok": True, "status": "ok"},
             "chzzk": lambda cookies: {"ok": False, "status": "expired"},
         },
     )
@@ -76,12 +64,12 @@ async def test_cookie_expired_alerts_failed_platform_only(monkeypatch):
 async def test_cookie_empty_and_network_error_are_silent(monkeypatch):
     from app.services import monitor_service as ms
 
-    monkeypatch.setattr(ms, "get_platform_cookies", lambda p: {} if p == "soop" else {"x": "y"})
+    monkeypatch.setattr(ms, "get_platform_cookies", lambda p: {} if p == "kick" else {"x": "y"})
 
     def boom(cookies):
         raise RuntimeError("net down")
 
-    monkeypatch.setattr(ms, "_COOKIE_VALIDATORS", {"soop": lambda c: {"ok": True}, "chzzk": boom})
+    monkeypatch.setattr(ms, "_COOKIE_VALIDATORS", {"kick": lambda c: {"ok": True}, "chzzk": boom})
     with patch.object(ms, "send_error_alert", new=AsyncMock()) as alert:
         await ms.check_cookie_expiry()
     alert.assert_not_awaited()

@@ -1,7 +1,6 @@
 import asyncio
 import os
 import time
-import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -22,9 +21,7 @@ from app.core.logger import logger
 
 # Extractors
 from app.extractors.chzzk import ChzzkExtractor
-from app.extractors.instagram import InstagramExtractor
 from app.extractors.kick import KickExtractor
-from app.extractors.soop import SoopExtractor
 from app.extractors.tiktok import TikTokExtractor
 from app.extractors.twitch import TwitchExtractor
 from app.extractors.youtube import YouTubeExtractor
@@ -36,22 +33,15 @@ from app.services.uploader import upload_file
 from app.utils.async_tasks import spawn_background_task
 from app.utils.channel_db import get_all_channels
 from app.utils.cookie_manager import get_platform_cookies
+from app.utils.safe_id import external_channel_id
 from app.utils.safe_stream_args import assert_safe_resolution, assert_safe_stream_url
-from app.utils.soop_dispatcher import (
-    SOOP_ACCEPT_LIMIT_SECONDS,
-    await_soop_acceptance,
-    declare_soop_request_pending,
-    dispatch_soop_recording,
-)
 from app.utils.youtube_retry import should_retry_yt_dlp_failure
 
 EXTRACTOR_MAP = {
     "chzzk": ChzzkExtractor,
     "twitch": TwitchExtractor,
-    "soop": SoopExtractor,
     "youtube": YouTubeExtractor,
     "tiktok": TikTokExtractor,
-    "instagram": InstagramExtractor,
     "kick": KickExtractor,
 }
 
@@ -62,11 +52,6 @@ FLV_PLATFORMS = frozenset({"tiktok"})
 # 글로벌 스케줄러 인스턴스
 scheduler = AsyncIOScheduler()
 _shutdown_event = asyncio.Event()  # 종료 시그널 플래그
-
-# SOOP 무기한 녹화(방송 종료까지)의 워커 duration 상한(초) — 24시간.
-# 워커 메시지 스키마는 duration_seconds가 필수다. 상한은 안전망일 뿐이며
-# 워커는 비디오 ended 감지로 방송 종료 시 상한 전에 자동 종료된다.
-_SOOP_OPEN_ENDED_DURATION_SECONDS = 24 * 60 * 60
 
 
 def init_scheduler() -> None:
@@ -219,6 +204,8 @@ async def trigger_recording(
 
     # 세션 생성 전에 플래그를 먼저 선점해 30초 폴러의 중복 트리거를 원천 차단한다.
     key = broadcast_key(meta)
+    if platform == "youtube" and RecorderManager.recording_youtube_video(key):
+        return False
     if (
         not user_requested
         and record_type == "scheduled"
@@ -240,43 +227,35 @@ async def trigger_recording(
     recorder.session_started_at = session.started_at
     recorder.session_part = session.part
     recorder.session_platform = session.platform
+    recorder.session_broadcast_id = key
     recorder.session_channel_name = session.channel_name
     recorder.session_title = session.title
     recorder.session_category = session.category
     recorder.session_record_type = record_type
 
-    # SOOP: 브라우저 워커 Redis 디스패치가 커맨드 조립보다 우선한다 (Ruling T6-2) —
-    # dispatch 성공 시 커맨드 조립 자체가 불필요하다. 실패 시 아래 기존 streamlink
-    # 경로가 100% 그대로 폴백된다 (기존 동작 무손대).
-    if platform == "soop":
-        dispatch_result = await _try_dispatch_soop(ch_id, ch_name, duration_seconds)
-        if dispatch_result is not None:
-            delegated_duration, recording_id = dispatch_result
-            spawn_background_task(
-                recorder.run_delegated_recording(
-                    ch_id,
-                    safe_text(ch_name),
-                    delegated_duration,
-                    record_type,
-                    flag_pre_acquired=True,
-                    recording_id=recording_id,
-                )
-            )
-            return True
-
-    cmd_output = await _build_recording_cmd(
-        platform,
-        ch_id,
-        ch_name,
-        meta,
-        resolution,
-        extractor,
-        recorder,
-        duration_seconds=duration_seconds,
-    )
+    owner = recorder.session_owner
+    cmd_output = None
+    try:
+        cmd_output = await _build_recording_cmd(
+            platform,
+            ch_id,
+            ch_name,
+            meta,
+            resolution,
+            extractor,
+            recorder,
+            duration_seconds=duration_seconds,
+        )
+        if recorder.session_owner is not owner:
+            return False
+        if recorder._stop_requested is True:
+            cmd_output = None
+            recorder.blocked_broadcast = key
+    finally:
+        if not cmd_output and recorder.session_owner is owner:
+            recorder.release_recording_flag()
+            SessionManager.end_session(ch_id)
     if not cmd_output:
-        recorder.release_recording_flag()
-        SessionManager.end_session(ch_id)
         return False
     cmds, output_path = cmd_output
     if os.path.lexists(output_path):
@@ -324,54 +303,6 @@ async def trigger_recording(
     return True
 
 
-async def _try_dispatch_soop(
-    ch_id: str, ch_name: str, duration_seconds: int | None
-) -> tuple[float, str] | None:
-    """SOOP 워커 디스패치 시도 — 성공 시 (발행 duration, 녹화 ID) 튜플을 반환.
-
-    실패 시 None을 반환하고 호출부는 기존 streamlink 경로로 폴백한다 (Ruling T6-1).
-    duration이 없는 녹화(방송 종료까지)는 24시간 상한으로 발행한다 — 워커 메시지
-    스키마는 duration_seconds가 필수이고, 워커는 비디오 ended 감지로 방송
-    종료 시 상한 전에 자동 종료된다.
-
-    녹화 ID(티켓 B1): uuid4로 생성해 요청과 결과·정지를 소유 단위로 묶는다.
-    같은 채널의 이전 녹화 결과나 늦은 정지가 새 녹화를 건드리지 않게 한다.
-
-    출력 경로 (Ruling T6-3): 앱과 워커가 ./output를 동일 /app/output에
-    마운트하므로 앱의 경로 문자열을 그대로 발행한다. 파트는 기존 SOOP
-    녹화 파일과 동일한 스트리머 디렉터리(OUTPUT_DIR/<safe_name>)에 기록된다 —
-    T7 병합(process_soop_concat)과 기존 파이프라인이 같은 디렉터리를 본다.
-    """
-    effective_duration = float(duration_seconds or _SOOP_OPEN_ENDED_DURATION_SECONDS)
-    recording_id = uuid.uuid4().hex
-    output_dir = os.path.join(settings.OUTPUT_DIR, safe_text(ch_name))
-    # 티켓 B2 — 상태 키(pending) 선점이 성공해야만 발행한다. 상태 없는 요청은
-    # 워커가 폐기하므로 선점 실패 시 발행 자체를 하지 않고 폴백한다.
-    if not await declare_soop_request_pending(ch_id, recording_id):
-        logger.info(f"[{ch_name}] SOOP 요청 상태 선점 실패 — 기존 streamlink 경로로 폴백")
-        return None
-    if not await dispatch_soop_recording(
-        ch_id, output_dir, effective_duration, recording_id=recording_id
-    ):
-        logger.info(f"[{ch_name}] SOOP 브라우저 워커 디스패치 실패 — 기존 streamlink 경로로 폴백")
-        return None
-    # 큐 등록 성공은 수락이 아니다 — 수락 제한 내 워커 인수를 확인한다(티켓 B2).
-    outcome = await await_soop_acceptance(ch_id, recording_id)
-    if outcome == "cancelled":
-        logger.info(
-            f"[{ch_name}] SOOP 워커 미수락 — 수락 제한({SOOP_ACCEPT_LIMIT_SECONDS}초) 경과 "
-            "취소 확정, 기존 streamlink 경로로 폴백"
-        )
-        return None
-    if outcome == "uncertain":
-        # 소유권 불명확 — 폴백 녹화를 시작하지 않고 위임 대기를 유지한다.
-        # 기존 대기 상한(duration+300초)이 세션을 회수하며 자동 재실행은 없다.
-        logger.warning(f"[{ch_name}] SOOP 워커 소유권 불명확 — 폴백 없이 위임 대기 유지")
-    else:
-        logger.info(f"[{ch_name}] SOOP 워커 녹화 수락 확인 — 위임 대기 진행")
-    return effective_duration, recording_id
-
-
 async def _build_recording_cmd(
     platform: str,
     ch_id: str,
@@ -388,7 +319,7 @@ async def _build_recording_cmd(
         resolution, stream_url, extractor.get_streamlink_args(), platform, ch_name
     )
     builder = (
-        YtdlpCommandBuilder(platform, ch_id)
+        YtdlpCommandBuilder(platform, external_channel_id(platform, ch_id))
         if platform in YTDLP_PLATFORMS
         else StreamlinkCommandBuilder()
     )
@@ -402,7 +333,6 @@ async def _build_recording_cmd(
         platform=platform,
         extension=extension,
         session_part=recorder.session_part,
-        is_soop=(platform == "soop"),
     )
     output_path = build_output_path(ch_name, filename)
 
@@ -468,23 +398,6 @@ def _record_scheduled_result(ch_id: str, result: str, detail: str = "") -> None:
     }
 
 
-def _soop_detection_issue(extractor: SoopExtractor) -> str:
-    """녹화 시작이나 종료를 판단할 수 없는 SOOP 응답의 사유를 반환한다."""
-    status = extractor.last_metadata.get("status")
-    if status == "ADULT_GATE":
-        return "SOOP 접근 제한: 로그인·성인 인증 상태를 확인하세요."
-    if status == "ERROR":
-        return "SOOP 방송 상태 확인 실패"
-    return ""
-
-
-def _instagram_login_issue(extractor: InstagramExtractor) -> str:
-    """미로그인(sessionid 무효) Instagram 감지의 사유를 반환한다 — 오프라인과 구별."""
-    if extractor.last_metadata.get("status") == "LOGIN_REQUIRED":
-        return "Instagram 로그인 필요: 유효한 sessionid 쿠키를 설정하세요."
-    return ""
-
-
 async def _run_scheduled_check(ch: dict) -> None:
     """예약 채널 1건: 라이브면 duration 제한 녹화를 수동 트리거와 동일 경로로 시작한다."""
     from app.core.logger import reset_trace_id, set_trace_id
@@ -499,14 +412,10 @@ async def _run_scheduled_check(ch: dict) -> None:
         if not extractor_class:
             _record_scheduled_result(ch_id, "error", f"unsupported platform: {platform}")
             return
-        extractor = extractor_class(channel_id=ch_id, cookies=get_platform_cookies(platform))
+        extractor = extractor_class(
+            channel_id=external_channel_id(platform, ch_id), cookies=get_platform_cookies(platform)
+        )
         is_live = await extractor.is_live()
-        if platform == "soop" and (issue := _soop_detection_issue(extractor)):
-            _record_scheduled_result(ch_id, "error", issue)
-            return
-        if platform == "instagram" and (issue := _instagram_login_issue(extractor)):
-            _record_scheduled_result(ch_id, "error", issue)
-            return
         if not is_live:
             _record_scheduled_result(ch_id, "offline")
             return
@@ -538,13 +447,11 @@ async def _run_scheduled_check(ch: dict) -> None:
 
 
 def _monitor_channels() -> list[dict]:
-    """등록 정보는 그대로 두고 자동 감지 대상만 제한한다 — 플랫폼별 게이트는 독립."""
-    channels = get_all_channels()
-    auto_enabled = {
-        "soop": settings.SOOP_AUTO_ENABLED,
-        "instagram": settings.INSTAGRAM_AUTO_ENABLED,
-    }
-    return [ch for ch in channels if auto_enabled.get(ch.get("platform"), True)]
+    return [
+        ch
+        for ch in get_all_channels()
+        if ch.get("platform") in EXTRACTOR_MAP and ch.get("is_active", True)
+    ]
 
 
 async def _scheduled_check_sweep() -> None:
@@ -605,15 +512,10 @@ async def _check_single(ch: dict) -> None:
         if not extractor_class:
             return
         cookies = get_platform_cookies(platform)
-        extractor = extractor_class(channel_id=ch_id, cookies=cookies)
+        extractor = extractor_class(
+            channel_id=external_channel_id(platform, ch_id), cookies=cookies
+        )
         is_live = await extractor.is_live()
-        if platform == "soop" and (issue := _soop_detection_issue(extractor)):
-            logger.debug(f"[{ch_name}] {issue}")
-            return
-        if platform == "instagram" and (issue := _instagram_login_issue(extractor)):
-            # 미로그인은 오프라인이 아니다 — 방종 처리로 세션을 종료하지 않는다.
-            logger.debug(f"[{ch_name}] {issue}")
-            return
         recorder = RecorderManager.get_instance(ch_id)
 
         if is_live and not recorder.is_recording:
@@ -643,12 +545,6 @@ async def _handle_live_channel(
 
 
 async def _handle_offline_channel(ch_id: str, ch_name: str, recorder: Any) -> None:
-    # P1(최종 리뷰 #3): 방송 종료는 실패 streak 초기화 — 재방송의 첫 실패는
-    # 새로운 사건이므로 알림 자격도 새로 얻는다. 녹화 중 안전 중지 대기
-    # 경로(아래 early return)에서도 방송은 끝나가는 중이므로 진입부에서 무조건 실행.
-    from app.utils.alert_suppressor import soop_failure_gate
-
-    soop_failure_gate.reset(ch_id)
     if recorder.is_recording:
         logger.info(f"[{ch_name}] 방종 감지. 레코더 자체 안전 중지(EOF)를 대기합니다.")
         return
@@ -656,27 +552,6 @@ async def _handle_offline_channel(ch_id: str, ch_name: str, recorder: Any) -> No
     if not session:
         return
     logger.info(f"[{ch_name}] 채널 오프라인 확정. 세션을 종료하고 후처리를 진행합니다.")
-    if session.platform == "soop" and session.part > 0:
-        _dispatch_soop_concat(session)
     SessionManager.end_session(ch_id)
     recorder.session_started_at = None
     recorder.session_part = 0
-
-
-def _dispatch_soop_concat(session: Any) -> None:  # type: ignore[explicit-any]
-    from app.worker.tasks import process_soop_concat_celery_task
-
-    safe_name = safe_text(session.channel_name)
-    base_filename = f"[{session.started_at.strftime('%y%m%d_%H%M')}] {safe_name}_{session.platform}"
-    streamer_dir = os.path.join(settings.OUTPUT_DIR, safe_name)
-    try:
-        process_soop_concat_celery_task.apply_async(
-            args=[streamer_dir, base_filename, session.channel_name], expires=300
-        )
-    except Exception as e:
-        logger.warning(f"[{session.channel_name}] Celery 연동 실패({e}), 로컬 Fallback")
-        from app.services.merger import process_soop_concat
-
-        spawn_background_task(
-            process_soop_concat(streamer_dir, base_filename, session.channel_name)
-        )

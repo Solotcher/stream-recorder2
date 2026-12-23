@@ -6,7 +6,6 @@ merger.py의 핵심 로직을 동기 래퍼로 호출하여 DRY 원칙을 준수
 from __future__ import annotations
 
 import asyncio
-import glob
 import html
 import os
 from typing import Any
@@ -69,7 +68,12 @@ def download_vod_celery_task(url: str, output_dir: str | None = None) -> None:
     if output_dir is None:
         output_dir = settings.OUTPUT_DIR
 
-    platform = _detect_platform(url)
+    try:
+        platform = _detect_platform(url)
+    except ValueError as exc:
+        logger.error(f"[Celery] VOD 다운로드 거부: {exc}")
+        _sync_send_telegram(f"❌ <b>VOD 다운로드 거부</b>\n- URL: {url}\n원인: {str(exc)}")
+        return
     logger.info(f"[Celery] {platform} VOD 다운로드 시작: {url}")
     _sync_send_telegram(f"🎬 <b>{platform} VOD 다운로드 시작</b>\n- URL: {url}")
 
@@ -103,24 +107,9 @@ def process_remuxing_celery_task(input_path: str, channel_name: str) -> None:
         _sync_send_telegram(f"❌ <b>{html.escape(channel_name)}</b> Celery Remuxing 예외: {str(e)}")
 
 
-@shared_task(name="tasks.process_soop_concat")
-def process_soop_concat_celery_task(chunks_dir: str, base_filename: str, channel_name: str) -> None:
-    """SOOP 분할 녹화 병합 Celery Task. merger.py의 로직을 동기 래퍼로 호출."""
-    logger.info(f"[Celery] SOOP 병합 위임: {base_filename}")
-    try:
-        from app.services.merger import process_soop_concat
-
-        _run_async(process_soop_concat(chunks_dir, base_filename, channel_name))
-    except Exception as e:
-        logger.error(f"[Celery] SOOP 병합 위임 실패: {e}")
-        _sync_send_telegram(
-            f"❌ <b>{html.escape(channel_name)}</b> Celery SOOP 병합 예외: {str(e)}"
-        )
-
-
 @shared_task(name="tasks.retry_conversion")
 def retry_conversion_celery_task(webm_path: str) -> None:
-    """WebM 변환 수동 재시도 Celery Task — 전 파트 mp4화 시 SOOP 병합에 재진입."""
+    """WebM→MP4 변환 수동 재시도 Celery Task — 변환만 수행하고 원본을 보존한다."""
     logger.info(f"[Celery] WebM 변환 재시도: {webm_path}")
     if not os.path.exists(webm_path):
         # 재디스패치 오탐 방지 — 이미 처리되어 파일이 없으면 조용히 스킵 (deferred #8)
@@ -133,42 +122,6 @@ def retry_conversion_celery_task(webm_path: str) -> None:
         if mp4_path is None:
             logger.warning(f"[Celery] WebM 변환 재시도 실패 — 원본 보존: {webm_path}")
             _sync_send_telegram(f"❌ <b>WebM 변환 재시도 실패</b>\n- {webm_path}")
-            return
-        _maybe_merge_after_conversion(webm_path)
     except Exception as e:
         logger.error(f"[Celery] WebM 변환 재시도 예외: {e}")
         _sync_send_telegram(f"❌ <b>WebM 변환 재시도 예외</b>\n- {webm_path}\n원인: {str(e)}")
-
-
-def _maybe_merge_after_conversion(webm_path: str) -> None:
-    """전 파트가 mp4로 변환되었으면 process_soop_concat 병합 파이프라인에 재진입한다.
-
-    brief는 merger.process_remuxing(base, ...)를 지시하지만 해당 함수는 단일 .ts→.mp4
-    리먹서라 base명 입력에서 조용히 no-op 된다 — soop webm 파이프라인의 실제 병합
-    진입점(recorder.py _handle_soop_parts와 동일)인 process_soop_concat을 쓴다.
-    """
-    from app.services.merger import process_soop_concat
-    from app.services.webm_converter import derive_base_filename
-
-    base = derive_base_filename(webm_path)
-    parts_dir = os.path.dirname(webm_path)
-    mp4_parts = glob.glob(os.path.join(parts_dir, f"{base}_part*.mp4"))
-    residual_webm = glob.glob(os.path.join(parts_dir, f"{base}_part*.webm"))
-    from app.core.config import settings
-    from scripts.media_integrity import intermediate
-
-    if (
-        not settings.SOOP_AUTO_MERGE
-        or not mp4_parts
-        or any(
-            not intermediate(settings.OUTPUT_DIR, p, os.path.splitext(p)[0] + ".mp4")
-            for p in residual_webm
-        )
-    ):
-        logger.info(
-            f"[Celery] 병합 조건 미충족 — 변환만 완료 "
-            f"(mp4 {len(mp4_parts)}개, webm 잔존 {len(residual_webm)}개): {base}"
-        )
-        return
-    channel_name = os.path.basename(parts_dir)
-    _run_async(process_soop_concat(parts_dir, base, channel_name))

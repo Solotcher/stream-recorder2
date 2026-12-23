@@ -6,7 +6,6 @@ import pytest
 from app.core.config import settings
 from app.services import merger, post_processing, storage_manager, uploader
 from scripts import media_integrity as mi
-from scripts import soop_hls_recorder as hls
 
 
 @pytest.fixture
@@ -57,82 +56,10 @@ async def test_direct_bad_media_not_sent(source, monkeypatch):
     total.labels.return_value.inc.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_ts_retry_after_mp4_rejected(source, monkeypatch):
-    from pathlib import Path
-
-    source.rename(source.with_name("stream_part1.ts"))
-    source.with_name("stream_part2.ts").write_bytes(b"x" * 8192)
-
-    async def generate(cmd, **kwargs):
-        Path(cmd[-1]).write_bytes(b"x" * 8192)
-        return 0, b""
-
-    monkeypatch.setattr(merger, "_run_ffmpeg_async", generate)
-    monkeypatch.setattr(merger, "send_error_alert", AsyncMock())
-    monkeypatch.setattr(mi, "_inspect", lambda p: {"state": "ok", "audio": p.suffix == ".ts"})
-    assert not await merger.process_soop_concat(str(source.parent), "stream", "ch")
-    assert not source.exists() and not source.with_suffix(".mp4").exists()
-    assert len(list(source.parent.glob("stream_part*.ts"))) == 2
-
-
-@pytest.mark.asyncio
-async def test_browser_close_returns_preserved_part(source, monkeypatch):
-    from types import SimpleNamespace
-
-    from scripts.soop_browser_worker import SoopBrowserWorker
-
-    session = SimpleNamespace(
-        output_dir=str(source.parent),
-        current_file=None,
-        current_path=str(source),
-        parts=[],
-        bj_id="demo",
-    )
-    monkeypatch.setattr(mi, "protect", lambda *args: False)
-    await SoopBrowserWorker(max_tabs=1)._close_current_part(session)
-    assert session.parts == [str(source)] and source.exists()
-
-
-def test_partial_hls_cannot_be_remuxed(source, monkeypatch):
-    assert mi.protect(source.parent, source, "partial")
-    monkeypatch.setattr(
-        hls.subprocess, "run", lambda *args, **kwargs: pytest.fail("conversion started")
-    )
-    assert hls.remux_ts_to_mp4(str(source)) is None
-    assert source.exists()
-
-
 def test_cleanup_rechecks_protection(source):
     assert mi.protect(source.parent, source, "partial")
     assert storage_manager.StorageManager._delete_candidate_files([str(source)])[0] == 0
     assert source.exists()
-
-
-@pytest.mark.asyncio
-async def test_single_part_bad_media_not_renamed(source, monkeypatch):
-    part = source.rename(source.with_name("stream_part1.mp4"))
-    monkeypatch.setattr(merger, "send_error_alert", AsyncMock())
-    monkeypatch.setattr(merger, "send_telegram_message", AsyncMock())
-    monkeypatch.setattr(uploader, "upload_file", AsyncMock())
-    assert not await merger.process_soop_concat(str(source.parent), "stream", "ch")
-    assert part.exists()
-
-
-def test_auto_merge_keeps_webm(source, monkeypatch):
-    from app.services import webm_converter as converter
-
-    part = source.rename(source.with_name("stream_part1.webm"))
-    monkeypatch.setattr(settings, "SOOP_AUTO_MERGE", True)
-    monkeypatch.setattr(mi, "_inspect", lambda path: {"state": "ok", "audio": True})
-
-    def convert(src, dst):
-        part.with_suffix(".mp4").write_bytes(b"x" * 8192)
-        return 0, ""
-
-    monkeypatch.setattr(converter, "_convert_and_publish", convert)
-    assert converter.convert_webm_to_mp4(str(part))
-    assert part.exists() and not mi.can_release(part.parent, part)
 
 
 def test_remuxer_does_not_delete_bad_source(source, monkeypatch):
@@ -155,46 +82,12 @@ def test_remuxer_does_not_delete_bad_source(source, monkeypatch):
     assert source.exists()
 
 
-def test_replaced_webm_during_conversion_is_not_removed(source, monkeypatch):
-    from app.services import webm_converter as converter
-
-    part = source.rename(source.with_suffix(".webm"))
-    monkeypatch.setattr(settings, "SOOP_AUTO_MERGE", False)
-    monkeypatch.setattr(mi, "_inspect", lambda p: {"state": "ok", "audio": True})
-
-    def convert(src, dst):
-        part.with_suffix(".mp4").write_bytes(b"video")
-        part.write_bytes(b"new recording")
-        return 0, ""
-
-    monkeypatch.setattr(converter, "_convert_and_publish", convert)
-    assert converter.convert_webm_to_mp4(str(part)) is None
-    assert part.read_bytes() == b"new recording"
-
-
 def test_low_space_defers_without_deleting(source, monkeypatch):
     from types import SimpleNamespace
 
     monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=1024))
     assert not mi.has_space(source.parent, [source])
     assert source.exists()
-
-
-@pytest.mark.asyncio
-async def test_retry_single_part_after_failed_check(source, monkeypatch):
-    part = source.rename(source.with_name("retry_part1.mp4"))
-    target = part.with_name("retry.mp4")
-    monkeypatch.setattr(merger, "send_telegram_message", AsyncMock())
-    monkeypatch.setattr(merger, "send_error_alert", AsyncMock())
-    monkeypatch.setattr(merger, "spawn_background_task", lambda coro: coro.close())
-    monkeypatch.setattr(
-        mi, "_inspect", lambda p: {"state": "failed" if p == target else "ok", "audio": True}
-    )
-    assert not await merger.process_soop_concat(str(part.parent), "retry", "ch")
-    assert part.exists() and not target.exists()
-    monkeypatch.setattr(mi, "_inspect", lambda p: {"state": "ok", "audio": True})
-    assert await merger.process_soop_concat(str(part.parent), "retry", "ch")
-    assert mi.can_release(part.parent, target)
 
 
 @pytest.mark.parametrize("extension", ["webm", "ts"])
@@ -230,17 +123,3 @@ def test_failed_conversion_keeps_bytes_and_frees_target(source, monkeypatch, ext
         assert not worker.remux(str(part))
     assert part.exists() and not target.exists()
     assert next(part.parent.glob("*.held")).read_bytes() == b"x" * 8192
-
-
-@pytest.mark.asyncio
-async def test_protection_failure_does_not_mask_capture_error(source, monkeypatch):
-    path = source.with_name("other.ts")
-
-    async def capture(*args):
-        path.write_bytes(b"media")
-        raise TimeoutError("capture")
-
-    monkeypatch.setattr(hls, "_capture", capture)
-    monkeypatch.setattr(mi, "protect", lambda root, p, state: state == "recording")
-    with pytest.raises(TimeoutError, match="capture"):
-        await hls._take({}, str(path), 30, [])

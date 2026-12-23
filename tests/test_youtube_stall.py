@@ -8,6 +8,58 @@ from app.services import recorder
 from app.services.direct_recovery import DirectRecovery
 
 
+@pytest.mark.parametrize("delta,accepted", [(-1.0, True), (1.97, True), (5, False)])
+def test_signed_clock_requires_matching_file(monkeypatch, delta, accepted):
+    from app.utils import recovery_parts
+
+    streams = [
+        dict(codec_type=kind, start_time=start, duration=12 - start)
+        for kind, start in (("audio", max(0, delta)), ("video", max(0, -delta)))
+    ]
+    monkeypatch.setattr(recovery_parts, "_probe", lambda *_: dict(streams=streams))
+    proof = (
+        f"Adjusted ts offset for Input #1 by {int(delta * 1e6)} us to sync with Input #0.".encode()
+    )
+    assert recovery_parts.youtube_tracks_aligned("video", proof) is accepted
+    assert not recovery_parts.youtube_tracks_aligned("video", proof + proof)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "offset,duration,accepted",
+    [
+        (993189, "11.029478", True),
+        (0, "11.029478", False),
+        (-993189, "11.029478", False),
+        (993189, "10", False),
+    ],
+)
+async def test_stop_matches_recorded_input_clock(
+    tmp_path, valid_media, monkeypatch, offset, duration, accepted
+):
+    from app.utils import recovery_parts
+
+    path = tmp_path / "clock.mp4"
+    path.write_bytes(b"video")
+    streams = [
+        dict(codec_type="video", start_time="0", duration="12"),
+        dict(codec_type="audio", start_time="0.992993", duration=duration),
+    ]
+    monkeypatch.setattr(recovery_parts, "_probe", lambda *_: dict(streams=streams))
+    manager = recorder.RecorderManager("clock")
+    manager.session_platform = "youtube"
+    manager.output_path = str(path)
+    manager._restored = True
+    manager.recovery = DirectRecovery("one", AsyncMock(), None)
+    manager.recovery.stop.set()
+    notify = AsyncMock()
+    monkeypatch.setattr("app.services.post_processing.dispatch_post_processing", notify)
+    error = f"Adjusted ts offset for Input #1 by {offset} us to sync with Input #0.\n".encode()
+    await manager.recovery.finish(manager, [], "clock", 0, error)
+    assert notify.await_count == int(accepted)
+    assert manager.recovery.status == ("stopped" if accepted else "partial")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "start,duration,accepted",

@@ -12,7 +12,6 @@ import pytest
 from app.services.post_processing import (
     DirectMp4Handler,
     RemuxingHandler,
-    SoopPartHandler,
     dispatch_post_processing,
 )
 
@@ -39,14 +38,6 @@ async def test_dispatch_tiktok(valid_direct):
     with patch("app.services.post_processing.send_telegram_message", new=AsyncMock()) as mock_tg:
         await dispatch_post_processing("/out/tt.ts", "tch", "tiktok")
     mock_tg.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_dispatch_soop():
-    """dispatch uses SoopPartHandler for soop."""
-    with patch("app.services.post_processing.send_telegram_message", new=AsyncMock()) as mock_tg:
-        await dispatch_post_processing("/out/sp.ts", "sch", "soop", session_part=3)
-    mock_tg.assert_awaited_once_with("<b>sch</b> 녹화 파트(3) 종료. 방종 대기 중...")
 
 
 @pytest.mark.asyncio
@@ -147,15 +138,3 @@ async def test_remux_celery_failure_local_fallback():
         handler = RemuxingHandler()
         await handler.handle("/out/rec.ts", "cch", "chzzk")
     mock_local.assert_called_once_with("/out/rec.ts", "cch")
-
-
-# ─── SoopPartHandler ─────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_soop_part_handler():
-    """SoopPartHandler sends part-end notification."""
-    with patch("app.services.post_processing.send_telegram_message", new=AsyncMock()) as mock_tg:
-        handler = SoopPartHandler()
-        await handler.handle("/out/sp_part1.ts", "sch", "soop", session_part=3)
-    mock_tg.assert_awaited_once_with("<b>sch</b> 녹화 파트(3) 종료. 방종 대기 중...")

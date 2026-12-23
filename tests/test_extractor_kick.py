@@ -168,6 +168,14 @@ async def test_get_channel_info_fallback(extractor):
 # ─── get_streamlink_args ─────────────────────────────────────────────────────
 
 
+def test_kick_streamlink_proxy(extractor, monkeypatch):
+    proxy = "http://127.0.0.1:8899"
+    monkeypatch.setattr("app.extractors.kick.settings.GLOBAL_PROXY", proxy)
+    args = extractor.get_streamlink_args()
+    assert "--proxy" not in args
+    assert args[args.index("--http-proxy") + 1] == proxy
+
+
 def test_get_streamlink_args_returns_list(extractor):
     """get_streamlink_args returns a list."""
     args = extractor.get_streamlink_args()

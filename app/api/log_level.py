@@ -73,7 +73,7 @@ async def set_log_level(req: LogLevelRequest) -> dict[str, Any]:
 
 def _persist_log_level_to_env(level: str) -> None:
     """변경된 로그 레벨을 .env 파일에 기록한다."""
-    env_path = os.path.join(settings.BASE_DIR, "data", ".env")
+    env_path = os.path.join(settings.DATA_DIR, ".env")
     if not os.path.exists(env_path):
         return
 

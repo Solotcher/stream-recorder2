@@ -6,7 +6,6 @@ import {
     submitManualRecord,
     submitChannel,
     deleteChannel,
-    toggleChannelSchedule,
     updateChannelResolution,
     openScheduleEdit,
     saveScheduleEdit,
@@ -106,13 +105,12 @@ function bindEvents() {
         const deleteBtn = e.target.closest('[data-action="delete-channel"]');
         if (deleteBtn) return deleteChannel(deleteBtn.dataset.id);
 
-        const scheduleBtn = e.target.closest('[data-action="toggle-schedule"]');
-        if (scheduleBtn) return toggleChannelSchedule(scheduleBtn.dataset.id, scheduleBtn.dataset.next === 'true');
 
         const editSchedBtn = e.target.closest('[data-action="edit-schedule"]');
         if (editSchedBtn) {
             return openScheduleEdit({
                 id: editSchedBtn.dataset.id,
+                is_active: editSchedBtn.dataset.active === 'true',
                 scheduled_check: editSchedBtn.dataset.scheduled === 'true',
                 check_interval_minutes: parseInt(editSchedBtn.dataset.interval, 10),
                 duration_seconds: parseInt(editSchedBtn.dataset.duration, 10)

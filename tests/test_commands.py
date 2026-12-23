@@ -287,33 +287,6 @@ class TestGenerateFilename:
         assert "123000" in name
         assert name.endswith(".ts")
 
-    def test_soop_with_part(self):
-        """SOOP 플랫폼에서 session_part > 0이면 _partN이 포함된다."""
-        from app.commands.filename_generator import generate_filename
-
-        dt = datetime(2026, 7, 17, 12, 0, 0)
-        with patch(
-            "app.commands.filename_generator.settings.FILENAME_PATTERN", "{date}_{time}_{streamer}"
-        ):
-            name = generate_filename(
-                dt, "BJName", "Title", "720P", "soop", ".ts", session_part=2, is_soop=True
-            )
-        assert "_part2" in name
-        assert name.endswith(".ts")
-
-    def test_soop_without_part(self):
-        """SOOP이지만 session_part가 0이면 _partN이 포함되지 않는다."""
-        from app.commands.filename_generator import generate_filename
-
-        dt = datetime(2026, 7, 17, 12, 0, 0)
-        with patch(
-            "app.commands.filename_generator.settings.FILENAME_PATTERN", "{date}_{time}_{streamer}"
-        ):
-            name = generate_filename(
-                dt, "BJName", "Title", "720P", "soop", ".ts", session_part=0, is_soop=True
-            )
-        assert "_part" not in name
-
     def test_empty_title_uses_default(self):
         """title이 비어있으면 '제목없음'을 사용한다."""
         from app.commands.filename_generator import generate_filename

@@ -4,31 +4,36 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from app.core.config import settings
 from app.core.logger import logger
 from app.utils.telegram_bot import send_telegram_message
 
-PLATFORM_URL_PATTERNS = {
-    "youtube": ["youtube.com", "youtu.be"],
-    "tiktok": ["tiktok.com"],
-    "kick": ["kick.com"],
-    "soop": ["sooplive.co.kr", "sooplive.com", "afreecatv.com"],
-    "chzzk": ["chzzk.naver.com/video/"],
-}
-
 
 def _detect_platform(url: str) -> str:
-    for platform, patterns in PLATFORM_URL_PATTERNS.items():
-        if any(p in url for p in patterns):
-            return platform
-    return "youtube"  # 기본값
+    """URL에서 VOD 플랫폼을 판별한다 — 미지원 URL은 거부(기본 YouTube 처리 금지).
+
+    Raises:
+        ValueError: 어떤 플랫폼 패턴과도 일치하지 않는 URL
+    """
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("지원하지 않는 주소입니다.")
+    host = parsed.netloc.lower().removeprefix("www.")
+    if host == "chzzk.naver.com" and parsed.path.startswith("/video/"):
+        return "chzzk"
+    if host in ("youtube.com", "youtu.be", "m.youtube.com", "music.youtube.com"):
+        return "youtube"
+    if host in ("tiktok.com", "kick.com"):
+        return host.split(".")[0]
+    raise ValueError("지원하지 않는 VOD 주소입니다.")
 
 
 def _build_vod_command(url: str, output_dir: str, platform: str) -> list[str]:
     """yt-dlp 명령어 조립 — --newline으로 진행률을 라인 단위로 출력한다.
 
-    YouTube/SOOP VOD는 bgutil-pot-provider에서 발급받은 PO 토큰을
+    YouTube VOD는 bgutil-pot-provider에서 발급받은 PO 토큰을
     함께 주입한다 — PO 토큰 없이는 CDN URL이 다운로드 중 403으로
     차단된다 (2026-10-22 실측: 24.9% 진행 후 403).
     """
@@ -37,10 +42,7 @@ def _build_vod_command(url: str, output_dir: str, platform: str) -> list[str]:
     base_cmd = [settings.YTDLP_PATH, "--no-playlist", "--newline"]
     pot_args = get_pot_args() if platform == "youtube" else []
 
-    if platform == "soop":
-        output_template = os.path.join(output_dir, "%(uploader)s", "VOD_%(title)s.%(ext)s")
-        return base_cmd + ["-o", output_template, url]
-    elif platform == "tiktok":
+    if platform == "tiktok":
         output_template = os.path.join(output_dir, "TikTok", "%(uploader)s_%(title)s.%(ext)s")
         return base_cmd + ["-o", output_template, url]
     elif platform == "kick":
@@ -207,7 +209,12 @@ def run_ytdlp_with_progress(url: str, output_dir: str, platform: str) -> int:
 
 async def download_vod_task(url: str, output_dir: str = settings.OUTPUT_DIR) -> None:
     """VOD 다운로드 — 공유 러너로 진행률을 기록하고 텔레그램으로 알린다."""
-    platform = _detect_platform(url)
+    try:
+        platform = _detect_platform(url)
+    except ValueError as exc:
+        logger.error(f"[VOD Download] {exc}")
+        await send_telegram_message(f"<b>VOD 다운로드 거부</b>\n- URL: {url}\n{exc}")
+        return
     logger.info(f"[VOD Download] {platform} 영상 다운로드 요청 시작: {url}")
     await send_telegram_message(f"<b>{platform} VOD 다운로드 시작</b>\n- URL: {url}")
 

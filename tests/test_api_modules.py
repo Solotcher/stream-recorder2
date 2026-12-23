@@ -11,6 +11,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def no_legacy_rows(monkeypatch):
+    monkeypatch.setattr("app.utils.channel_db.get_channel", lambda _: None)
+
+
 # ------------------------------------------------------------------
 # Channels API tests
 # ------------------------------------------------------------------
@@ -105,9 +111,10 @@ class TestChannelsApi:
         )
         assert resp.status_code == 400
 
+    @patch("app.api.channels.get_channel", return_value={"platform": "kick"})
     @patch("app.api.channels.delete_channel")
     @patch("app.api.channels.broadcast_event")
-    def test_delete_channel(self, mock_broadcast, mock_delete, client):
+    def test_delete_channel(self, mock_broadcast, mock_delete, mock_get, client):
         """DELETE /api/channels/{id}가 채널 삭제 성공 시 200 반환."""
         resp = client.delete("/api/channels/test_ch_123")
         assert resp.status_code == 200
@@ -239,8 +246,8 @@ class TestRecordingsApi:
     def test_channel_start(self, mock_cookies, mock_validate, mock_get_rec, mock_get_ch, client):
         """POST /api/channel/{id}/start가 DB 채널 조회 후 강제 녹화 시작."""
         mock_get_ch.return_value = {
-            "platform": "soop",
-            "name": "SoopStreamer",
+            "platform": "kick",
+            "name": "KickStreamer",
             "resolution": "1080p",
         }
         mock_validate.return_value = "v"
@@ -251,16 +258,16 @@ class TestRecordingsApi:
 
         ext_instance = MagicMock()
         ext_instance.is_live = AsyncMock(return_value=True)
-        ext_instance.get_metadata = AsyncMock(return_value={"channel_name": "SoopStreamer"})
+        ext_instance.get_metadata = AsyncMock(return_value={"channel_name": "KickStreamer"})
         mock_cls = MagicMock(return_value=ext_instance)
         with (
-            patch.dict("app.services.scheduler.EXTRACTOR_MAP", {"soop": mock_cls}),
+            patch.dict("app.services.scheduler.EXTRACTOR_MAP", {"kick": mock_cls}),
             patch("app.services.scheduler.trigger_recording") as trigger,
         ):
-            resp = client.post("/api/channel/soop_user/start")
+            resp = client.post("/api/channel/kick_user/start")
             assert resp.status_code == 200
             assert "녹화 시작됨" in resp.json()["message"]
-            mock_get_ch.assert_called_once_with("soop_user")
+            mock_get_ch.assert_called_once_with("kick_user")
             trigger.assert_called_once()
 
     @patch("app.api.recordings.get_channel")
@@ -270,7 +277,7 @@ class TestRecordingsApi:
         resp = client.post("/api/channel/nonexistent/start")
         assert resp.status_code == 404
 
-    @patch("app.api.recordings.sanitize_basic")
+    @patch("app.api.recordings.validate_channel_key")
     @patch("app.api.recordings.RecorderManager.get_instance")
     def test_channel_stop_recording(self, mock_get_rec, mock_sanitize, client):
         """POST /api/channel/{id}/stop가 녹화 중인 채널을 종료."""
@@ -284,64 +291,7 @@ class TestRecordingsApi:
         assert resp.status_code == 200
         rec.stop_record.assert_called_once_with("사용자 강제 종료")
 
-    @patch("app.api.recordings.sanitize_basic")
-    @patch("app.api.recordings.RecorderManager.get_instance")
-    @patch("app.api.recordings.SessionManager.end_session")
-    @patch("app.api.recordings.broadcast_event")
-    @patch("app.api.recordings.dispatch_soop_stop", new=AsyncMock(return_value=True))
-    def test_channel_stop_delegated_requests_worker_stop(
-        self, mock_broadcast, mock_end_session, mock_get_rec, mock_sanitize, client
-    ):
-        """POST /api/channel/{id}/stop 위임 녹화 → 워커 정지 요청 발행 (P2).
-
-        위임 SOOP 녹화(process=None)는 요청 큐에 정지 제어 메시지를 발행한다.
-        발행은 비동기 — 워커가 마감·변환·병합·텔레그램까지 기존 파이프라인으로
-        처리하므로 세션 종료/방송은 여기서 하지 않는다 (awaiter 소유).
-        """
-        mock_sanitize.return_value = "valid_id"
-        rec = MagicMock()
-        rec.is_recording = True
-        rec.process = None
-        rec.stop_record = AsyncMock()
-        mock_get_rec.return_value = rec
-
-        resp = client.post("/api/channel/my_channel/stop")
-
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["status"] == "stop_requested"
-        # 효과 없는 stop_record 호출 금지 + 세션 종료는 워커 완료 후 러너가 수행
-        rec.stop_record.assert_not_called()
-        mock_end_session.assert_not_called()
-        mock_broadcast.assert_not_called()
-
-    @patch("app.api.recordings.sanitize_basic")
-    @patch("app.api.recordings.RecorderManager.get_instance")
-    @patch("app.api.recordings.SessionManager.end_session")
-    @patch("app.api.recordings.broadcast_event")
-    @patch("app.api.recordings.dispatch_soop_stop", new=AsyncMock(return_value=False))
-    def test_channel_stop_delegated_publish_failure_reports_unsupported(
-        self, mock_broadcast, mock_end_session, mock_get_rec, mock_sanitize, client
-    ):
-        """정지 요청 발행 실패(redis/워커 큐 불통) → unsupported — 정직한 실패 보고."""
-        mock_sanitize.return_value = "valid_id"
-        rec = MagicMock()
-        rec.is_recording = True
-        rec.process = None
-        rec.stop_record = AsyncMock()
-        mock_get_rec.return_value = rec
-
-        resp = client.post("/api/channel/my_channel/stop")
-
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["status"] == "unsupported"
-        assert "전달 실패" in data["detail"]
-        rec.stop_record.assert_not_called()
-        mock_end_session.assert_not_called()
-        mock_broadcast.assert_not_called()
-
-    @patch("app.api.recordings.sanitize_basic")
+    @patch("app.api.recordings.validate_channel_key")
     @patch("app.api.recordings.RecorderManager.get_instance")
     @patch("app.api.recordings.SessionManager.end_session")
     @patch("app.api.recordings.broadcast_event")
@@ -359,7 +309,7 @@ class TestRecordingsApi:
         mock_end_session.assert_called_once_with("valid_id")
         mock_broadcast.assert_called_once()
 
-    @patch("app.api.recordings.sanitize_basic")
+    @patch("app.api.recordings.validate_channel_key")
     def test_channel_stop_invalid_id(self, mock_sanitize, client):
         """POST /api/channel/{id}/stop가 유효하지 않은 ID에 400 반환."""
         mock_sanitize.side_effect = ValueError("too long")
