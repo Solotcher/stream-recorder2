@@ -25,6 +25,7 @@ from scripts.remuxer import (
     STATUS_KEY,
     RemuxConfig,
     RemuxWorker,
+    integrity,
 )
 
 
@@ -377,7 +378,6 @@ def test_retry_gives_up_after_max_retries(tmp_path, fake_redis, monkeypatch):
     )
     fake_redis.hset("remuxer:failures", str(ts), payload)
 
-    monkeypatch.setattr(worker, "wait_stable", lambda p: True)
     _setup_remux_failure(tmp_path, worker, monkeypatch, partial=False)
 
     worker.process(str(ts))
@@ -385,7 +385,7 @@ def test_retry_gives_up_after_max_retries(tmp_path, fake_redis, monkeypatch):
     assert worker.retry_queue.empty(), "상한 도달 파일이 재시도 큐에 재등록됐다"
 
 
-def test_submit_uses_bounded_pool(fake_redis, monkeypatch):
+def test_submit_uses_bounded_pool(fake_redis, monkeypatch, tmp_path):
     """submit은 파일당 스레드 대신 CONCURRENCY 크기 고정 풀로 제출한다(검수 I10)."""
     from concurrent.futures import ThreadPoolExecutor
 
@@ -395,6 +395,86 @@ def test_submit_uses_bounded_pool(fake_redis, monkeypatch):
 
     submitted = []
     monkeypatch.setattr(worker.executor, "submit", lambda fn, *a: submitted.append(fn))
-    worker.submit("/app/output/a.ts")
+    monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
+    ts = tmp_path / "a.ts"
+    ts.write_bytes(b"legacy")
+    worker.submit(str(ts))
+    assert not submitted
+    worker._dispatch_ready(0)
+    assert not submitted
+    worker._dispatch_ready(worker.config.STABLE_CHECK)
 
     assert submitted == [worker.process], "제출이 고정 풀을 경유하지 않았다"
+
+
+def test_recording_never_occupies_pool_and_end_order_wins(fake_redis, tmp_path, monkeypatch):
+    worker = _make_worker(fake_redis)
+    monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
+    monkeypatch.setattr(worker.config, "CONCURRENCY", 1)
+    monkeypatch.setattr(worker.config, "STABLE_CHECK", 30)
+    dispatched = []
+    monkeypatch.setattr(worker.executor, "submit", lambda fn, path: dispatched.append(path))
+    long, later, first = (tmp_path / name for name in ("long.ts", "a.ts", "z.ts"))
+    for path in (long, later, first):
+        assert integrity.protect(tmp_path, path, "recording")
+        path.write_bytes(b"recording")
+        worker.submit(str(path))
+        worker.submit(str(path))
+    assert dispatched == []
+    worker._dispatch_ready(0)
+    worker._dispatch_ready(60)
+    assert not dispatched and not worker.processing_files
+    with monkeypatch.context() as clock:
+        clock.setattr(integrity.time, "time", lambda: 100)
+        assert integrity.protect(tmp_path, first, "pending")
+        clock.setattr(integrity.time, "time", lambda: 101)
+        assert integrity.protect(tmp_path, later, "pending")
+    worker._dispatch_ready(65)
+    assert dispatched == [str(first)]
+    assert worker._status[str(later)]["state"] == "queued"
+    assert str(long) not in worker._status
+    worker._remove_status(str(first))
+    worker._dispatch_ready(70)
+    assert dispatched == [str(first), str(later)]
+
+
+def test_growing_file_partial_and_missing_do_not_take_slots(tmp_path, fake_redis, monkeypatch):
+    worker = _make_worker(fake_redis)
+    monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
+    monkeypatch.setattr(worker.config, "STABLE_CHECK", 30)
+    dispatched = []
+    monkeypatch.setattr(worker.executor, "submit", lambda fn, path: dispatched.append(path))
+    growing = tmp_path / "growing.ts"
+    partial = tmp_path / "partial.ts"
+    gone = tmp_path / "gone.ts"
+    for path in (growing, partial, gone, tmp_path / "direct.mp4"):
+        path.write_bytes(b"test")
+    assert integrity.protect(tmp_path, partial, "partial")
+    worker.scan_existing()
+    worker._dispatch_ready(0)
+    growing.write_bytes(b"changed")
+    gone.unlink()
+    worker._dispatch_ready(30)
+    assert not dispatched
+    worker._dispatch_ready(60)
+    assert dispatched == [str(growing)]
+    assert partial.read_bytes() == b"test"
+
+
+def test_changed_after_assignment_returns_to_observation(tmp_path, fake_redis, monkeypatch):
+    worker = _make_worker(fake_redis)
+    monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
+    monkeypatch.setattr(worker.config, "STABLE_CHECK", 30)
+    monkeypatch.setattr(worker.executor, "submit", lambda *args: None)
+    monkeypatch.setattr(worker, "remux", lambda path: pytest.fail("변경된 원본 처리 금지"))
+    path = tmp_path / "changing.ts"
+    path.write_bytes(b"one")
+    worker.submit(str(path))
+    worker._dispatch_ready(0)
+    worker._dispatch_ready(30)
+    assert str(path) in worker.processing_files
+    path.write_bytes(b"changed")
+    worker.process(str(path))
+    assert not worker.processing_files
+    assert str(path) in worker._candidates and worker.retry_queue.empty()
+    assert path.read_bytes() == b"changed"

@@ -113,12 +113,12 @@ def send_telegram_error(channel_name: str, context: str, error_msg: str):
 class RemuxWorker:
     def __init__(self, config: RemuxConfig):
         self.config = config
-        self.semaphore = threading.Semaphore(self.config.CONCURRENCY)
+        self._candidates = {}
         # 고정 워커풀 (검수 I10) — 백로그 시 파일당 스레드 무한 생성을 막는다
         self.executor = ThreadPoolExecutor(max_workers=self.config.CONCURRENCY)
         self.retry_queue = queue.Queue()
         self.running = True
-        self.processing_files = set()  # 동시 처리 중복 방지
+        self.processing_files = {}  # 실행 경로와 배정 시점 파일 식별값
         self.lock = threading.Lock()
         self._publish_lock = threading.Lock()
         # Redis 보고 상태 (지연 연결 — Redis 부재가 리먹스에 영향 없어야 함)
@@ -189,9 +189,12 @@ class RemuxWorker:
             entry["sample"] = sample
         self._publish_status()
 
-    def _remove_status(self, ts_path: str):
+    def _remove_status(self, ts_path: str, *, observe_again=False):
         """처리 종료(성공/실패/대상 아님) 시 상태에서 제거."""
         with self.lock:
+            self.processing_files.pop(ts_path, None)
+            if observe_again and self.running:
+                self._candidates[ts_path] = None
             popped = self._status.pop(ts_path, None)
         if popped is not None:
             self._publish_status()
@@ -334,24 +337,30 @@ class RemuxWorker:
             return False
         return "fixed_" not in base
 
-    def wait_stable(self, path: str) -> bool:
-        if not os.path.exists(path):
-            return False
-        init_size = os.path.getsize(path)
-        time.sleep(self.config.STABLE_CHECK)
-        if not os.path.exists(path):
-            return False
-        new_size = os.path.getsize(path)
+    def _discard_candidate(self, path):
+        with self.lock:
+            self._candidates.pop(path, None)
 
-        while init_size != new_size:
-            init_size = new_size
-            time.sleep(self.config.STABLE_CHECK)
-            if not os.path.exists(path):
-                return False
-            new_size = os.path.getsize(path)
-            if not self.running:
-                return False
-        return True
+    def _ready_time(self, path, previous, now):
+        """파일이 안정되고 녹화 보호가 풀렸을 때만 종료 시각을 반환한다."""
+        if self.is_remuxed(path) or os.path.islink(path):
+            self._discard_candidate(path)
+            return None
+        identity = integrity._identity(path)
+        if not previous or previous[0] != identity:
+            with self.lock:
+                self._candidates[path] = (identity, now)
+            return None
+        if now - previous[1] < self.config.STABLE_CHECK:
+            return None
+        record = integrity._read(self.config.WATCH_DIR, path)
+        phase = record.get("phase")
+        if phase == "recording":
+            return None
+        if phase == "partial":
+            self._discard_candidate(path)
+            return None
+        return float(record["updated"]) if phase == "pending" else identity[3] / 1e9
 
     def remux(self, ts_path: str) -> bool:
         root = self.config.WATCH_DIR
@@ -488,43 +497,65 @@ class RemuxWorker:
             logger.warning(f"부분 mp4 제거 실패 {mp4_path}: {e}")
 
     def process(self, ts_path: str):
-        if not self.running:
-            return
-
-        if not self.is_valid_target(ts_path) or self.is_remuxed(ts_path):
-            self._clear_processing(ts_path)
-            return
-
-        self._set_status(ts_path, "queued")  # 안정화 대기/세마포어 대기 포함
-
-        if self.wait_stable(ts_path):
-            with self.semaphore:
-                if self.running:
-                    success = self.remux(ts_path)
-                    if not success and self.running:
-                        if self._failure_retries(ts_path) >= self.config.MAX_RETRIES:
-                            logger.warning(
-                                f"재시도 한도 초과({self.config.MAX_RETRIES}회) — 포기: {ts_path}"
-                            )
-                        else:
-                            logger.warning(f"리먹싱을 다시 시도하기 위해 큐에 추가: {ts_path}")
-                            self.retry_queue.put((time.time() + self.config.RETRY_DELAY, ts_path))
-
-        self._clear_processing(ts_path)
-
-    def _clear_processing(self, ts_path: str):
-        with self.lock:
-            if ts_path in self.processing_files:
-                self.processing_files.remove(ts_path)
-        self._remove_status(ts_path)
+        changed = False
+        try:
+            if not self.running or not self.is_valid_target(ts_path) or self.is_remuxed(ts_path):
+                return
+            with self.lock:
+                expected = self.processing_files.get(ts_path)
+            if expected and expected != integrity._identity(ts_path):
+                changed = True
+                return
+            if self.remux(ts_path) or not self.running:
+                return
+            if self._failure_retries(ts_path) >= self.config.MAX_RETRIES:
+                logger.warning("리먹싱 재시도 한도 초과")
+            else:
+                self.retry_queue.put((time.time() + self.config.RETRY_DELAY, ts_path))
+        finally:
+            self._remove_status(ts_path, observe_again=changed)
 
     def submit(self, ts_path: str):
+        if not self.running or not self.is_valid_target(ts_path):
+            return
         with self.lock:
-            if ts_path in self.processing_files:
-                return
-            self.processing_files.add(ts_path)
+            if ts_path not in self.processing_files:
+                self._candidates.setdefault(ts_path, None)
 
-        self.executor.submit(self.process, ts_path)
+    def _dispatch_ready(self, now):
+        """재시도 루프 한 곳에서만 후보를 정렬하고 빈 자리만 배정한다."""
+        with self.lock:
+            candidates = list(self._candidates.items())
+        ready = []
+        for path, previous in candidates:
+            try:
+                ended = self._ready_time(path, previous, now)
+            except FileNotFoundError:
+                self._discard_candidate(path)
+            except integrity.ERRORS as exc:
+                logger.warning("리먹싱 후보 확인 보류: %s", type(exc).__name__)
+            else:
+                if ended is not None:
+                    ready.append((ended, path))
+        self._assign_ready([path for _, path in sorted(ready)])
+
+    def _assign_ready(self, paths):
+        with self.lock:
+            waiting = set(self._status) - self.processing_files.keys()
+            for path in waiting.difference(paths):
+                del self._status[path]
+            for path in paths:
+                self._status.setdefault(
+                    path, dict(state="queued", phase="waiting", percent=0.0, progress_known=False)
+                )
+            slots = max(0, self.config.CONCURRENCY - len(self.processing_files))
+            selected = paths[:slots] if self.running else []
+            for path in selected:
+                self.processing_files[path] = self._candidates.pop(path)[0]
+        if waiting != set(paths):
+            self._publish_status()
+        for path in selected:
+            self.executor.submit(self.process, path)
 
     def scan_existing(self):
         logger.info(f"기존 .ts 파일 스캔 시작: {self.config.WATCH_DIR}")
@@ -550,6 +581,7 @@ class RemuxWorker:
             for _, ts_path in to_process:
                 self.submit(ts_path)
 
+            self._dispatch_ready(time.monotonic())
             time.sleep(5)
 
 
@@ -567,8 +599,6 @@ class TsFileHandler(FileSystemEventHandler):
         if event.is_directory:
             return
         if self.worker.is_valid_target(event.src_path):
-            # 파일이 커지는 중이면 이미 wait_stable 등에서 처리중이거나
-            # 새롭게 수정된 경우 큐에 submit 하여 처리되도록 유도 (중복방지됨)
             self.worker.submit(event.src_path)
 
 
