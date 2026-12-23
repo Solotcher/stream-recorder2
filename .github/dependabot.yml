@@ -10,8 +10,8 @@ updates:
     groups:
       pip-safe-updates:
         update-types:
-          - "version-update:semver-patch"
-          - "version-update:semver-minor"
+          - "patch"
+          - "minor"
     ignore:
       # 의도 핀 — 자동 갱신 대상에서 제외(갱신은 수동 검증 후)
       - dependency-name: "streamlink" # 8.2.1 — urllib3 monkeypatch 버그 회피 핀

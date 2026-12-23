@@ -52,8 +52,8 @@ class TestSetSecurePermissions:
 
 
 class TestLoadAllCookies:
-    @patch("app.utils.cookie_manager.os.path.exists", return_value=False)
-    def test_returns_empty_dict_when_file_missing(self, _):
+    def test_returns_empty_dict_when_file_missing(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("app.utils.cookie_manager.COOKIE_FILE", str(tmp_path / "missing.json"))
         assert load_all_cookies() == {}
 
     @patch("app.utils.cookie_manager.os.path.exists", return_value=True)
@@ -102,16 +102,34 @@ class TestVerifyCookieFilePermissions:
 
 
 class TestSaveAllCookies:
-    @patch("builtins.open", new_callable=mock_open)
-    @patch("app.utils.cookie_manager._set_secure_permissions")
-    def test_saves_successfully(self, mock_perm, mock_file):
+    def test_saves_successfully(self, tmp_path, monkeypatch):
+        path = tmp_path / "cookies.json"
+        monkeypatch.setattr("app.utils.cookie_manager.COOKIE_FILE", str(path))
         data = {"chzzk": {"NID_AUT": "abc"}}
         assert save_all_cookies(data) is True
-        mock_perm.assert_called_once()
+        assert load_all_cookies() == data
+        if os.name == "posix":
+            assert path.stat().st_mode & 0o077 == 0
 
-    @patch("builtins.open", side_effect=PermissionError("denied"))
-    def test_returns_false_on_write_error(self, mock_file):
-        assert save_all_cookies({"chzzk": {}}) is False
+    def test_returns_false_on_write_error(self, tmp_path, monkeypatch):
+        path = tmp_path / "cookies.json"
+        path.write_bytes(b'{"kick":{}}')
+        monkeypatch.setattr("app.utils.cookie_manager.COOKIE_FILE", str(path))
+        with patch("app.utils.cookie_manager.os.replace", side_effect=PermissionError):
+            assert save_all_cookies({"chzzk": {}}) is False
+        assert path.read_bytes() == b'{"kick":{}}'
+        assert list(tmp_path.iterdir()) == [path]
+
+    def test_warning_only_on_permission_change(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("app.utils.cookie_manager.COOKIE_FILE", str(tmp_path / "cookies.json"))
+        with (
+            patch("app.utils.cookie_manager.os.stat") as stat,
+            patch("app.utils.cookie_manager.logger.warning") as warn,
+        ):
+            for mode in (0o777, 0o777, 0o600, 0o777):
+                stat.return_value.st_mode = mode
+                _verify_cookie_file_permissions()
+        assert warn.call_count == 2
 
 
 # ═══════════════════════════════════════════════════════════════════════════

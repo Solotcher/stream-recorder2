@@ -1,11 +1,13 @@
 import contextlib
 import json
 import os
+from tempfile import NamedTemporaryFile
 
 from app.core.config import settings
 from app.core.logger import logger
 
 COOKIE_FILE = os.path.join(settings.DATA_DIR, "cookies.json")
+_last_permission_state: tuple[str, int] | None = None
 
 
 def _set_secure_permissions(file_path: str) -> None:
@@ -17,40 +19,64 @@ def _set_secure_permissions(file_path: str) -> None:
         os.chmod(file_path, 0o600)
 
 
-def load_all_cookies() -> dict[str, dict[str, str]]:
+def load_all_cookies(*, strict: bool = False) -> dict[str, dict[str, str]]:
     """모든 플랫폼의 쿠키 딕셔너리 리드. 쿠키 파일 권한 검증."""
-    if not os.path.exists(COOKIE_FILE):
-        return {}
     try:
-        _verify_cookie_file_permissions()
         with open(COOKIE_FILE, encoding="utf-8") as f:
-            return json.load(f)
+            _verify_cookie_file_permissions()
+            data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("쿠키 형식 오류")
+            return data
+    except FileNotFoundError:
+        return {}
     except Exception as e:
-        logger.error(f"쿠키 파일 로드 실패: {e}")
+        logger.error("쿠키 파일 로드 실패: %s", type(e).__name__)
+        if strict:
+            raise OSError("기존 쿠키를 읽을 수 없습니다.") from e
         return {}
 
 
 def _verify_cookie_file_permissions() -> None:
-    """쿠키 파일이 0o600 미만이면 경고."""
-    if not hasattr(os, "stat"):
-        return
+    """파일 접근 권한이 바뀔 때만 경고한다."""
+    global _last_permission_state
     try:
-        st = os.stat(COOKIE_FILE)
-        mode = st.st_mode & 0o777
-        if mode & 0o044:
-            logger.warning(f"쿠키 파일 권한이 너무 느슨합니다 (현재={oct(mode)}). chmod 600 권장.")
+        mode = os.stat(COOKIE_FILE).st_mode & 0o777
     except OSError:
-        pass
+        return
+    if _last_permission_state == (COOKIE_FILE, mode):
+        return
+    _last_permission_state = (COOKIE_FILE, mode)
+    if mode & 0o066:
+        logger.warning(
+            "쿠키 파일 권한 확인 필요 (%s). 호스트의 데이터 폴더 및 파일 접근 권한을 확인하세요.",
+            oct(mode),
+        )
 
 
 def save_all_cookies(cookie_data: dict[str, dict[str, str]]) -> bool:
+    """같은 폴더에서 저장을 마친 후에만 기존 쿠키를 교체한다."""
+    temp = None
     try:
-        with open(COOKIE_FILE, "w", encoding="utf-8") as f:
+        with NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=os.path.dirname(COOKIE_FILE),
+            prefix="runtime_cookies_",
+            delete=False,
+        ) as f:
+            temp = f.name
+            _set_secure_permissions(temp)
             json.dump(cookie_data, f, indent=4, ensure_ascii=False)
-        _set_secure_permissions(COOKIE_FILE)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, COOKIE_FILE)
         return True
-    except Exception as e:
-        logger.error(f"쿠키 파일 저장 실패: {e}")
+    except (OSError, TypeError, ValueError) as e:
+        if temp:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temp)
+        logger.error("쿠키 파일 저장 실패: %s", type(e).__name__)
         return False
 
 
@@ -61,9 +87,10 @@ def get_platform_cookies(platform: str) -> dict[str, str]:
 
 
 def update_platform_cookies(platform: str, new_cookies: dict[str, str]) -> None:
-    data = load_all_cookies()
+    data = load_all_cookies(strict=True)
     data[platform] = new_cookies
-    save_all_cookies(data)
+    if not save_all_cookies(data):
+        raise OSError("쿠키 저장 실패")
     logger.info(f"{platform} 플랫폼 쿠키가 업데이트 되었습니다.")
 
 

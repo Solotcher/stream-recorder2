@@ -2,6 +2,7 @@
 시스템 상태 조회(Health Check) 및 메트릭 API 엔드포인트.
 """
 
+import asyncio
 from time import monotonic as _monotonic
 
 from fastapi import APIRouter
@@ -19,10 +20,17 @@ router = APIRouter(tags=["Monitoring"])
 _HEALTH_CACHE_TTL_SECONDS = 8.0
 _health_cache: dict | None = None
 _health_cached_at: float = 0.0
+_health_lock = asyncio.Lock()
 
 
 @router.get("/health")
 async def health_check():
+    """동시 대시보드 조회만 묶고 준비 상태 검사는 독립 실행한다."""
+    async with _health_lock:
+        return await _cached_health()
+
+
+async def _cached_health():
     global _health_cache, _health_cached_at
     now = _monotonic()
     if _health_cache is not None and (now - _health_cached_at) < _HEALTH_CACHE_TTL_SECONDS:

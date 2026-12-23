@@ -533,38 +533,29 @@ class TsFileHandler(FileSystemEventHandler):
             self.worker.submit(event.src_path)
 
 
-def _acquire_runtime_guard():
-    """앱 이미지 환경에서는 RuntimeGuard로 중복 실행을 막는다.
-
-    remuxer는 표준 라이브러리만으로도 단독 실행 가능해야 하므로,
-    앱 의존성이 없으면 경고 후 가드 없이 계속한다.
-    """
-    try:
-        from app.utils.runtime_guard import RuntimeAlreadyRunningError, RuntimeGuard
-    except ImportError:
-        logger.warning("RuntimeGuard 미사용(앱 의존성 없음) - 중복 실행 감시 비활성")
-        return None
-    try:
-        return RuntimeGuard(mode="remuxer").acquire()
-    except RuntimeAlreadyRunningError as exc:
-        logger.error(f"중복 실행 차단: {exc}")
-        sys.exit(1)
-
-
 def main():
+    """출력 폴더를 공유하는 모든 작업자 중 하나만 변환을 수행한다."""
     config = RemuxConfig()
+    root = Path(config.WATCH_DIR)
+    root.mkdir(parents=True, exist_ok=True)
+    with integrity.claim(root, root / ".remuxer") as held:
+        if not held:
+            logger.error("변환 작업자 중복 실행 또는 공유 폴더 잠금 실패")
+            sys.exit(1)
+        worker = RemuxWorker(config)
+        try:
+            _run_worker(config, worker)
+        finally:
+            worker.running = False
+            worker.executor.shutdown(wait=True, cancel_futures=True)
 
-    _acquire_runtime_guard()
 
-    if not os.path.exists(config.WATCH_DIR):
-        os.makedirs(config.WATCH_DIR, exist_ok=True)
-
-    worker = RemuxWorker(config)
+def _run_worker(config: RemuxConfig, worker: RemuxWorker):
+    """공유 잠금을 보유한 상태에서 기존 파일 및 신규 작업을 감시한다."""
 
     def signal_handler(signum, frame):
         logger.info("SIGTERM/SIGINT 수신. 리먹서 종료 중...")
         worker.running = False
-        worker.executor.shutdown(wait=False, cancel_futures=True)
         sys.exit(0)
 
     signal.signal(signal.SIGINT, signal_handler)

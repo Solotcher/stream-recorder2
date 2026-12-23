@@ -206,6 +206,16 @@ check('채널 등록 성공 본문', !!chOk && chOk.body.platform === 'youtube' 
 check('채널 등록 성공 시 입력 비움', el('modal_channel_id').value === '', el('modal_channel_id').value);
 
 // ─── 결과 ───
+const originalFetch = globalThis.fetch;
+for (const [free_gb, label] of [[116, '사용량 주의'], [9, '공간 부족'], [4, '신규 녹화 차단']]) {
+    const disk = { percent_used: 87.48, free_gb, total_gb: 930 };
+    globalThis.fetch = async (url, options) => url.endsWith('/health')
+        ? { json: async () => ({ components: { disk } }) } : originalFetch(url, options);
+    await api.fetchSummary();
+    check(label, el('stat-disk-sub').textContent.includes(label));
+}
+globalThis.fetch = originalFetch;
+
 if (failures.length) {
     console.error(`실패 ${failures.length}건:`);
     for (const f of failures) console.error(`  - ${f}`);

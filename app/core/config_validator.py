@@ -88,8 +88,10 @@ def _validate_dependencies(warnings: list[str], info: list[str]) -> None:
         ("yt-dlp", settings.YTDLP_PATH),
         ("rclone", settings.RCLONE_PATH),
     ]:
+        if label == "rclone" and not settings.RCLONE_REMOTE.strip():
+            continue
         result = _check_executable(label, path)
-        if "찾을 수 없습니다" in result:
+        if not path or "찾을 수 없습니다" in result:
             warnings.append(result)
         else:
             info.append(result)
@@ -107,22 +109,25 @@ def _validate_channels(warnings: list[str], info: list[str]) -> int:
     channel_count = 0
     try:
         from app.utils.channel_db import get_all_channels
+        from app.utils.safe_id import get_all_supported_platforms
 
-        channels = get_all_channels()
-        if channels:
-            channel_count = len(channels)
-            seen = set()
-            for ch in channels:
-                cid = str(getattr(ch, "id", "") or getattr(ch, "channel_id", "") or "").strip()
-                platform = str(getattr(ch, "platform", "") or "").strip().lower()
-                if not cid:
-                    warnings.append("채널 중 id가 비어 있는 항목이 있습니다.")
-                elif cid in seen:
-                    warnings.append(f"중복 채널 id 감지: {cid}")
-                else:
-                    seen.add(cid)
-                if not platform:
-                    warnings.append(f"{cid or '?'}: platform 필드가 없습니다.")
+        supported = get_all_supported_platforms()
+        seen = set()
+        for ch in get_all_channels():
+            platform = str(ch.get("platform") or "").strip().lower()
+            if platform and platform not in supported:
+                continue
+            channel_count += 1
+            cid = str(ch.get("id") or "").strip()
+            if not cid:
+                warnings.append("채널 중 id가 비어 있는 항목이 있습니다.")
+            elif cid in seen:
+                warnings.append(f"중복 채널 id 감지: {cid}")
+            else:
+                seen.add(cid)
+            if not platform:
+                warnings.append(f"{cid or '?'}: platform 필드가 없습니다.")
+        if channel_count:
             info.append(f"채널 {channel_count}개 로드 완료")
         else:
             info.append("등록된 채널이 없습니다.")

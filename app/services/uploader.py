@@ -9,7 +9,7 @@ _REMOTE_DISABLED_WARNING = "RCLONE_REMOTE가 설정되어 있지 않아 업로�
 
 
 async def upload_file(file_path: str, channel_name: str) -> None:
-    if not settings.RCLONE_REMOTE:
+    if not settings.RCLONE_REMOTE.strip():
         logger.info(_REMOTE_DISABLED_WARNING)
         return
 
