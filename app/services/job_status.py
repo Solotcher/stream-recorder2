@@ -35,7 +35,15 @@ def _get_sync_redis():
     return sync_redis.from_url(settings.REDIS_URL, decode_responses=True)
 
 
-def report_job(kind: str, path: str, state: str, percent: float = 0.0, detail: str = "") -> None:
+def report_job(
+    kind: str,
+    path: str,
+    state: str,
+    percent: float = 0.0,
+    detail: str = "",
+    *,
+    phase: str | None = None,
+) -> None:
     """변환/병합 작업 상태를 Redis에 기록한다 (동기).
 
     vod_progress와 동일한 Redis-absorb 패턴: 모든 예외는 warning 로그 후 무시 —
@@ -49,6 +57,8 @@ def report_job(kind: str, path: str, state: str, percent: float = 0.0, detail: s
         "detail": detail,
         "updated_at": time.time(),
     }
+    if phase:
+        payload.update(phase=phase, progress_known=False)
     ttl = RUNNING_TTL_SECONDS if state == "running" else TERMINAL_TTL_SECONDS
     try:
         client = _get_sync_redis()
@@ -74,6 +84,10 @@ def _touch_running(kind: str, path: str) -> None:
             return
         payload = json.loads(raw)
         if payload.get("state") in ("completed", "failed"):
+            return
+        if kind == "integrity":
+            # 검사 단계가 바뀌어도 이전 스냅샷으로 덮어쓰지 않는다.
+            client.expire(key, RUNNING_TTL_SECONDS)
             return
         payload["state"] = "running"
         payload["updated_at"] = time.time()

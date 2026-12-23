@@ -120,6 +120,7 @@ class RemuxWorker:
         self.running = True
         self.processing_files = set()  # 동시 처리 중복 방지
         self.lock = threading.Lock()
+        self._publish_lock = threading.Lock()
         # Redis 보고 상태 (지연 연결 — Redis 부재가 리먹스에 영향 없어야 함)
         self._redis = None
         self._redis_ok = None  # None=미확인, True=정상, False=장애 (전이 시에만 로그)
@@ -167,16 +168,17 @@ class RemuxWorker:
 
     # ── 현재 작업 보고 (remuxer:status) ──────────────────────────────────
 
-    def _set_status(self, ts_path: str, state: str, size: int = 0):
+    def _set_status(self, ts_path: str, state: str, size: int = 0, *, phase=None, output=None):
         """파일 상태를 갱신하고 즉시 발행 (queued 진입 / 변환 시작 시 호출)."""
         with self.lock:
-            entry = self._status.get(ts_path)
-            if entry is None:
-                entry = {"percent": 0.0}
-                self._status[ts_path] = entry
-            entry["state"] = state
-            if size:
-                entry["size"] = size
+            self._status[ts_path] = {
+                "state": state,
+                "phase": phase or ("waiting" if state == "queued" else state),
+                "size": size,
+                "output": output,
+                "percent": 0.0,
+                "progress_known": False,
+            }
         self._publish_status()
 
     def _remove_status(self, ts_path: str):
@@ -187,10 +189,21 @@ class RemuxWorker:
             self._publish_status()
 
     def _publish_status(self):
+        with self._publish_lock:
+            self._publish_snapshot()
+
+    def _publish_snapshot(self):
         """현재 작업 스냅샷을 remuxer:status에 TTL 60초로 발행."""
         with self.lock:
             entries = [
-                {"file": path, "state": entry["state"], "percent": entry["percent"]}
+                {
+                    "file": path,
+                    "state": entry["state"],
+                    "percent": entry["percent"],
+                    "phase": entry["phase"],
+                    "progress_known": entry["progress_known"],
+                    "updated_at": time.time(),
+                }
                 for path, entry in self._status.items()
             ]
         payload = json.dumps(entries, ensure_ascii=False)
@@ -203,13 +216,15 @@ class RemuxWorker:
     def _update_progress_percents(self):
         """변환 중 파일의 percent를 출력 크기 성장 기반으로 추정 (단조 유지)."""
         with self.lock:
-            for path, entry in self._status.items():
-                if entry["state"] != "remuxing" or not entry.get("size"):
+            for entry in self._status.values():
+                if not entry.get("output") or not entry.get("size"):
                     continue
                 try:
-                    mp4_size = os.path.getsize(path[:-3] + ".mp4")
+                    mp4_size = os.path.getsize(entry["output"])
                 except OSError:
+                    entry["progress_known"] = False
                     continue
+                entry["progress_known"] = mp4_size > 0
                 percent = min(99.0, mp4_size / entry["size"] * 100.0)
                 entry["percent"] = max(entry["percent"], percent)
 
@@ -337,7 +352,11 @@ class RemuxWorker:
         if not integrity.has_space(root, [ts_path]):
             self._record_failure(ts_path, "저장 공간 부족 또는 확인 불가")
             return False
-        if integrity.verify(root, ts_path)["state"] != "ok":
+
+        def report_phase(phase):
+            self._set_status(ts_path, "remuxing", phase=phase)
+
+        if integrity.verify(root, ts_path, on_phase=report_phase)["state"] != "ok":
             detail = integrity.describe(root, ts_path)
             self._record_failure(ts_path, detail)
             return False
@@ -362,7 +381,7 @@ class RemuxWorker:
         timeout = 300 + int(file_size_gb * 120)
 
         logger.info(f"리먹싱 시작: {ts_path}")
-        self._set_status(ts_path, "remuxing", size=file_size)
+        self._set_status(ts_path, "remuxing", size=file_size, output=mp4_path)
         cmd = [
             "ffmpeg",
             "-n",
@@ -385,9 +404,12 @@ class RemuxWorker:
             if proc.returncode == 0:
                 mp4_size = os.path.getsize(mp4_path) if os.path.exists(mp4_path) else 0
                 if mp4_size >= self.config.MIN_SIZE:
+                    report_phase("finalizing")
                     os.link(mp4_path, final)
                     self._remove_partial(mp4_path)
-                    if not integrity.finish_generated(root, [ts_path], final):
+                    if not integrity.finish_generated(
+                        root, [ts_path], final, on_phase=report_phase
+                    ):
                         self._record_failure(ts_path, integrity.describe(root, ts_path, final))
                         return False
                     mp4_path = final

@@ -173,7 +173,7 @@ def _diagnose(result, track):
     return {"state": "damaged", "track": track, "position": times[-1].decode() if times else None}
 
 
-def _verify_locked(root, path, require_audio=False):
+def _verify_locked(root, path, require_audio=False, on_phase=None, phase="checking_source"):
     path = Path(path)
     old = _read(root, path)
     if old.get("phase") in ("recording", "partial"):
@@ -184,7 +184,11 @@ def _verify_locked(root, path, require_audio=False):
     else:
         _write(root, path, phase="checking", identity=identity)
         try:
+            if on_phase:
+                on_phase("waiting_check")
             with _lock(_record(root, path)[0].parent / "decoder.lock", wait=True):
+                if on_phase:
+                    on_phase(phase)
                 result = _inspect(path)
         except ERRORS as exc:
             result = {"state": "failed", "reason": type(exc).__name__}
@@ -204,12 +208,12 @@ def _verify_locked(root, path, require_audio=False):
     return result
 
 
-def verify(root, path, require_audio=False):
+def verify(root, path, require_audio=False, *, on_phase=None):
     """전체 디코딩 판정을 기록한다. 이것만으로 삭제를 허용하지 않는다."""
     with claim(root, path) as held:
         if held:
             try:
-                return _verify_locked(root, path, require_audio)
+                return _verify_locked(root, path, require_audio, on_phase)
             except ERRORS as exc:
                 logger.warning("녹화 검사 불가: %s", type(exc).__name__)
     return FAILED.copy()
@@ -317,7 +321,7 @@ def finish_generated(root, sources, target, **kwargs):
     return False
 
 
-def finish(root, sources, target, *, retain=False, require_audio=False):
+def finish(root, sources, target, *, retain=False, require_audio=False, on_phase=None):
     """모든 입력과 결과가 동일한 상태로 검사를 통과해야 해제한다."""
     paths = list(dict.fromkeys(Path(p) for p in [*sources, target]))
     target = Path(target)
@@ -333,9 +337,15 @@ def finish(root, sources, target, *, retain=False, require_audio=False):
                     and old.get("identity") != _identity(p)
                 ):
                     return False
-            results = [_verify_locked(root, p) for p in paths if p != target]
+            results = [_verify_locked(root, p, on_phase=on_phase) for p in paths if p != target]
             results.append(
-                _verify_locked(root, target, require_audio or any(r.get("audio") for r in results))
+                _verify_locked(
+                    root,
+                    target,
+                    require_audio or any(r.get("audio") for r in results),
+                    on_phase,
+                    "checking_output",
+                )
             )
             if any(r["state"] != "ok" for r in results) or not all(
                 _matches(root, p, "held") for p in paths

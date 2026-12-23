@@ -34,12 +34,15 @@ def _get_redis():
     return aioredis.from_url(settings.REDIS_URL, decode_responses=True)
 
 
-async def _scan_app_jobs() -> list[dict]:
+async def _scan_app_jobs() -> list[dict] | None:
     """remux_job:* 키를 스캔해 작업 목록을 반환한다 (장애 시 빈 목록)."""
     try:
         client = _get_redis()
         try:
-            _, keys = await client.scan(match=f"{_REMUX_JOB_PREFIX}*", count=100)
+            cursor, keys = await client.scan(match=f"{_REMUX_JOB_PREFIX}*", count=100)
+            while cursor:
+                cursor, more = await client.scan(cursor, match=f"{_REMUX_JOB_PREFIX}*", count=100)
+                keys.extend(more)
             if not keys:
                 return []
             values = await client.mget(keys)
@@ -56,10 +59,10 @@ async def _scan_app_jobs() -> list[dict]:
             await client.aclose()
     except Exception as exc:
         logger.warning(f"[리먹스현황] 앱 작업 조회 실패 (빈 목록 반환): {exc}")
-        return []
+        return None
 
 
-async def _scan_remuxer_status() -> list[dict]:
+async def _scan_remuxer_status() -> list[dict] | None:
     """remuxer:status(JSON 배열 [{file, state, percent}])를 잡 목록 형태로 정규화한다.
 
     외부 remuxer 프로세스의 현재 작업(queued/remuxing)을 앱 잡과 같은 형태로
@@ -71,9 +74,9 @@ async def _scan_remuxer_status() -> list[dict]:
             raw = await client.get(REMUXER_STATUS_KEY)
         finally:
             await client.aclose()
-        entries = json.loads(raw) if raw else []
+        entries = json.loads(raw) if raw else None
         if not isinstance(entries, list):
-            return []
+            return None
         return [
             {
                 "kind": "remuxer",
@@ -81,17 +84,19 @@ async def _scan_remuxer_status() -> list[dict]:
                 "state": entry.get("state", ""),
                 "percent": entry.get("percent", 0.0),
                 "detail": "",
-                "updated_at": None,
+                "updated_at": entry.get("updated_at"),
+                "phase": entry.get("phase"),
+                "progress_known": entry.get("progress_known"),
             }
             for entry in entries
             if isinstance(entry, dict) and entry.get("file")
         ]
     except Exception as exc:
         logger.warning(f"[리먹스현황] 리먹서 상태 조회 실패 (무시): {exc}")
-        return []
+        return None
 
 
-async def _scan_remuxer_failures() -> list[dict]:
+async def _scan_remuxer_failures() -> list[dict] | None:
     """remuxer:failures 해시를 역직렬화한다 (field=경로 → {retries, ...})."""
     try:
         client = _get_redis()
@@ -108,7 +113,7 @@ async def _scan_remuxer_failures() -> list[dict]:
             await client.aclose()
     except Exception as exc:
         logger.warning(f"[리먹스현황] 리먹서 실패 조회 실패 (빈 목록 반환): {exc}")
-        return []
+        return None
 
 
 def _resolve_inside_output_dir(path: str) -> str | None:
@@ -127,12 +132,22 @@ def _resolve_inside_output_dir(path: str) -> str | None:
 @router.get("/remux/status")
 async def get_remux_status() -> dict[str, Any]:
     """리먹싱 현황 통합 조회 — Redis 장애 시에도 200 + 빈 배열."""
-    jobs = await _scan_app_jobs()
-    jobs += await _scan_remuxer_status()
+    app_jobs = await _scan_app_jobs()
+    remuxer = await _scan_remuxer_status()
+    jobs = (app_jobs or []) + (remuxer or [])
     # remuxer 항목은 updated_at=None → 0 취급 — 최신 앱 잡 뒤에 정렬
     jobs.sort(key=lambda job: job.get("updated_at") or 0, reverse=True)
     failures = await _scan_remuxer_failures()
-    return {"status": "success", "jobs": jobs, "remuxer_failures": failures}
+    return {
+        "status": "success",
+        "jobs": jobs,
+        "remuxer_failures": failures or [],
+        "sources_ok": {
+            "app_jobs": app_jobs is not None,
+            "remuxer": remuxer is not None,
+            "failures": failures is not None,
+        },
+    }
 
 
 @router.post("/remux/retry")

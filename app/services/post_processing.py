@@ -94,10 +94,15 @@ class DirectMp4Handler(PostProcessingHandler):
     async def handle(
         self, output_path: str, channel_name: str, platform: str, session_part: int = 0
     ) -> bool:
-        report_job("integrity", output_path, "running")
+        def report_phase(phase: str) -> None:
+            report_job("integrity", output_path, "running", phase=phase)
+
+        report_phase("waiting")
         stop = start_job_heartbeat("integrity", output_path)
         try:
-            ok = await asyncio.to_thread(integrity.finish, settings.OUTPUT_DIR, [], output_path)
+            ok = await asyncio.to_thread(
+                integrity.finish, settings.OUTPUT_DIR, [], output_path, on_phase=report_phase
+            )
         finally:
             stop()
         if not ok:

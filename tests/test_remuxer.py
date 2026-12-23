@@ -223,7 +223,9 @@ def test_status_publish_shape_and_ttl(fake_redis):
     entries = json.loads(value)
     assert {e["file"] for e in entries} == {"/app/output/a.ts", "/app/output/b.ts"}
     remuxing = next(e for e in entries if e["file"] == "/app/output/a.ts")
-    assert remuxing == {"file": "/app/output/a.ts", "state": "remuxing", "percent": 0.0}
+    assert remuxing["state"] == "remuxing" and remuxing["percent"] == 0
+    assert remuxing["phase"] == "remuxing" and not remuxing["progress_known"]
+    assert remuxing["updated_at"] > 0
     assert ttl == 60
 
     worker._remove_status("/app/output/b.ts")
@@ -244,12 +246,14 @@ def test_percent_tracks_output_growth_monotonic(tmp_path: Path, fake_redis):
     worker = _make_worker(fake_redis)
     ts = tmp_path / "a.ts"
     ts.write_bytes(b"x" * 1000)
-    worker._set_status(str(ts), "remuxing", size=1000)
-
-    mp4 = tmp_path / "a.mp4"
+    mp4 = tmp_path / "a.mp4.abc.tmp.mp4"
+    worker._set_status(str(ts), "remuxing", size=1000, output=str(mp4))
     mp4.write_bytes(b"y" * 500)
     worker._update_progress_percents()
     assert worker._status[str(ts)]["percent"] == pytest.approx(50.0)
+    worker._publish_status()
+    payload = fake_redis.strings[STATUS_KEY][0]
+    assert json.loads(payload)[0]["progress_known"] and ".tmp.mp4" not in payload
 
     mp4.write_bytes(b"y" * 2000)  # 입력보다 커져도 상한 99
     worker._update_progress_percents()

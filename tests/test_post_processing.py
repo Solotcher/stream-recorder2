@@ -18,7 +18,7 @@ from app.services.post_processing import (
 
 @pytest.fixture
 def valid_direct(monkeypatch):
-    monkeypatch.setattr("scripts.media_integrity.finish", lambda *args: True)
+    monkeypatch.setattr("scripts.media_integrity.finish", lambda *args, **kwargs: True)
 
 
 # ─── dispatch_post_processing ─────────────────────────────────────────────────
