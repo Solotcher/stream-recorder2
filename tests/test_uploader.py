@@ -42,9 +42,13 @@ def test_build_rclone_cmd():
 
 
 @pytest.mark.asyncio
-async def test_upload_remote_disabled():
+@pytest.mark.parametrize("remote", ["", "   "])
+async def test_upload_remote_disabled(remote):
     """upload_file returns early when RCLONE_REMOTE is not set."""
-    with patch("app.services.uploader.settings.RCLONE_REMOTE", ""):
+    with (
+        patch("app.services.uploader.settings.RCLONE_REMOTE", remote),
+        patch("app.services.uploader.integrity.claim", side_effect=AssertionError("disabled")),
+    ):
         from app.services.uploader import upload_file
 
         result = await upload_file("/path/file.mp4", "ch1")

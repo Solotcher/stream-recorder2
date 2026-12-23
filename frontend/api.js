@@ -964,14 +964,22 @@ function _setText(id, text) {
     if (el) el.textContent = text;
 }
 
-function _renderDisk(percent, freeGb, totalGb) {
+function _renderDisk(percent, freeGb, totalGb, space, status) {
+    const blocked = space ? space === 'blocked' : freeGb < 5;
+    const low = space ? space === 'low' : freeGb < 10;
+    const critical = blocked || status === 'critical' || percent > 95;
+    const warning = low || status === 'warning' || percent > 80;
+    const notice = blocked ? '신규 녹화 차단' : low ? '공간 부족' :
+        critical ? '사용량 위험' : warning ? '사용량 주의' : '';
     _setText('stat-disk-value', `${percent.toFixed(1)}%`);
-    _setText('stat-disk-sub', `여유 ${freeGb.toFixed(0)}\u00A0GB / 총 ${totalGb.toFixed(0)}\u00A0GB`);
+    const capacity = `여유 ${freeGb.toFixed(2)}\u00A0GB`;
+    _setText('stat-disk-sub', notice ? `${notice} · ${capacity}` :
+        `${capacity} / 총 ${totalGb.toFixed(0)}\u00A0GB`);
     const fill = document.getElementById('stat-disk-fill');
     if (fill) {
         fill.style.width = `${Math.min(percent, 100)}%`;
         fill.className = 'disk-bar-fill' +
-            (percent > 92 ? ' level-critical' : percent >= 80 ? ' level-warning' : '');
+            (critical ? ' level-critical' : warning ? ' level-warning' : '');
     }
 }
 
@@ -1020,7 +1028,8 @@ export async function fetchSummary() {
     if (health.status === 'fulfilled' && health.value?.components?.disk) {
         const disk = health.value.components.disk;
         if (typeof disk.percent_used === 'number') {
-            _renderDisk(disk.percent_used, disk.free_gb ?? 0, disk.total_gb ?? 0);
+            _renderDisk(disk.percent_used, disk.free_gb ?? 0, disk.total_gb ?? 0,
+                disk.recording_space, disk.status);
         } else {
             _setText('stat-disk-value', '–');
             _setText('stat-disk-sub', '디스크 정보 없음');

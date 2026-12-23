@@ -38,6 +38,8 @@ async def update_cookie(platform: str, req: CookieRequest) -> dict[str, Any]:
             "parsed_keys": list(parsed.keys()),
             "key_count": len(parsed),
         }
+    except OSError:
+        raise HTTPException(500, "쿠키 저장 실패: 기존 파일과 폴더 권한을 확인하세요.") from None
     except Exception as e:
         logger.error(f"쿠키 파싱 실패: {e}")
         raise HTTPException(status_code=400, detail="Invalid cookie format") from None

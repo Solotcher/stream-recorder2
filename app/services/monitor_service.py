@@ -75,9 +75,8 @@ async def check_celery_health() -> dict[str, Any]:
     def _ping() -> list:
         from app.worker.celery_app import celery_app
 
-        # 헬스체크는 5초 루프 봉쇄로 이벤트 루프 전체를 멈춰서는 안 된다:
-        # to_thread + 짧은 타임아웃(1.5s)으로 루프를 지킨다.
-        return celery_app.control.ping(timeout=1.5)
+        # 가용성 확인용 표본이다. 전체 워커 응답 대기 시간을 소모하지 않는다.
+        return celery_app.control.ping(timeout=1.5, limit=1)
 
     try:
         ping_result = await asyncio.to_thread(_ping)
@@ -113,10 +112,11 @@ async def check_disk_health() -> dict[str, Any]:
         result["used_gb"] = round(used_gb, 2)
         result["free_gb"] = round(free_gb, 2)
         result["percent_used"] = round(percent_used, 2)
+        result["recording_space"] = "blocked" if free_gb < 5 else "low" if free_gb < 10 else "ok"
 
         if percent_used > 95:
             result["status"] = "critical"
-        elif percent_used > 80:
+        elif percent_used > 80 or free_gb < 10:
             result["status"] = "warning"
     except Exception as exc:
         result["status"] = "error"
@@ -159,8 +159,10 @@ async def check_system_health() -> dict[str, Any]:
         "unhealthy": 3,
     }
     overall = "healthy"
-    for _name, comp in components.items():
+    for name, comp in components.items():
         comp_status = comp.get("status", "error")
+        if name == "disk" and comp_status == "warning" and comp.get("recording_space") == "ok":
+            continue
         if status_priority.get(comp_status, 3) > status_priority.get(overall, 0):
             overall_map = {
                 "ok": "healthy",
