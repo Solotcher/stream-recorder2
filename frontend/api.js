@@ -222,6 +222,7 @@ async function loadChannels() {
 }
 
 const inspectionLabels = new Map([
+    ['basic_ok', '기본 검사 통과'],
     ['ok', '정상'], ['pending', '검사 대기'], ['checking', '검사 중'],
     ['partial', '부분 녹화'], ['damaged', '손상'], ['failed', '검사 실패']
 ]);

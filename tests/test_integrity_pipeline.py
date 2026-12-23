@@ -97,6 +97,20 @@ def test_basic_rejects_empty_and_changed_output(trial, monkeypatch):
     assert not mi.can_release(trial.parent, target)
 
 
+def test_basic_retry_with_fresh_output_preserves_failed_result(trial, monkeypatch):
+    root = trial.parent
+    output = trial.with_suffix(".mp4")
+    output.write_bytes(b"first")
+    monkeypatch.setattr(mi, "_has_video", lambda p: False)
+    assert not mi.basic_generated(root, trial, mi.basic_source(root, trial), output)
+    assert not output.exists()
+    output.write_bytes(b"replacement")
+    monkeypatch.setattr(mi, "_has_video", lambda p: True)
+    assert mi.basic_generated(root, trial, mi.basic_source(root, trial), output)
+    assert next(root.glob("*.held")).read_bytes() == b"first"
+    assert not mi.can_release(root, output) and trial.exists()
+
+
 @pytest.mark.asyncio
 async def test_trial_holds_previously_queued_upload_and_auto_cleanup(trial, monkeypatch):
     monkeypatch.setattr(settings, "RCLONE_REMOTE", "dummy:")

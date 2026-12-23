@@ -111,7 +111,11 @@ def _state(path, identity):
         if phase in ("pending", "checking", "partial"):
             return phase
         if phase == "held":
-            return data["state"] if data.get("state") in ("damaged", "failed") else "pending"
+            return (
+                data["state"]
+                if data.get("state") in ("damaged", "failed", "basic_ok")
+                else "pending"
+            )
     except integrity.ERRORS:
         return "unknown"
     return "unknown"
@@ -130,7 +134,16 @@ def _snapshot():
             states = {_state(*file) for file in files}
             row["state"] = next(
                 s
-                for s in ("damaged", "failed", "partial", "unknown", "checking", "pending", "ok")
+                for s in (
+                    "damaged",
+                    "failed",
+                    "partial",
+                    "unknown",
+                    "checking",
+                    "pending",
+                    "basic_ok",
+                    "ok",
+                )
                 if s in states
             )
         rows.append(row.copy())

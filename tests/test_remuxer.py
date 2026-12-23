@@ -114,6 +114,23 @@ def test_trial_retains_both_and_reports_once(tmp_path, fake_redis, monkeypatch):
     assert len(completed) == 1 and completed[0]["phase"] == "basic_ok"
 
 
+def test_trial_protected_inputs_never_enter_pool(tmp_path, fake_redis, monkeypatch):
+    worker = _make_worker(fake_redis)
+    monkeypatch.setenv("SR2_BASIC_TRIAL", "1")
+    monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
+    monkeypatch.setattr(worker.executor, "submit", lambda *a: pytest.fail("보호 파일 배정"))
+    for state in ("failed", "damaged"):
+        path = tmp_path / f"{state}.ts"
+        path.write_bytes(b"protected")
+        integrity._write(
+            tmp_path, path, phase="held", state=state, identity=integrity._identity(path)
+        )
+        worker.submit(str(path))
+    worker._dispatch_ready(0)
+    worker._dispatch_ready(60)
+    assert not worker._candidates
+
+
 # ── 실패 기록 계약 (해시 remuxer:failures, 영속) ──────────────────────────
 
 

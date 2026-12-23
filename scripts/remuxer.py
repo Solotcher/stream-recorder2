@@ -358,7 +358,9 @@ class RemuxWorker:
         phase = record.get("phase")
         if phase == "recording":
             return None
-        if phase == "partial":
+        if phase == "partial" or (
+            integrity.basic_trial() and record.get("state") in ("damaged", "failed")
+        ):
             self._discard_candidate(path)
             return None
         return float(record["updated"]) if phase == "pending" else identity[3] / 1e9

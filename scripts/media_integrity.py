@@ -557,6 +557,10 @@ def hold_generated(root, path, identity=None):
             if _identity(path) != identity or not os.path.samefile(path, backup):
                 return False
             path.unlink()
+            record = _read(root, path)
+            if record.get("state") == "basic_pending" and record.get("identity") == identity:
+                # 실패한 결과는 보존하고, 비워진 경로에서는 새 변환본을 검사할 수 있게 한다.
+                _write(root, path, phase="pending")
             logger.warning("검사 보류 파일 보존: %s", backup.name)
             return True
         except ERRORS as exc:
