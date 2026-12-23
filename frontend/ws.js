@@ -1,14 +1,16 @@
 import { CONFIG } from './config.js';
-import { apiFetch, fetchActiveJobs, fetchChannels, fetchSummary } from './api.js';
+import { apiFetch, fetchActiveJobs, fetchChannels, fetchRemuxJobs, fetchVodDownloads, connectionChanged, needsAuthentication } from './api.js';
 
 let wsReconnectDelay = CONFIG.WS_INITIAL_RECONNECT_DELAY;
 
 function reconnect() {
+    connectionChanged(false);
     setTimeout(initWebSocket, wsReconnectDelay);
     wsReconnectDelay = Math.min(wsReconnectDelay * 2, CONFIG.WS_MAX_RECONNECT_DELAY);
 }
 
 export async function initWebSocket() {
+    if (needsAuthentication()) return;
     try {
         const res = await apiFetch(`${CONFIG.API_BASE}/ws-ticket`, {
             method: 'POST', promptForKey: false, signal: AbortSignal.timeout(10000)
@@ -30,7 +32,15 @@ function onMessage(event) {
     try {
         const msg = JSON.parse(event.data);
         if (msg.event === 'ready') {
+            const recovering = wsReconnectDelay !== CONFIG.WS_INITIAL_RECONNECT_DELAY;
             wsReconnectDelay = CONFIG.WS_INITIAL_RECONNECT_DELAY;
+            connectionChanged(true);
+            if (recovering && document.getElementById) {
+                fetchActiveJobs();
+                fetchChannels();
+                fetchRemuxJobs();
+                fetchVodDownloads();
+            }
         } else if (msg.event === 'ping') {
             event.target.send('pong');
         } else {
@@ -47,12 +57,11 @@ function handleWsEvent(eventType, data) {
         case 'recording_stopped':
             fetchActiveJobs();
             fetchChannels();
-            fetchSummary();
+            if (eventType === 'recording_stopped') fetchRemuxJobs();
             break;
         case 'channel_added':
         case 'channel_deleted':
             fetchChannels();
-            fetchSummary();
             break;
         default:
             console.log('[WS] 알 수 없는 이벤트:', eventType);
