@@ -127,9 +127,15 @@ async def process_remuxing(input_path: str, channel_name: str) -> None:
     if not os.path.exists(input_path):
         logger.error(f"Remuxing 파일 누락: {input_path}")
         return
-    if (await asyncio.to_thread(integrity.verify, settings.OUTPUT_DIR, input_path))[
-        "state"
-    ] != "ok":
+    basic = integrity.basic_trial()
+    if basic:
+        expected = await asyncio.to_thread(integrity.basic_source, settings.OUTPUT_DIR, input_path)
+        valid = bool(expected)
+    else:
+        valid = (await asyncio.to_thread(integrity.verify, settings.OUTPUT_DIR, input_path))[
+            "state"
+        ] == "ok"
+    if not valid:
         detail = integrity.describe(settings.OUTPUT_DIR, input_path)
         report_job("remux", input_path, "failed", detail=detail)
         await send_error_alert(channel_name, "원본 검사 보류", detail)
@@ -166,6 +172,21 @@ async def process_remuxing(input_path: str, channel_name: str) -> None:
             report_job("remux", input_path, "failed", detail=f"rc={rc}")
             await _handle_ffmpeg_error(
                 channel_name, rc, err, "Remuxing", "FFmpeg Remuxing (.ts → .mp4)"
+            )
+            return
+        if basic:
+            report_job("remux", input_path, "running", phase="basic_check")
+            ok = await asyncio.to_thread(
+                integrity.basic_generated, settings.OUTPUT_DIR, input_path, expected, mp4_path
+            )
+            stop_heartbeat()
+            if not ok:
+                report_job("remux", input_path, "failed", detail="기본 검사 실패 · 원본 보존")
+                await send_error_alert(channel_name, "기본 검사 실패", "원본 보존 · 업로드 보류")
+                return
+            report_job("remux", input_path, "completed", phase="basic_ok")
+            await send_telegram_message(
+                f"<b>{channel_name}</b> MP4 기본 검사 통과 · 원본 보존 · 업로드 보류"
             )
             return
         if (

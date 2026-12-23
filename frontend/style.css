@@ -867,3 +867,42 @@ textarea:focus {
         padding: 1rem;
     }
 }
+
+.app-header-inner, .main-content { max-width: 1520px; }
+.dashboard-heading { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+.view-content { animation: none; }
+.panel, .btn, .quick-action-bar :is(input, select) { border-radius: 8px; }
+#view-dashboard .panel { padding: 16px; margin-bottom: 24px; }
+#view-dashboard .record-bar { background: transparent; border: 0; padding: 0; margin-bottom: 16px; }
+#btn_manual_record::before { content: ''; display:inline-block; width:10px; height:10px; background:#db4646; border-radius:50%; margin-right:8px; }
+.summary-row { grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(280px, 2fr); gap: 12px; }
+.stat-card { display: flex; align-items: center; flex-wrap: wrap; align-content: center; gap: 4px 12px; padding: 4px; background: transparent; border: none; }
+.stat-label { order: -1; }
+.stat-value { font-size: 1.125rem; }
+.stat-card::before, .section-title::before, .stat-card:not(.stat-disk) .stat-sub { display: none; }
+.stat-disk .disk-bar { flex: 1 0 80px; margin: 0; }
+.stat-disk .stat-sub { margin: 0; }
+#connectionState, [data-notice] { color: var(--sub); font-size: .875rem; }
+#connectionState[data-ready="true"] { color: var(--ok); }
+[data-notice]:not([hidden]) { margin-block: 8px; }
+[data-notice] .btn { margin-left: 12px; }
+.result-grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 20px; }
+.result-grid .panel { max-height: 360px; overflow: auto; overflow-wrap: anywhere; }
+.result-grid .section-title { margin-top: 0; }
+.track-progress { display: flex; gap: 12px; align-items: baseline; font-size: .875rem; font-variant-numeric: tabular-nums; }
+.track-progress span { flex: 1; min-width: 0; }
+.track-progress progress { width: max(40%, calc(100% - 6em)); vertical-align: middle; }
+.track-progress small { display: block; color: var(--sub); margin-top: 4px; }
+thead th { border-bottom: 1px solid var(--rule); }
+td, th { padding: 12px; }
+[data-started], .file-size { margin-left: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.btn:disabled { cursor: default; opacity: .68; }
+[hidden] { display: none !important; }
+@media (max-width: 1000px) {
+    .result-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    .summary-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .stat-disk { grid-column: 1 / -1; }
+    .app-header-inner { gap: 8px; }
+    .header-actions { flex-wrap: wrap; }
+    .quick-action-bar > * { min-width: 0; }
+}

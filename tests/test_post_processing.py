@@ -18,7 +18,28 @@ from app.services.post_processing import (
 
 @pytest.fixture
 def valid_direct(monkeypatch):
-    monkeypatch.setattr("scripts.media_integrity.finish", lambda *args: True)
+    monkeypatch.setattr("scripts.media_integrity.finish", lambda *args, **kwargs: True)
+
+
+@pytest.mark.asyncio
+async def test_direct_inspection_progress_stops_before_failure(monkeypatch):
+    sample = {"track": "video", "percent": 42.0, "progress_known": True}
+
+    def finish(*args, on_phase, on_progress):
+        on_phase("waiting_check")
+        on_phase("checking_output")
+        on_progress(sample)
+        return False
+
+    monkeypatch.setattr("scripts.media_integrity.finish", finish)
+    monkeypatch.setattr("scripts.media_integrity.describe", lambda *args: "test")
+    with (
+        patch("app.services.post_processing.report_job") as report,
+        patch("app.services.post_processing.send_error_alert", new=AsyncMock()),
+    ):
+        assert not await DirectMp4Handler().handle("sample.mp4", "demo", "youtube")
+    assert report.call_args_list[-2].kwargs == {"phase": "checking_output", "sample": sample}
+    assert report.call_args.args[-1] == "failed"
 
 
 # ─── dispatch_post_processing ─────────────────────────────────────────────────

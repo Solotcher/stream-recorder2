@@ -9,11 +9,128 @@ from scripts import media_integrity as mi
 
 
 @pytest.fixture
+def trial(source, monkeypatch):
+    monkeypatch.setenv("SR2_BASIC_TRIAL", "1")
+    monkeypatch.setattr(mi, "_inspect", lambda *a, **kw: pytest.fail("전체 검사 실행"))
+    assert mi.protect(source.parent, source)
+    return source
+
+
+@pytest.mark.asyncio
+async def test_basic_direct_retains_without_upload(trial, monkeypatch):
+    from unittest.mock import Mock
+
+    target = trial.with_suffix(".mp4")
+    target.write_bytes(trial.read_bytes())
+    assert mi.protect(target.parent, target)
+    monkeypatch.setattr(mi, "_has_video", lambda p: True, raising=False)
+    monkeypatch.setattr(post_processing, "send_telegram_message", AsyncMock())
+    monkeypatch.setattr(post_processing, "report_job", report := Mock())
+    monkeypatch.setattr(uploader, "upload_file", upload := AsyncMock())
+    assert await post_processing.DirectMp4Handler().handle(str(target), "demo", "tiktok")
+    assert report.call_args.kwargs["phase"] == "basic_ok"
+    upload.assert_not_called()
+    assert mi._read(target.parent, target)["state"] == "basic_ok"
+    assert not mi.remove_verified(target.parent, target)
+
+
+@pytest.mark.asyncio
+async def test_basic_local_remux_retains_source(trial, monkeypatch):
+    from pathlib import Path
+
+    async def convert(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(trial.read_bytes())
+        return 0, ""
+
+    monkeypatch.setattr(merger, "_run_ffmpeg_async", convert)
+    monkeypatch.setattr(mi, "_has_video", lambda p: True, raising=False)
+    monkeypatch.setattr(merger, "send_telegram_message", AsyncMock())
+    monkeypatch.setattr(uploader, "upload_file", upload := AsyncMock())
+    await merger.process_remuxing(str(trial), "demo")
+    upload.assert_not_called()
+    for path in (trial, trial.with_suffix(".mp4")):
+        assert path.is_file() and not mi.can_release(path.parent, path)
+        assert not mi.recoverable(path.parent, path)
+
+
+@pytest.mark.parametrize("phase", ["recording", "partial", "damaged", "failed"])
+def test_basic_preserves_protection(trial, phase):
+    root = trial.parent
+    if phase in ("recording", "partial"):
+        mi._write(root, trial, phase=phase)
+    else:
+        mi._write(root, trial, phase="held", state=phase, identity=mi._identity(trial))
+    before = mi._read(root, trial)
+    assert not mi.basic_source(root, trial)
+    assert not mi.basic_finish(root, trial)
+    assert mi._read(root, trial) == before
+
+
+def test_basic_output_rejects_change_or_missing_video(trial, monkeypatch):
+    root = trial.parent
+    target = trial.with_suffix(".mp4")
+    target.write_bytes(b"data")
+    identity = mi.basic_source(root, trial)
+    assert identity
+    monkeypatch.setattr(mi, "_has_video", lambda p: False)
+    assert not mi.basic_finish(root, target, trial, identity)
+    monkeypatch.setattr(mi, "_has_video", lambda p: True)
+    trial.write_bytes(b"changed")
+    assert not mi.basic_finish(root, target, trial, identity)
+    assert not mi.can_release(root, target)
+
+
+def test_basic_rejects_empty_and_changed_output(trial, monkeypatch):
+    target = trial.with_suffix(".mp4")
+    target.touch()
+    monkeypatch.setattr(mi, "_has_video", lambda p: True)
+    assert not mi.basic_finish(trial.parent, target)
+    target.write_bytes(b"mp4")
+
+    def replace(path):
+        target.write_bytes(b"replacement")
+        return True
+
+    monkeypatch.setattr(mi, "_has_video", replace)
+    assert not mi.basic_generated(trial.parent, trial, mi.basic_source(trial.parent, trial), target)
+    assert target.read_bytes() == b"replacement"
+    assert not mi.can_release(trial.parent, target)
+
+
+def test_basic_retry_with_fresh_output_preserves_failed_result(trial, monkeypatch):
+    root = trial.parent
+    output = trial.with_suffix(".mp4")
+    output.write_bytes(b"first")
+    monkeypatch.setattr(mi, "_has_video", lambda p: False)
+    assert not mi.basic_generated(root, trial, mi.basic_source(root, trial), output)
+    assert not output.exists()
+    output.write_bytes(b"replacement")
+    monkeypatch.setattr(mi, "_has_video", lambda p: True)
+    assert mi.basic_generated(root, trial, mi.basic_source(root, trial), output)
+    assert next(root.glob("*.held")).read_bytes() == b"first"
+    assert not mi.can_release(root, output) and trial.exists()
+
+
+@pytest.mark.asyncio
+async def test_trial_holds_previously_queued_upload_and_auto_cleanup(trial, monkeypatch):
+    monkeypatch.setattr(settings, "RCLONE_REMOTE", "dummy:")
+    monkeypatch.setattr(mi, "can_release", lambda *args: True)
+    monkeypatch.setattr(uploader, "_upload_verified", send := AsyncMock())
+    await uploader.upload_file(str(trial), "demo")
+    send.assert_not_called()
+    manager = storage_manager.StorageManager
+    monkeypatch.setattr(manager, "cleanup_old_files", lambda *a: pytest.fail("자동 삭제"))
+    assert not manager.auto_cleanup_if_needed(threshold=0)["triggered"]
+
+
+@pytest.fixture
 def source(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
     path = tmp_path / "stream.ts"
     path.write_bytes(b"x" * 8192)
-    monkeypatch.setattr(mi, "_inspect", lambda path: {"state": "damaged", "track": "video"})
+    monkeypatch.setattr(
+        mi, "_inspect", lambda path, **kwargs: {"state": "damaged", "track": "video"}
+    )
     return path
 
 
@@ -99,7 +216,7 @@ def test_failed_conversion_keeps_bytes_and_frees_target(source, monkeypatch, ext
 
     part = source if extension == "ts" else source.rename(source.with_suffix(".webm"))
     target = part.with_suffix(".mp4")
-    monkeypatch.setattr(mi, "_inspect", lambda p: {"state": "ok", "audio": p == part})
+    monkeypatch.setattr(mi, "_inspect", lambda p, **kwargs: {"state": "ok", "audio": p == part})
     if extension == "webm":
 
         def convert(src, dst):

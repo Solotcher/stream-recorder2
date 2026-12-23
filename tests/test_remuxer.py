@@ -25,6 +25,7 @@ from scripts.remuxer import (
     STATUS_KEY,
     RemuxConfig,
     RemuxWorker,
+    integrity,
 )
 
 
@@ -81,6 +82,53 @@ def _make_worker(fake_redis) -> RemuxWorker:
     worker = RemuxWorker(RemuxConfig())
     worker._redis = fake_redis  # 지연 생성 클라이언트 자리에 가짜 주입
     return worker
+
+
+def test_trial_retains_both_and_reports_once(tmp_path, fake_redis, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    worker = _make_worker(fake_redis)
+    monkeypatch.setenv("SR2_BASIC_TRIAL", "1")
+    monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
+    monkeypatch.setattr("scripts.remuxer.send_telegram_notification", lambda msg: None)
+    source = tmp_path / "live.ts"
+    source.write_bytes(b"x" * 8192)
+    assert integrity.protect(tmp_path, source)
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "ffprobe":
+            return SimpleNamespace(returncode=0, stdout=b"video\n")
+        assert "null" not in cmd
+        Path(cmd[-1]).write_bytes(source.read_bytes())
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("scripts.remuxer.subprocess.run", run)
+    assert worker.remux(str(source))
+    assert not worker.remux(str(source))
+    for p in (source, source.with_suffix(".mp4")):
+        assert p.exists() and not integrity.can_release(tmp_path, p)
+    completed = [
+        json.loads(v) for k, (v, _) in fake_redis.strings.items() if k.startswith("remux_job:")
+    ]
+    assert len(completed) == 1 and completed[0]["phase"] == "basic_ok"
+
+
+def test_trial_protected_inputs_never_enter_pool(tmp_path, fake_redis, monkeypatch):
+    worker = _make_worker(fake_redis)
+    monkeypatch.setenv("SR2_BASIC_TRIAL", "1")
+    monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
+    monkeypatch.setattr(worker.executor, "submit", lambda *a: pytest.fail("보호 파일 배정"))
+    for state in ("failed", "damaged"):
+        path = tmp_path / f"{state}.ts"
+        path.write_bytes(b"protected")
+        integrity._write(
+            tmp_path, path, phase="held", state=state, identity=integrity._identity(path)
+        )
+        worker.submit(str(path))
+    worker._dispatch_ready(0)
+    worker._dispatch_ready(60)
+    assert not worker._candidates
 
 
 # ── 실패 기록 계약 (해시 remuxer:failures, 영속) ──────────────────────────
@@ -223,13 +271,33 @@ def test_status_publish_shape_and_ttl(fake_redis):
     entries = json.loads(value)
     assert {e["file"] for e in entries} == {"/app/output/a.ts", "/app/output/b.ts"}
     remuxing = next(e for e in entries if e["file"] == "/app/output/a.ts")
-    assert remuxing == {"file": "/app/output/a.ts", "state": "remuxing", "percent": 0.0}
+    assert remuxing["state"] == "remuxing" and remuxing["percent"] == 0
+    assert remuxing["phase"] == "remuxing" and not remuxing["progress_known"]
+    assert remuxing["updated_at"] > 0
     assert ttl == 60
 
     worker._remove_status("/app/output/b.ts")
     worker._publish_status()
     entries = json.loads(fake_redis.strings[STATUS_KEY][0])
     assert [e["file"] for e in entries] == ["/app/output/a.ts"]
+
+
+def test_track_switch(fake_redis):
+    worker = _make_worker(fake_redis)
+    path = "/app/output/demo.ts"
+    worker._set_status(path, "remuxing", phase="checking_source")
+    video = dict(track="video", percent=40.5, progress_known=True, sampled_at=123)
+    worker._report_progress(path, video)
+    assert json.loads(fake_redis.strings[STATUS_KEY][0])[0]["percent"] == 40.5
+    worker._report_progress(path, dict(track="audio", progress_known=False, percent=0))
+    job = json.loads(fake_redis.strings[STATUS_KEY][0])[0]
+    assert job["track"] == "audio" and not job["progress_known"]
+    worker._set_status(path, "remuxing", phase="finalizing")
+    worker._report_progress(path, video)
+    assert "track" not in json.loads(fake_redis.strings[STATUS_KEY][0])[0]
+    worker._remove_status(path)
+    worker._report_progress(path, video)
+    assert not json.loads(fake_redis.strings[STATUS_KEY][0])
 
 
 def test_status_empty_publishes_empty_array(fake_redis):
@@ -244,12 +312,14 @@ def test_percent_tracks_output_growth_monotonic(tmp_path: Path, fake_redis):
     worker = _make_worker(fake_redis)
     ts = tmp_path / "a.ts"
     ts.write_bytes(b"x" * 1000)
-    worker._set_status(str(ts), "remuxing", size=1000)
-
-    mp4 = tmp_path / "a.mp4"
+    mp4 = tmp_path / "a.mp4.abc.tmp.mp4"
+    worker._set_status(str(ts), "remuxing", size=1000, output=str(mp4))
     mp4.write_bytes(b"y" * 500)
     worker._update_progress_percents()
     assert worker._status[str(ts)]["percent"] == pytest.approx(50.0)
+    worker._publish_status()
+    payload = fake_redis.strings[STATUS_KEY][0]
+    assert json.loads(payload)[0]["progress_known"] and ".tmp.mp4" not in payload
 
     mp4.write_bytes(b"y" * 2000)  # 입력보다 커져도 상한 99
     worker._update_progress_percents()
@@ -298,7 +368,7 @@ def _setup_remux_failure(tmp_path, worker, monkeypatch, *, timeout=False, partia
     mp4 = tmp_path / "a.mp4"
     monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
     monkeypatch.setattr(
-        "scripts.media_integrity._inspect", lambda p: {"state": "ok", "audio": True}
+        "scripts.media_integrity._inspect", lambda p, **kwargs: {"state": "ok", "audio": True}
     )
 
     if timeout:
@@ -355,7 +425,6 @@ def test_retry_gives_up_after_max_retries(tmp_path, fake_redis, monkeypatch):
     )
     fake_redis.hset("remuxer:failures", str(ts), payload)
 
-    monkeypatch.setattr(worker, "wait_stable", lambda p: True)
     _setup_remux_failure(tmp_path, worker, monkeypatch, partial=False)
 
     worker.process(str(ts))
@@ -363,7 +432,7 @@ def test_retry_gives_up_after_max_retries(tmp_path, fake_redis, monkeypatch):
     assert worker.retry_queue.empty(), "상한 도달 파일이 재시도 큐에 재등록됐다"
 
 
-def test_submit_uses_bounded_pool(fake_redis, monkeypatch):
+def test_submit_uses_bounded_pool(fake_redis, monkeypatch, tmp_path):
     """submit은 파일당 스레드 대신 CONCURRENCY 크기 고정 풀로 제출한다(검수 I10)."""
     from concurrent.futures import ThreadPoolExecutor
 
@@ -373,6 +442,86 @@ def test_submit_uses_bounded_pool(fake_redis, monkeypatch):
 
     submitted = []
     monkeypatch.setattr(worker.executor, "submit", lambda fn, *a: submitted.append(fn))
-    worker.submit("/app/output/a.ts")
+    monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
+    ts = tmp_path / "a.ts"
+    ts.write_bytes(b"legacy")
+    worker.submit(str(ts))
+    assert not submitted
+    worker._dispatch_ready(0)
+    assert not submitted
+    worker._dispatch_ready(worker.config.STABLE_CHECK)
 
     assert submitted == [worker.process], "제출이 고정 풀을 경유하지 않았다"
+
+
+def test_recording_never_occupies_pool_and_end_order_wins(fake_redis, tmp_path, monkeypatch):
+    worker = _make_worker(fake_redis)
+    monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
+    monkeypatch.setattr(worker.config, "CONCURRENCY", 1)
+    monkeypatch.setattr(worker.config, "STABLE_CHECK", 30)
+    dispatched = []
+    monkeypatch.setattr(worker.executor, "submit", lambda fn, path: dispatched.append(path))
+    long, later, first = (tmp_path / name for name in ("long.ts", "a.ts", "z.ts"))
+    for path in (long, later, first):
+        assert integrity.protect(tmp_path, path, "recording")
+        path.write_bytes(b"recording")
+        worker.submit(str(path))
+        worker.submit(str(path))
+    assert dispatched == []
+    worker._dispatch_ready(0)
+    worker._dispatch_ready(60)
+    assert not dispatched and not worker.processing_files
+    with monkeypatch.context() as clock:
+        clock.setattr(integrity.time, "time", lambda: 100)
+        assert integrity.protect(tmp_path, first, "pending")
+        clock.setattr(integrity.time, "time", lambda: 101)
+        assert integrity.protect(tmp_path, later, "pending")
+    worker._dispatch_ready(65)
+    assert dispatched == [str(first)]
+    assert worker._status[str(later)]["state"] == "queued"
+    assert str(long) not in worker._status
+    worker._remove_status(str(first))
+    worker._dispatch_ready(70)
+    assert dispatched == [str(first), str(later)]
+
+
+def test_growing_file_partial_and_missing_do_not_take_slots(tmp_path, fake_redis, monkeypatch):
+    worker = _make_worker(fake_redis)
+    monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
+    monkeypatch.setattr(worker.config, "STABLE_CHECK", 30)
+    dispatched = []
+    monkeypatch.setattr(worker.executor, "submit", lambda fn, path: dispatched.append(path))
+    growing = tmp_path / "growing.ts"
+    partial = tmp_path / "partial.ts"
+    gone = tmp_path / "gone.ts"
+    for path in (growing, partial, gone, tmp_path / "direct.mp4"):
+        path.write_bytes(b"test")
+    assert integrity.protect(tmp_path, partial, "partial")
+    worker.scan_existing()
+    worker._dispatch_ready(0)
+    growing.write_bytes(b"changed")
+    gone.unlink()
+    worker._dispatch_ready(30)
+    assert not dispatched
+    worker._dispatch_ready(60)
+    assert dispatched == [str(growing)]
+    assert partial.read_bytes() == b"test"
+
+
+def test_changed_after_assignment_returns_to_observation(tmp_path, fake_redis, monkeypatch):
+    worker = _make_worker(fake_redis)
+    monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
+    monkeypatch.setattr(worker.config, "STABLE_CHECK", 30)
+    monkeypatch.setattr(worker.executor, "submit", lambda *args: None)
+    monkeypatch.setattr(worker, "remux", lambda path: pytest.fail("변경된 원본 처리 금지"))
+    path = tmp_path / "changing.ts"
+    path.write_bytes(b"one")
+    worker.submit(str(path))
+    worker._dispatch_ready(0)
+    worker._dispatch_ready(30)
+    assert str(path) in worker.processing_files
+    path.write_bytes(b"changed")
+    worker.process(str(path))
+    assert not worker.processing_files
+    assert str(path) in worker._candidates and worker.retry_queue.empty()
+    assert path.read_bytes() == b"changed"

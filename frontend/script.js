@@ -1,4 +1,3 @@
-import { CONFIG } from './config.js';
 import { switchView, openModal, closeModal, syncViewFromHash } from './ui.js';
 import {
     fetchChannels,
@@ -18,7 +17,8 @@ import {
     fetchRemuxJobs,
     retryRemuxJob,
     retryAllRemuxJobs,
-    fetchSummary
+    fetchSummary,
+    updateTimers
 } from './api.js';
 import { initWebSocket } from './ws.js';
 import { setTheme } from './theme.js';
@@ -53,6 +53,7 @@ function bindEvents() {
     console.log('[App] 전역 이벤트 위임 리스너 바인딩 중...');
 
     document.addEventListener('click', (e) => {
+        if (e.target.closest('#authRetry')) return location.reload();
         // 1. 헤더 탭 내비게이션
         const navItem = e.target.closest('.nav-item[data-view]');
         if (navItem) {
@@ -150,43 +151,29 @@ function bindEvents() {
 
 
 // --- 앱 초기화 실행 ---
-const initApp = async () => {
+const initApp = () => {
     console.log('[App] 초기화 시작...');
     bindEvents();
 
-    try {
-        await fetchChannels();
-        // [추가됨] 페이지 새로고침(F5) 시 60초를 기다리지 않고 현재 녹화 현황을 즉시 불러옵니다.
-        await fetchActiveJobs();
-    } catch (e) {
-        console.error('[App] 초기 데이터 로드 실패:', e);
-    }
-
-    // 요약 카드 (디스크·녹화·채널·VOD) — 즉시 1회 + 30초 주기 갱신
-    fetchSummary();
-    setInterval(fetchSummary, 30000);
-
-    // 이후에는 지정된 시간(10초, 60초)마다 주기적으로 업데이트합니다.
-    setInterval(fetchChannels, CONFIG.POLLING_INTERVAL_CHANNELS);
-    setInterval(fetchActiveJobs, CONFIG.POLLING_INTERVAL_JOBS);
-
-    // URL 해시로 뷰 복원 (#scheduled 직접 진입 지원)
     syncViewFromHash();
-
-    try {
-        initWebSocket();
-    } catch (e) {
-        console.error('[App] WebSocket 초기화 실패:', e);
-    }
+    refreshDashboard();
+    setInterval(updateTimers, 1000);
+    initWebSocket();
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) refreshDashboard();
+    });
 };
+
+function refreshDashboard() {
+    fetchChannels();
+    fetchActiveJobs();
+    fetchSummary();
+    fetchVodDownloads();
+    fetchRemuxJobs();
+}
 
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => initApp());
 } else {
     initApp();
 }
-
-// 초기 폴링 kick — 모듈 스크립트는 파싱 완료 후 실행되므로 readyState 분기 밖에서 1회 호출
-// (활성 항목 있으면 고주기 폴링, 없으면 30초 idle 슬로우 폴링)
-fetchVodDownloads();
-fetchRemuxJobs();

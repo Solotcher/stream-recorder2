@@ -70,7 +70,22 @@ class TestRemuxStatusApi:
         redis = AsyncMock()
         redis.scan.return_value = (0, [])
         redis.get.return_value = json.dumps(
-            [{"file": "C:/out/c.ts", "state": "remuxing", "percent": 33.5}]
+            [
+                {
+                    "file": "C:/out/c.ts",
+                    "state": "remuxing",
+                    "percent": 33.5,
+                    "phase": "remuxing",
+                    "progress_known": True,
+                    "sampled_at": 123,
+                    "track": "video",
+                    "track_index": 1,
+                    "track_count": 2,
+                    "processed_seconds": 33.5,
+                    "duration_seconds": 100,
+                    "output": "private.tmp.mp4",
+                }
+            ]
         )
         redis.hgetall.return_value = {}
         with patch("app.api.remux._get_redis", return_value=redis):
@@ -83,6 +98,13 @@ class TestRemuxStatusApi:
         assert jobs[0]["path"] == "C:/out/c.ts"
         assert jobs[0]["state"] == "remuxing"
         assert jobs[0]["percent"] == 33.5
+        assert jobs[0]["phase"] == "remuxing"
+        assert jobs[0]["progress_known"] is True
+        assert jobs[0]["track"] == "video" and jobs[0]["sampled_at"] == 123
+        assert resp.json()["server_time"] > 123
+        assert jobs[0]["processed_seconds"] == 33.5 and jobs[0]["duration_seconds"] == 100
+        assert jobs[0]["track_index"] == 1 and jobs[0]["track_count"] == 2
+        assert "output" not in jobs[0]
 
     def test_status_tolerates_malformed_remuxer_status(self, client):
         """remuxer:status가 malformed/비배열이어도 200 + jobs는 유지된다."""
@@ -108,6 +130,7 @@ class TestRemuxStatusApi:
         assert resp.status_code == 200
         jobs = resp.json()["jobs"]
         assert [job["kind"] for job in jobs] == ["conversion"]
+        assert resp.json()["sources_ok"] == {"app_jobs": True, "remuxer": False, "failures": True}
 
     def test_status_redis_down_returns_empty_lists(self, client):
         """Redis 장애 시에도 200 + 빈 배열 (관측이 대시보드를 깨지 않는다)."""
@@ -118,6 +141,7 @@ class TestRemuxStatusApi:
         data = resp.json()
         assert data["jobs"] == []
         assert data["remuxer_failures"] == []
+        assert not any(data["sources_ok"].values())
 
 
 class TestRemuxRetryApi:

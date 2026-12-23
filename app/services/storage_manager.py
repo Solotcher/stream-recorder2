@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from app.core.config import settings
 from app.core.logger import logger
 from app.utils.alert_suppressor import FailureStreakGate
+from scripts.media_integrity import basic_trial
 
 # 보호 대상 파일 확장자/패턴 (절대 삭제하지 않음)
 _PROTECTED_FILES = {".key", ".env", ".db", ".db-wal", ".db-shm"}
@@ -181,7 +182,7 @@ class StorageManager:
         """디스크 사용률이 threshold 초과 시 자동 정리를 실행한다."""
         usage = StorageManager.get_disk_usage()
         percent = usage.get("percent_used", 0)
-        if percent < threshold:
+        if percent < threshold or basic_trial():
             return {"triggered": False, "percent_used": percent}
         logger.warning(f"디스크 사용률 {percent:.1f}% > {threshold}% — 자동 정리 트리거")
         cleanup_result = StorageManager.cleanup_old_files(retention_days)

@@ -22,6 +22,23 @@ def _wait_until(predicate, timeout: float = 2.0) -> bool:
     return predicate()
 
 
+def test_integrity_sample_and_terminal_reset():
+    import json
+
+    from app.services import job_status
+
+    client = MagicMock()
+    with patch.object(job_status, "_get_sync_redis", return_value=client):
+        sample = dict(track="video", progress_known=True, percent=33.5, sampled_at=42)
+        job_status.report_job(
+            "integrity", "test.mp4", "running", phase="checking_output", sample=sample
+        )
+        assert json.loads(client.set.call_args.args[1])["percent"] == 33.5
+        job_status.report_job("integrity", "test.mp4", "completed", 100)
+        terminal = json.loads(client.set.call_args.args[1])
+        assert terminal["state"] == "completed" and "track" not in terminal
+
+
 class TestJobHeartbeat:
     """start_job_heartbeat — 주기 재기록, 정지/멱등, 예외 흡수."""
 

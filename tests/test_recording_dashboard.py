@@ -59,6 +59,20 @@ def test_async_result_and_reuse(history, tmp_path, valid_media):
     assert [r["state"] for r in dash.recent()] == ["pending", "ok"]
 
 
+def test_basic_history_is_not_full_approval(history, tmp_path, monkeypatch):
+    path = history.output_path
+    path.write_bytes(b"input")
+    assert dash.integrity.protect(tmp_path, path)
+    dash.remember(history, "demo")
+    monkeypatch.setattr(dash.integrity, "_has_video", lambda p: True)
+    target = path.with_suffix(".mp4")
+    target.write_bytes(b"output")
+    expected = dash.integrity.basic_source(tmp_path, path)
+    assert dash.integrity.basic_generated(tmp_path, path, expected, target)
+    assert dash.recent()[0]["state"] == "basic_ok"
+    assert not dash.integrity.can_release(tmp_path, path)
+
+
 def test_missing_gap_not_zero():
     recovery = SimpleNamespace(
         reconnects=1, gaps=[dict(missing_seconds=2, recovered_seconds=0, remaining_seconds=2)]

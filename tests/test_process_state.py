@@ -315,12 +315,13 @@ def test_cleanup_all_active(monkeypatch):
     mock_proc = mock.MagicMock()
     mock_proc.cmdline.return_value = ["streamlink", "--stdout", "test"]
 
-    register_process("ch1", 2001, {})
+    mock_proc.create_time.return_value = 10.0
 
     with (
         mock.patch("psutil.pid_exists", return_value=True),
         mock.patch("psutil.Process", return_value=mock_proc),
     ):
+        register_process("ch1", 2001, {})
         result = cleanup_and_get_active_processes()
     assert "ch1" in result
 

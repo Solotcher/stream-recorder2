@@ -1,8 +1,90 @@
 import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
 from scripts import media_integrity as mi
+
+
+def test_track_percent():
+    assert mi._track_percent(38500000, 100000000) == 38.5
+    assert mi._track_percent(100, 100) == 99.0
+    for value, duration in [(0, None), (-1, 5), (10, 0), (1, 100000), (12, 10)]:
+        assert mi._track_percent(value, duration) is None
+    for duration in ["N/A", "nan", "inf", "-1", None, "0"]:
+        assert mi._duration_us([{"duration": duration}]) is None
+    assert mi._duration_us([{"duration": "1.5"}]) == 1500000
+    assert mi._duration_us([{"duration": "1"}, {"duration": "1"}]) is None
+
+
+def test_progress_publisher_limits_writes_and_resets_on_track_change():
+    received, first, audio = [], Event(), Event()
+
+    def publish(sample):
+        received.append(sample)
+        (first if sample["track"] == "video" else audio).set()
+
+    with mi._sample_publisher(publish) as push:
+        push({"track": "video", "percent": 1})
+        assert first.wait(2)
+        for n in range(2, 100):
+            push({"track": "video", "percent": n})
+        push({"track": "audio", "percent": 0})
+        assert audio.wait(2)
+    assert [s["percent"] for s in received] == [1, 0]
+
+
+def test_progress_before_exit(tmp_path):
+    marker = tmp_path / "received"
+    samples = []
+
+    def receive(sample):
+        samples.append(sample)
+        if sample.get("percent") == 38.5:
+            marker.touch()
+
+    code = """
+import sys, time, pathlib
+print('out_time_us=38500000', flush=True)
+for _ in range(100):
+    if pathlib.Path(sys.argv[1]).exists():
+        break
+    time.sleep(.01)
+else:
+    sys.exit(2)
+print('out_time_us=100')
+print('out_time_us=40000000')
+"""
+    cmd = [sys.executable, "-c", code, str(marker)]
+    assert mi._decode_track(cmd, 5, "video", 2, 100000000, receive) is None
+    assert samples[0]["progress_known"] is False
+    assert not samples[-1]["progress_known"]
+    assert samples[-1]["track_index"] == 1
+
+
+def test_progress_timeout():
+    with pytest.raises(subprocess.TimeoutExpired):
+        mi._decode_track(
+            [sys.executable, "-c", "import time;time.sleep(10)"], 0.2, "video", 1, None, None
+        )
+
+
+def test_progress_diagnostic_and_callback_failure():
+    def broken(sample):
+        raise ValueError("display")
+
+    cmd = [sys.executable, "-c", "print('out_time_us=123456')"]
+    assert mi._decode_track(cmd, 5, "video", 1, None, broken) is None
+    cmd[-1] = "print('progress=end')"
+    assert mi._decode_track(cmd, 5, "video", 1, None, None)["state"] == "damaged"
+    cmd[-1] = "import sys;sys.stderr.write('x'*200000+'corrupt');print('out_time=00:01:23.42')"
+    assert mi._decode_track(cmd, 5, "audio", 2, None, None) == {
+        "state": "damaged",
+        "track": "audio",
+        "position": "00:01:23",
+    }
 
 
 @pytest.fixture
@@ -106,3 +188,58 @@ def test_timeout_record_is_retryable(tmp_path, clip, monkeypatch):
     assert mi._read(tmp_path, clip)["state"] == "failed"
     monkeypatch.setattr(mi, "_inspect", lambda path: {"state": "ok", "audio": False})
     assert mi.finish(tmp_path, [clip], clip)
+
+
+def test_check_phases_only_for_real_decode(tmp_path, monkeypatch):
+    clip = tmp_path / "sample.mp4"
+    clip.write_bytes(b"dummy")
+    stages = []
+
+    def inspect(path):
+        stages.append("decode")
+        return {"state": "ok", "audio": True}
+
+    monkeypatch.setattr(mi, "_inspect", inspect)
+    assert mi.finish(tmp_path, [], clip, on_phase=stages.append)
+    assert stages == ["waiting_check", "checking_output", "decode"]
+    assert mi.verify(tmp_path, clip, on_phase=stages.append)["state"] == "ok"
+    assert len(stages) == 3
+
+
+@pytest.mark.parametrize("state", ["ok", "failed"])
+def test_phase_waits_for_decoder_process(tmp_path, clip, monkeypatch, state):
+    lock = mi._record(tmp_path, clip)[0].parent / "decoder.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    child = """
+import sys
+from pathlib import Path
+from scripts.media_integrity import _lock
+with _lock(Path(sys.argv[1])):
+    print("locked", flush=True)
+    sys.stdin.readline()
+"""
+    waiting = Event()
+    phases = []
+
+    def report(phase):
+        phases.append(phase)
+        waiting.set()
+
+    monkeypatch.setattr(mi, "_inspect", lambda path: {"state": state, "audio": True})
+    with (
+        ThreadPoolExecutor(1) as pool,
+        subprocess.Popen(
+            [sys.executable, "-c", child, str(lock)], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        ) as holder,
+    ):
+        try:
+            assert holder.stdout.readline().strip() == b"locked"
+            result = pool.submit(mi.finish, tmp_path, [], clip, on_phase=report)
+            assert waiting.wait(5)
+            assert phases == ["waiting_check"] and not result.done()
+        finally:
+            holder.stdin.close()
+            holder.wait(timeout=5)
+        assert result.result(timeout=5) is (state == "ok")
+        assert phases == ["waiting_check", "checking_output"]
+        assert clip.exists()

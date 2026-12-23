@@ -31,6 +31,7 @@ services:
       - TZ=Asia/Seoul
       - REDIS_URL=redis://redis:6379/0
       - REMUXER_ENABLED=true
+      - SR2_BASIC_TRIAL=${SR2_BASIC_TRIAL:-1}
       # 아래 변수들은 컨테이너 내에서 `app.core.config.py`의 기본값을 오버라이드합니다.
       # - TELEGRAM_BOT_TOKEN=YOUR_TOKEN
       # - TELEGRAM_CHAT_ID=YOUR_CHAT_ID
@@ -81,6 +82,7 @@ services:
     environment:
       - TZ=Asia/Seoul
       - REDIS_URL=redis://redis:6379/0
+      - SR2_BASIC_TRIAL=${SR2_BASIC_TRIAL:-1}
     depends_on:
       - redis
 
@@ -105,6 +107,7 @@ services:
       - REMUX_CONCURRENCY=2
       - REMUX_RETRY_DELAY=300
       - REMUX_STABLE_CHECK=30
+      - SR2_BASIC_TRIAL=${SR2_BASIC_TRIAL:-1}
       # 대시보드 보고/재시도 명령 수신용 Redis (app/celery_worker와 동일 인스턴스)
       - REDIS_URL=redis://redis:6379/0
       # 텔레그램 알림 옵트인 — recovery_worker와 동일 방식. data/.env의 토큰은

@@ -1,5 +1,5 @@
 import { CONFIG } from './config.js';
-import { showToast, escapeHtml, switchView, closeModal, openModal } from './ui.js';
+import { showToast, escapeHtml, closeModal, openModal } from './ui.js';
 
 const RESOLUTIONS = ['best', '1080p60', '1080p', '720p60', '720p', '480p', 'worst'];
 
@@ -10,29 +10,54 @@ const RESOLUTIONS = ['best', '1080p60', '1080p', '720p60', '720p', '480p', 'wors
 const getApiKey = () => localStorage.getItem('sr2_api_key') || '';
 
 let authErrorShown = false;
+let authVersion = 0;
+export function needsAuthentication() { return authErrorShown; }
 
 export async function apiFetch(path, { promptForKey = true, ...options } = {}) {
+    const sentKey = getApiKey();
+    const version = authVersion;
     const res = await fetch(path, {
         ...options,
-        headers: { ...(options.headers || {}), 'X-API-Key': getApiKey() }
+        headers: { ...(options.headers || {}), 'X-API-Key': sentKey }
     });
+    if (res.ok && sentKey !== getApiKey() && (!options.method || options.method === 'GET')) {
+        throw Error('인증 변경 전 응답');
+    }
     if (res.status === 401 && promptForKey) {
+        if (authErrorShown) return res;
+        if (version !== authVersion || sentKey !== getApiKey()) {
+            if (!getApiKey()) return res;
+            return options.method && options.method !== 'GET' ? res :
+                apiFetch(path, { ...options, promptForKey: false });
+        }
+        const retryVersion = ++authVersion;
         const key = prompt('API Key를 입력하세요:');
         if (key !== null && key.trim()) {
             localStorage.setItem('sr2_api_key', key.trim());
+            if (options.method && options.method !== 'GET') return res;
             const retry = await apiFetch(path, { ...options, promptForKey: false });
-            if (retry.status === 401 && !authErrorShown) {
-                authErrorShown = true;
-                showToast('API 키가 올바르지 않습니다. 관리자에게 문의하세요.', 'error');
+            if (retryVersion !== authVersion || key.trim() !== getApiKey()) {
+                if (retry.ok) throw Error('인증 변경 전 응답');
+                return retry;
             }
+            if (retry.status === 401) showAuthRetry();
+            else authErrorShown = false;
             return retry;
         }
-        if (!authErrorShown) {
-            authErrorShown = true;
-            showToast('API 키가 필요합니다. 키를 입력해야 대시보드가 동작합니다.', 'error');
-        }
+        showAuthRetry();
     }
     return res;
+}
+
+function showAuthRetry() {
+    authErrorShown = true;
+    _lastFailedPaths = [];
+    previousWork.clear();
+    const button = document.getElementById('authRetry');
+    if (button) button.hidden = false;
+    for (const id of ['channelTbody','channelTbodyScheduled','activeJobsTbody','recentRecordings',
+        'work-jobs-list','vod-downloads-list']) document.getElementById(id)?.replaceChildren();
+    for (const key of ['recording','channels','vod','work']) _setText(`stat-${key}-value`, '–');
 }
 
 /** 주소의 호스트와 경로를 함께 확인하고, 모호하면 녹화하지 않는다. */
@@ -88,23 +113,49 @@ export function parseChannelUrl(inputStr, fallbackPlatform = 'auto') {
     return fail('지원하지 않는 주소입니다. 방송 채널 링크를 확인해 주세요.');
 }
 
-export async function fetchChannels() {
+function patchRows(body, rows) {
+    const old = new Map(Array.from(body.children, row => [row.dataset.key, row]));
+    rows.forEach((next, i) => {
+        const prev = old.get(next.dataset.key);
+        old.delete(next.dataset.key);
+        if (prev) {
+            for (const cell of next.cells) {
+                const current = prev.cells[cell.cellIndex];
+                if (current.isEqualNode(cell)) continue;
+                const active = document.activeElement;
+                const hasFocus = current.contains(active);
+                if (hasFocus && active.matches('select')) continue;
+                // 녹화와 중지는 같은 위치의 버튼이므로 상태가 바뀌어도 초점을 이어 준다.
+                const focused = hasFocus ? Array.from(current.children).indexOf(active) : -1;
+                const replacement = cell.cloneNode(true);
+                current.replaceWith(replacement);
+                if (focused >= 0) replacement.children[focused]?.focus({ preventScroll: true });
+            }
+        }
+        const row = prev || next;
+        if (body.children[i] !== row) body.insertBefore(row, body.children[i] || null);
+    });
+    old.forEach(row => row.remove());
+    syncPendingButtons();
+}
+
+export function fetchChannels() { return refresh('channels', loadChannels); }
+async function loadChannels() {
     const seq = ++_pollSeq.channels;
-    // 화질 select 조작 중 10초 폴링 재렌더로 드롭다운이 닫히는 것 방지
-    if (document.activeElement?.classList.contains('ch-resolution')) return;
     try {
-        const res = await apiFetch(`${CONFIG.API_BASE}/channels`);
-        const data = await res.json();
+        const data = await readList('/channels', 'data');
+        const scheduled = data.data.filter(ch => ch.is_active !== false && ch.scheduled_check).length;
+        _setText('stat-channels-value', String(scheduled));
+        _setText('stat-channels-sub', `전체 ${data.data.length}개`);
         if (seq !== _pollSeq.channels) return; // 느린 이전 응답 폐기(검수 I11)
         // 대시보드 + 예약 뷰 양쪽 tbody에 동일 렌더링 (없는 쪽은 건너뜀)
         const tbodies = ['channelTbody', 'channelTbodyScheduled']
             .map(id => document.getElementById(id))
             .filter(Boolean);
         if (tbodies.length === 0) return;
-        tbodies.forEach(tb => (tb.innerHTML = ''));
-
-        data.data.forEach(ch => {
+        const rows = data.data.map(ch => {
             const tr = document.createElement('tr');
+            tr.dataset.key = ch.id;
             let badgeClass = 'status-offline';
             let statusText = '대기';
             if (ch.is_recording) {
@@ -159,14 +210,19 @@ export async function fetchChannels() {
                 <td><span class="status-badge ${badgeClass}">${statusText}</span></td>
                 <td>${actionButtons}</td>
             `;
-            tbodies.forEach(tb => tb.appendChild(tr.cloneNode(true)));
+            return tr;
         });
+        for (const body of tbodies) {
+            if (!rows.length) body.innerHTML = '<tr><td colspan="5">등록된 채널이 없습니다.</td></tr>';
+            else patchRows(body, rows.map(row => row.cloneNode(true)));
+        }
     } catch (e) {
-        console.error("채널 목록 불러오기 실패:", e);
+        throw e;
     }
 }
 
 const inspectionLabels = new Map([
+    ['basic_ok', '기본 검사 통과'],
     ['ok', '정상'], ['pending', '검사 대기'], ['checking', '검사 중'],
     ['partial', '부분 녹화'], ['damaged', '손상'], ['failed', '검사 실패']
 ]);
@@ -183,6 +239,7 @@ function recoveryText(job) {
     return `재연결 ${job.reconnects}회 · 누락 ${seconds(job.missing_seconds)} · 복구 ${seconds(job.recovered_seconds)} · 미복구 ${seconds(job.remaining_seconds)}`;
 }
 
+let historySnapshot;
 function renderHistory(rows, seconds) {
     let estimate = '—';
     if (Number.isFinite(seconds)) {
@@ -193,6 +250,9 @@ function renderHistory(rows, seconds) {
     _setText('diskEstimate', `예상 녹화 가능 ${estimate}`);
     const list = document.getElementById('recentRecordings');
     if (!list) return;
+    const snapshot = JSON.stringify(rows ?? null);
+    if (historySnapshot === snapshot && list.children.length) return;
+    historySnapshot = snapshot;
     const items = (rows ?? []).slice(0, 10).map(row => {
         const item = document.createElement('li');
         const name = document.createElement('strong');
@@ -219,37 +279,57 @@ function renderHistory(rows, seconds) {
     list.replaceChildren(...items);
 }
 
-export async function fetchActiveJobs() {
+function elapsedTime(start) {
+    const s = Math.floor((Date.now() - Date.parse(start)) / 1000);
+    return formatSeconds(s);
+}
+
+function formatSeconds(seconds) {
+    const s = Math.floor(seconds);
+    return Number.isFinite(s) && s >= 0 ? [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60]
+        .map(n => String(n).padStart(2, '0')).join(':') : '—';
+}
+
+export function updateTimers() {
+    if (document.hidden) return;
+    for (const clock of document.querySelectorAll('[data-started]')) {
+        clock.textContent = elapsedTime(clock.dataset.started);
+    }
+    for (const meter of document.querySelectorAll('[data-sampled-at]')) {
+        if (serverNow() - Number(meter.dataset.sampledAt) >= STALE_SECONDS) {
+            meter.textContent = '진행 정보 갱신 지연';
+            delete meter.dataset.sampledAt;
+        }
+    }
+}
+
+export function fetchActiveJobs() { return refresh('jobs', loadJobs); }
+async function loadJobs() {
     const seq = ++_pollSeq.jobs;
     try {
-        const res = await apiFetch(`${CONFIG.API_BASE}/records/active`);
-        const data = await res.json();
+        const data = await readList('/records/active', 'data');
         if (seq !== _pollSeq.jobs) return; // 느린 이전 응답 폐기(검수 I11)
         const tbody = document.getElementById('activeJobsTbody');
         if (!tbody) return;
-        if (!res.ok || !Array.isArray(data.data)) throw new Error('녹화 현황 조회 실패');
         _setText('recordingNotice', '');
+        const count = data.data.length;
+        _setText('stat-recording-value', String(count));
+        _setText('stat-recording-sub', count ? '녹화 진행 중' : '대기 중');
+        const dot = document.getElementById('stat-recording-dot');
+        if (dot) dot.hidden = !count;
+        returnInterval.jobs = count ? CONFIG.POLL_ACTIVE : CONFIG.POLL_IDLE;
         renderHistory(data.recent, data.disk_seconds);
-        const focused = tbody.contains(document.activeElement) ? document.activeElement.dataset.id : null;
-        tbody.innerHTML = '';
 
         const activeChannels = data.data;
 
         if (activeChannels.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding: 20px; color:var(--text-secondary);">진행 중인 녹화가 없습니다. 위 입력창에 URL을 붙여넣어 바로 시작할 수 있습니다.</td></tr>`;
+            tbody.innerHTML = '<tr><td colspan="6" class="table-empty">진행 중인 녹화가 없습니다. 위 입력창에 URL을 붙여넣어 바로 시작할 수 있습니다.</td></tr>';
             return;
         }
 
-        activeChannels.forEach(ch => {
+        const rows = activeChannels.map(ch => {
             const tr = document.createElement('tr');
-            let elapsed = '';
-            if (ch.started_at) {
-                const diffMs = new Date() - new Date(ch.started_at);
-                const hours = Math.floor(diffMs / 3600000);
-                const mins = Math.floor((diffMs % 3600000) / 60000);
-                const secs = Math.floor(diffMs / 1000) % 60;
-                if (diffMs >= 0) elapsed = [hours, mins, secs].map(n => String(n).padStart(2, '0')).join(':');
-            }
+            tr.dataset.key = ch.id;
 
             const badgeLabel = ch.record_type === 'manual' ?
                 '<span class="status-badge" style="background-color: var(--accent); color: black;">수동</span>' :
@@ -262,27 +342,66 @@ export async function fetchActiveJobs() {
                 <td>${escapeHtml(ch.category) || '<span style="color:var(--text-secondary)">-</span>'}</td>
                 <td>
                     <span class="tally-dot" aria-hidden="true"></span> 녹화 중
-                    <span style="color:var(--text-secondary); font-size:0.85em; margin-left:6px;">${elapsed}</span>
+                    <time data-started="${escapeHtml(ch.started_at)}">${elapsedTime(ch.started_at)}</time>
+                    <span class="file-size">${storageText(ch.size_bytes)}</span>
+                </td><td>
                     <button class="btn" style="color:var(--danger); border-color:rgba(218,54,51,0.5); margin-left:8px; padding:3px 8px; font-size:0.8em;" data-action="stop-channel" data-id="${escapeHtml(ch.id)}"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg> 중지</button>
                 </td>
             `;
             const rate = Number.isFinite(ch.bytes_per_second) ? `${storageText(ch.bytes_per_second)}/s` : '—';
             const details = document.createElement('div');
             details.className = 'recording-metrics';
-            details.textContent = `저장 속도 ${rate} · 현재 파일 ${storageText(ch.size_bytes)} · ${recoveryText(ch)}`;
+            details.textContent = `저장 속도 ${rate} · ${recoveryText(ch)}`;
             tr.cells[4].append(details);
-            tbody.appendChild(tr);
-            if (focused === ch.id) tr.querySelector('button').focus({ preventScroll: true });
+            return tr;
         });
+        patchRows(tbody, rows);
     } catch (e) {
         if (seq !== _pollSeq.jobs) return;
-        _setText('recordingNotice', '녹화 현황을 갱신하지 못했습니다. 마지막 조회 결과입니다.');
-        _setText('diskEstimate', '예상 녹화 가능 —');
-        console.error("Active Jobs 갱신 실패:", e);
+        throw e;
     }
 }
 
-export async function submitManualRecord() {
+const pendingCommands = new Map();
+function syncPendingButtons() {
+    for (const btn of document.querySelectorAll('#btn_manual_record,[data-action="start-channel"],[data-action="stop-channel"]')) {
+        const label = pendingCommands.get(btn.dataset.id ?? null);
+        if (label && !btn.dataset.original) {
+            btn.dataset.original = btn.innerHTML;
+            btn.disabled = true;
+            btn.textContent = label;
+        } else if (!label && btn.dataset.original) {
+            btn.innerHTML = btn.dataset.original;
+            delete btn.dataset.original;
+            btn.disabled = false;
+        }
+    }
+}
+
+async function command(id, label, run) {
+    if (pendingCommands.has(id)) return;
+    pendingCommands.set(id, label);
+    syncPendingButtons();
+    try {
+        await run(id);
+    } finally {
+        pendingCommands.delete(id);
+        syncPendingButtons();
+    }
+}
+
+export function submitManualRecord() { return command(null, '요청 중…', manualRecord); }
+export function startChannel(id) { return command(id, '녹화 준비 중…', requestStart); }
+export function stopChannel(id) { return command(id, '정지 요청 중…', requestStop); }
+
+function checkCommandResult() {
+    showToast('응답을 확인하지 못해 녹화 상태를 다시 조회합니다.', 'info');
+    fetchActiveJobs();
+    fetchChannels();
+    fetchVodDownloads();
+}
+
+async function manualRecord() {
     const rawInput = document.getElementById('manual_url_input').value;
     const rawPlatform = document.getElementById('manual_platform').value;
     const resolution = document.getElementById('manual_resolution')?.value || 'best';
@@ -296,13 +415,15 @@ export async function submitManualRecord() {
         // VOD 다운로드 전용 패스 (수동 녹화 라우터 우회)
         if (is_vod) {
             const res = await apiFetch(`${CONFIG.API_BASE}/vod/download`, {
+                signal: AbortSignal.timeout(30000),
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ url: ch_id })
             });
             if (res.ok) {
                 showToast('다시보기 다운로드를 요청했습니다.', 'success');
-                document.getElementById('manual_url_input').value = '';
+                if (document.getElementById('manual_url_input').value === rawInput) document.getElementById('manual_url_input').value = '';
+                fetchVodDownloads();
             } else {
                 showToast('VOD 다운로드 명령에 실패했습니다.', 'error');
             }
@@ -315,6 +436,7 @@ export async function submitManualRecord() {
         }
 
         const startRes = await apiFetch(`${CONFIG.API_BASE}/records/manual/start`, {
+            signal: AbortSignal.timeout(30000),
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -340,11 +462,11 @@ export async function submitManualRecord() {
             showToast(errorMsg, 'error');
             return; // 오류 시 입력 보존
         }
-        document.getElementById('manual_url_input').value = '';
+        if (document.getElementById('manual_url_input').value === rawInput) document.getElementById('manual_url_input').value = '';
+        if (startData.code === 'vod_queued') fetchVodDownloads();
         fetchActiveJobs();
-        switchView('dashboard');
     } catch (e) {
-        showToast('서버 처리 중 에러 발생: ' + e.message, 'error');
+        checkCommandResult();
     }
 }
 
@@ -411,21 +533,34 @@ export async function deleteChannel(channel_id) {
 }
 
 
+function settleResolution(channelId, resolution, saved) {
+    for (const select of document.querySelectorAll('.ch-resolution')) {
+        if (select.dataset.id !== channelId) continue;
+        if (saved) {
+            for (const option of select.options) option.defaultSelected = option.value === resolution;
+            select.value = resolution;
+        } else if (select.value === resolution) {
+            select.value = select.querySelector('option[selected]').value;
+        }
+    }
+}
+
 export async function updateChannelResolution(channel_id, resolution) {
+    let saved = false;
     try {
         const res = await apiFetch(`${CONFIG.API_BASE}/channels/${channel_id}`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ resolution })
         });
-        if (res.ok) {
-            showToast('화질 설정이 변경되었습니다.', 'success');
-            fetchChannels();
-        } else {
-            showToast('화질 설정 변경 실패', 'error');
-        }
+        saved = res.ok;
+        if (saved) showToast('화질 설정이 변경되었습니다.', 'success');
+        else showToast('화질 설정 변경 실패', 'error');
     } catch (e) {
         showToast('서버 접속 에러: ' + e.message, 'error');
+    } finally {
+        settleResolution(channel_id, resolution, saved);
+        await fetchChannels();
     }
 }
 
@@ -477,9 +612,11 @@ export async function saveScheduleEdit() {
     }
 }
 
-export async function startChannel(channel_id) {
+async function requestStart(channel_id) {
     try {
-        const res = await apiFetch(`${CONFIG.API_BASE}/channel/${channel_id}/start`, { method: 'POST' });
+        const res = await apiFetch(`${CONFIG.API_BASE}/channel/${channel_id}/start`, {
+            method: 'POST', signal: AbortSignal.timeout(30000)
+        });
         if (res.ok) {
             const data = await res.json();
             showToast(data.code === 'already_recording' ? '이미 녹화 중입니다.' : '녹화 시작을 요청했습니다.', 'success');
@@ -494,13 +631,15 @@ export async function startChannel(channel_id) {
             showToast(errorMsg, 'error');
         }
     } catch (e) {
-        showToast('서버 호출 에러: ' + e.message, 'error');
+        checkCommandResult();
     }
 }
 
-export async function stopChannel(channel_id) {
+async function requestStop(channel_id) {
     try {
-        const res = await apiFetch(`${CONFIG.API_BASE}/channel/${channel_id}/stop`, { method: 'POST' });
+        const res = await apiFetch(`${CONFIG.API_BASE}/channel/${channel_id}/stop`, {
+            method: 'POST', signal: AbortSignal.timeout(30000)
+        });
         if (res.ok) {
             const data = await res.json().catch(() => ({}));
             if (data.code === 'already_stopped') {
@@ -518,7 +657,7 @@ export async function stopChannel(channel_id) {
             showToast('정지 실패', 'error');
         }
     } catch (e) {
-        showToast('서버 에러', 'error');
+        checkCommandResult();
     }
 }
 
@@ -684,31 +823,86 @@ export async function saveCookieParser() {
 const _pollSeq = { channels: 0, jobs: 0, vod: 0 };
 
 // 폴링 타이머 홀더 — id와 현재 주기를 함께 추적 (주기가 바뀔 때만 재설정)
-const _pollTimers = {
-    vod: { id: null, intervalMs: 0 },
-    remux: { id: null, intervalMs: 0 }
-};
+const refreshStates = new Map();
+const returnInterval = {};
 
-// idle(대상 없음) 슬로우 폴링 주기 — 완전 정지 대신 30초마다 1회 조회해 신규 작업 시작을 감지
-const IDLE_POLL_INTERVAL_MS = 30000;
-
-function _setPollingTimer(key, fn, intervalMs) {
-    const timer = _pollTimers[key];
-    if (timer.intervalMs === intervalMs) return;
-    if (timer.id) clearInterval(timer.id);
-    timer.id = setInterval(fn, intervalMs);
-    timer.intervalMs = intervalMs;
+async function readList(path, key) {
+    const res = await apiFetch(CONFIG.API_BASE + path, {signal: AbortSignal.timeout(10000)});
+    if (!res.ok) throw Error('조회 실패');
+    const version = authVersion;
+    const data = await res.json();
+    if (version !== authVersion || !Array.isArray(data?.[key]) || authErrorShown) throw Error('조회 결과 확인 필요');
+    return data;
 }
 
-export async function fetchVodDownloads() {
+function notice(key, message, retry) {
+    for (const box of document.querySelectorAll(`[data-notice="${key}"]`)) {
+        box.hidden = !message;
+        box.textContent = message;
+        if (!retry) continue;
+        const button = document.createElement('button');
+        button.className = 'btn';
+        button.textContent = '다시 시도';
+        button.onclick = retry;
+        box.append(button);
+    }
+}
+
+// 주기 조회는 건너뛰고, 요청 도중 도착한 변경 신호만 한 번 더 반영한다.
+function refresh(key, load, periodic = false) {
+    const state = refreshStates.get(key) || { failures: 0 };
+    refreshStates.set(key, state);
+    if (state.pending) {
+        if (!periodic) state.again = true;
+        return state.pending;
+    }
+    clearTimeout(state.timer);
+    if (document.hidden || (authErrorShown && key !== 'health')) return;
+    const slow = setTimeout(() => notice(key, state.last ? `갱신 중 · ${state.last} 기준` : '불러오는 중…'), 2000);
+    state.pending = load().then(() => {
+        state.last = new Date().toLocaleTimeString('ko-KR');
+        state.failures = 0;
+        notice(key, '');
+    }).catch(() => {
+        state.failures++;
+        notice(key, state.last ? `갱신 지연 · ${state.last} 기준` : '목록을 불러오지 못했습니다',
+            () => refresh(key, load));
+    }).finally(() => {
+        clearTimeout(slow);
+        state.pending = null;
+        if (state.again) {
+            state.again = false;
+            return refresh(key, load);
+        }
+        const offline = !connected && (key === 'jobs' || key === 'channels');
+        const interval = returnInterval[key] ?? CONFIG.POLL_IDLE;
+        const normal = offline ? Math.min(CONFIG.POLL_DISCONNECTED, interval) : interval;
+        const delay = state.failures ? Math.min(60000, 5000 * 2 ** state.failures) : normal;
+        state.timer = setTimeout(() => refresh(key, load, true), delay);
+        state.timer?.unref?.();
+    });
+    return state.pending;
+}
+
+// idle(대상 없음) 슬로우 폴링 주기 — 완전 정지 대신 30초마다 1회 조회해 신규 작업 시작을 감지
+
+let connected = false;
+export function connectionChanged(ready) {
+    connected = ready;
+    const indicator = document.getElementById?.('connectionState');
+    if (!indicator) return;
+    indicator.textContent = ready ? '실시간 연결됨' : '재연결 중';
+    indicator.dataset.ready = String(ready);
+}
+
+export function fetchVodDownloads() { return refresh('vod', loadVod); }
+async function loadVod() {
     const seq = ++_pollSeq.vod;
     try {
-        const res = await apiFetch(`${CONFIG.API_BASE}/vod/downloads`);
-        if (!res.ok) {
-            _setPollingTimer('vod', fetchVodDownloads, IDLE_POLL_INTERVAL_MS);
-            return;
-        }
-        const data = await res.json();
+        const data = await readList('/vod/downloads', 'downloads');
+        const count = data.downloads.filter(d => d.status === 'downloading').length;
+        _setText('stat-vod-value', String(count));
+        _setText('stat-vod-sub', count ? '다운로드 진행 중' : '대기 중');
         if (seq !== _pollSeq.vod) return; // 느린 이전 응답 폐기(검수 I11)
 
         const section = document.getElementById('vod-downloads-section');
@@ -719,7 +913,7 @@ export async function fetchVodDownloads() {
 
         if (downloads.length === 0) {
             section.style.display = 'none';
-            _setPollingTimer('vod', fetchVodDownloads, IDLE_POLL_INTERVAL_MS);
+            returnInterval.vod = CONFIG.POLL_IDLE;
             return;
         }
 
@@ -727,10 +921,9 @@ export async function fetchVodDownloads() {
         list.innerHTML = downloads.map(dl => _renderVodCard(dl)).join('');
 
         const hasActive = downloads.some(d => d.status === 'downloading' || d.status === 'merging');
-        _setPollingTimer('vod', fetchVodDownloads, hasActive ? 3000 : IDLE_POLL_INTERVAL_MS);
+        returnInterval.vod = hasActive ? CONFIG.POLL_ACTIVE : CONFIG.POLL_IDLE;
     } catch (e) {
-        // 조용히 실패 — idle 주기로 폴링 유지 (첫 조회 실패로 폴러가 죽지 않게 한다)
-        _setPollingTimer('vod', fetchVodDownloads, IDLE_POLL_INTERVAL_MS);
+        throw e;
     }
 }
 
@@ -772,45 +965,55 @@ function _renderVodCard(dl) {
 // ═══════════════════════════════════════════════════════════════════
 
 let _lastFailedPaths = []; // 전체 재시도 대상 — 마지막 조회의 실패 경로 스냅샷
+let previousWork = new Set();
 
-export async function fetchRemuxJobs() {
+function reconcileWork(active, jobs, failures, partial) {
+    if (partial) return '<p role="status">상태 확인 필요 · 일부 작업을 조회하지 못했습니다.</p>';
+    const visible = new Set([...jobs, ...failures].map(job => job.path));
+    const disappeared = [...previousWork].filter(path => !visible.has(path));
+    const changed = [...previousWork].some(path => !active.some(job => job.path === path));
+    previousWork = new Set(active.map(job => job.path));
+    if (changed) fetchActiveJobs();
+    return disappeared.map(path =>
+        `<p role="status">${escapeHtml(_basename(path))} · 상태 확인 중 · 최근 녹화 결과를 확인하세요.</p>`
+    ).join('');
+}
+
+const STALE_SECONDS = 3 * CONFIG.POLL_ACTIVE / 1000;
+let serverOffset = 0;
+function serverNow() { return Date.now() / 1000 + serverOffset; }
+
+export function fetchRemuxJobs() { return refresh('remux', loadRemux); }
+async function loadRemux() {
     try {
-        const res = await apiFetch(`${CONFIG.API_BASE}/remux/status`);
-        if (!res.ok) {
-            _setPollingTimer('remux', fetchRemuxJobs, IDLE_POLL_INTERVAL_MS);
-            return;
-        }
-        const data = await res.json();
+        const data = await readList('/remux/status', 'jobs');
+        serverOffset = Number.isFinite(data.server_time) ? data.server_time - Date.now() / 1000 : 0;
 
         const section = document.getElementById('work-jobs-section');
         const list = document.getElementById('work-jobs-list');
         if (!section || !list) return;
 
-        const jobs = data.jobs || [];
+        const jobs = data.jobs.filter(j => j.state !== 'completed' || j.phase === 'basic_ok');
         const failures = data.remuxer_failures || [];
-
-        if (jobs.length === 0 && failures.length === 0) {
-            _lastFailedPaths = [];
-            section.hidden = true;
-            _setPollingTimer('remux', fetchRemuxJobs, IDLE_POLL_INTERVAL_MS);
-            return;
-        }
+        const partial = Object.values(data.sources_ok ?? {}).includes(false);
+        const active = jobs.filter(j => ['running', 'remuxing', 'queued'].includes(j.state));
+        _setText('stat-work-value', partial ? '–' : String(active.length));
 
         // 실패 경로 스냅샷 — 앱 내부 실패 잡 + remuxer 실패 모두 전체 재시도 대상
-        const failedJobPaths = jobs.filter(j => j.state === 'failed').map(j => j.path).filter(Boolean);
+        const failedJobPaths = jobs.filter(canRetryJob).map(j => j.path).filter(Boolean);
         _lastFailedPaths = [...new Set([...failedJobPaths, ...failures.map(f => f.path).filter(Boolean)])];
         section.hidden = false;
-        list.innerHTML = jobs.map(_renderJobRow).join('') + failures.map(_renderFailureRow).join('');
+        const warning = reconcileWork(active, data.jobs, failures, partial);
+        const html = warning + jobs.map(_renderJobRow).join('') + failures.map(_renderFailureRow).join('');
+        const content = html || '진행 중인 후처리가 없습니다.';
+        if (list.innerHTML !== content) list.innerHTML = content;
 
         const retryAllBtn = document.getElementById('btn_retry_all_jobs');
         if (retryAllBtn) retryAllBtn.disabled = _lastFailedPaths.length === 0;
 
-        // 활성 잡(실행 중·remuxer 변환/대기) 또는 실패 건이 있으면 5초, 없으면 30초 idle 슬로우 폴링
-        const hasActive = jobs.some(j => ['running', 'remuxing', 'queued'].includes(j.state)) || failures.length > 0;
-        _setPollingTimer('remux', fetchRemuxJobs, hasActive ? 5000 : IDLE_POLL_INTERVAL_MS);
+        returnInterval.remux = active.length ? CONFIG.POLL_ACTIVE : CONFIG.POLL_IDLE;
     } catch (e) {
-        // 조용히 실패 — idle 주기로 폴링 유지 (첫 조회 실패로 폴러가 죽지 않게 한다)
-        _setPollingTimer('remux', fetchRemuxJobs, IDLE_POLL_INTERVAL_MS);
+        throw e;
     }
 }
 
@@ -818,8 +1021,15 @@ export async function fetchRemuxJobs() {
 const _REMUX_KIND_LABELS = {
     transcode: '변환', conversion: '변환',
     merge: '병합', remux: '병합',
-    remuxer: 'remuxer'
+    remuxer: 'MP4', integrity: '무결성'
 };
+
+const phases = new Map([
+    ['basic_check', '기본 검사 중'],
+    ['waiting', '작업 대기 중'], ['waiting_check', '검사 대기 중'],
+    ['checking_source', '원본 검사 중'], ['checking_output', '무결성 검사 중'],
+    ['remuxing', 'MP4 변환 중'], ['finalizing', 'MP4 마무리 중']
+]);
 
 const _REMUX_STATE_META = {
     running: { text: '진행 중', color: 'var(--info)' },
@@ -838,23 +1048,46 @@ function _kindBadge(kind) {
     return `<span style="display:inline-block; padding:1px 6px; margin-right:6px; border-radius:4px; font-size:11px; font-weight:600; background:var(--rule);">${label}</span>`;
 }
 
+function jobProgress(job, name) {
+    const {percent, sampled_at: sampled, track, track_index: index, track_count: count} = job;
+    const checking = job.phase === 'checking_source' || job.phase === 'checking_output';
+    const known = job.progress_known === true && Number.isFinite(percent) && percent > 0 && percent <= 99;
+    const bar = known ? `<progress aria-label="${name} 진행률" value="${percent}" max="100"></progress>
+        약 ${percent.toFixed(1)}%` : '';
+    if (!checking) return job.phase === 'remuxing' ? bar : '';
+    const video = track === 'video' && index === 1 && (count === 1 || count === 2);
+    const audio = track === 'audio' && index === 2 && count === 2;
+    if (!video && !audio) return '';
+    const title = `${video ? '영상' : '오디오'} ${index}/${count}`;
+    if (!Number.isFinite(sampled)) return title;
+    if (serverNow() - sampled >= STALE_SECONDS) return `${title} · 진행 정보 갱신 지연`;
+    const {processed_seconds: done, duration_seconds: total} = job;
+    const valid = known && Number.isFinite(done) && Number.isFinite(total) && done > 0 && done <= total;
+    const meter = valid ? `${bar}<small>처리 위치 ${formatSeconds(done)} / ${formatSeconds(total)}</small>` : '';
+    return `<div class="track-progress">${title}<span data-sampled-at="${sampled}">${meter}</span></div>`;
+}
+
+function canRetryJob(job) {
+    return job.state === 'failed' && /\.(ts|webm)$/i.test(job.path);
+}
+
 function _renderJobRow(job) {
     const meta = _REMUX_STATE_META[job.state] || { text: escapeHtml(job.state), color: 'var(--sub)' };
     const name = escapeHtml(_basename(job.path));
     const isRunning = job.state === 'running' || job.state === 'remuxing';
-    const percent = Number(job.percent) || 0;
-
-    const barHtml = isRunning ? `
-            <div style="background:var(--rule); border-radius:4px; height:6px; overflow:hidden;">
-                <div style="width:${Math.min(percent, 100)}%; height:100%; background:var(--info); border-radius:4px; transition:width 0.3s;"></div>
-            </div>
-            <div style="margin-top:6px; font-size:12px; color:var(--sub);">${percent.toFixed(1)}%</div>` : '';
+    const legacy = job.kind === 'integrity' ? '검사 대기 또는 진행 중' : meta.text;
+    const basicDone = job.state === 'completed' && job.phase === 'basic_ok';
+    const basic = job.phase === 'basic_check' || basicDone;
+    const label = basicDone ? '<span role="status">기본 검사 통과 · 원본 보존 · 업로드 보류</span>'
+        : basic && job.state === 'failed' ? '기본 검사 실패'
+        : isRunning ? phases.get(job.phase) ?? legacy : meta.text;
+    const barHtml = isRunning ? jobProgress(job, name) : '';
 
     const detailHtml = !isRunning && job.detail
         ? `<div style="margin-top:6px; font-size:12px; color:var(--sub);">${escapeHtml(String(job.detail).slice(0, 80))}</div>` : '';
 
     // 실패한 앱 내부 잡도 remuxer 실패와 동일한 위임 패턴으로 개별 재시도 제공
-    const retryHtml = job.state === 'failed'
+    const retryHtml = canRetryJob(job)
         ? `<div style="margin-top:8px; text-align:right;">
                <button type="button" class="btn" data-action="retry-job" data-path="${escapeHtml(job.path)}"
                    aria-label="${name} 재시도">재시도</button>
@@ -864,8 +1097,8 @@ function _renderJobRow(job) {
     return `
         <div class="vod-dl-card" style="margin-bottom:10px; padding:12px; border-radius:8px; background:var(--bg);">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
-                <span style="font-size:14px; font-weight:500;">${_kindBadge(job.kind)}${name}</span>
-                <span style="font-size:12px; color:${meta.color};">${meta.text}</span>
+                <span style="font-size:14px; font-weight:500;">${_kindBadge(basic ? 'MP4' : job.kind)}${name}</span>
+                <span style="font-size:12px; color:${meta.color};">${label}</span>
             </div>${barHtml}${detailHtml}${retryHtml}
         </div>
     `;
@@ -983,50 +1216,11 @@ function _renderDisk(percent, freeGb, totalGb, space, status) {
     }
 }
 
-export async function fetchSummary() {
-    const [health, jobs, channels, vod] = await Promise.allSettled([
-        fetch(`${CONFIG.API_BASE}/health`).then(r => r.json()),
-        apiFetch(`${CONFIG.API_BASE}/records/active`).then(r => r.json()),
-        apiFetch(`${CONFIG.API_BASE}/channels`).then(r => r.json()),
-        apiFetch(`${CONFIG.API_BASE}/vod/downloads`).then(r => r.json())
-    ]);
-
-    // 녹화 중
-    if (jobs.status === 'fulfilled' && Array.isArray(jobs.value?.data)) {
-        const count = jobs.value.data.length;
-        _setText('stat-recording-value', String(count));
-        _setText('stat-recording-sub', count > 0 ? '백그라운드 녹화 진행 중' : '대기 없음');
-        const dot = document.getElementById('stat-recording-dot');
-        if (dot) dot.hidden = count === 0;
-    } else {
-        _setText('stat-recording-value', '–');
-        _setText('stat-recording-sub', '조회 실패');
-    }
-
-    // 등록 채널
-    if (channels.status === 'fulfilled' && Array.isArray(channels.value?.data)) {
-        const list = channels.value.data;
-        const scheduled = list.filter(ch => ch.is_active !== false && ch.scheduled_check).length;
-        _setText('stat-channels-value', String(list.length));
-        _setText('stat-channels-sub', scheduled > 0 ? `예약 감시 ${scheduled}개` : '예약 감시 없음');
-    } else {
-        _setText('stat-channels-value', '–');
-        _setText('stat-channels-sub', '조회 실패');
-    }
-
-    // VOD 다운로드
-    if (vod.status === 'fulfilled' && Array.isArray(vod.value?.downloads)) {
-        const active = vod.value.downloads.filter(d => d.status === 'downloading').length;
-        _setText('stat-vod-value', String(active));
-        _setText('stat-vod-sub', active > 0 ? '다운로드 진행 중' : '대기 없음');
-    } else {
-        _setText('stat-vod-value', '–');
-        _setText('stat-vod-sub', '조회 실패');
-    }
-
-    // 디스크
-    if (health.status === 'fulfilled' && health.value?.components?.disk) {
-        const disk = health.value.components.disk;
+export function fetchSummary() { return refresh('health', loadHealth); }
+async function loadHealth() {
+    const res = await fetch(`${CONFIG.API_BASE}/health`, {signal: AbortSignal.timeout(10000)});
+    const disk = (await res.json()).components?.disk;
+    if (res.ok !== false && disk) {
         if (typeof disk.percent_used === 'number') {
             _renderDisk(disk.percent_used, disk.free_gb ?? 0, disk.total_gb ?? 0,
                 disk.recording_space, disk.status);
@@ -1035,7 +1229,6 @@ export async function fetchSummary() {
             _setText('stat-disk-sub', '디스크 정보 없음');
         }
     } else {
-        _setText('stat-disk-value', '–');
-        _setText('stat-disk-sub', '조회 실패');
+        throw Error('저장 공간 조회 실패');
     }
 }
