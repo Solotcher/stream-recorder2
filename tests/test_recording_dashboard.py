@@ -6,6 +6,21 @@ import pytest
 from app.services import recording_dashboard as dash
 
 
+def test_bursty_storage_rate(tmp_path):
+    path = tmp_path / "bursty.ts"
+    sampler = dash.Sampler()
+    for i, size in enumerate((0, 0, 12, 12, 24, 24)):
+        with path.open("wb") as f:
+            f.truncate(size * 1_000_000)
+        _, rate = sampler.sample(path, i * 3)
+    assert rate == 1_600_000
+    for now in range(18, 43, 3):
+        sampler.sample(path, now)
+        assert sampler.delayed == (now >= 42)
+    assert sampler.sample(path, 60)[1] is None
+    assert not sampler.delayed
+
+
 def test_rate_reset(tmp_path):
     path = tmp_path / "a.ts"
     path.write_bytes(b"a")

@@ -359,10 +359,10 @@ async function loadJobs() {
                     ${stopButton(ch)}
                 </td>
             `;
-            const rate = Number.isFinite(ch.bytes_per_second) ? `${storageText(ch.bytes_per_second)}/s` : '—';
+            const rate = Number.isFinite(ch.bytes_per_second) ? `${storageText(ch.bytes_per_second)}/s` : '측정 중';
             const details = document.createElement('div');
             details.className = 'recording-metrics';
-            details.textContent = `저장 속도 ${rate} · ${recoveryText(ch)}`;
+            details.textContent = `저장 속도 ${rate}${ch.storage_delayed ? ' · 저장 지연' : ''} · ${recoveryText(ch)}`;
             tr.cells[4].append(details);
             return tr;
         });

@@ -198,6 +198,7 @@ class RecorderManager:
         self.is_recording = True
         self.recording_id = uuid4().hex
         self.session_owner = object()
+        self.dashboard_sampler = None
         # 새 세션 시작 — 이전 세션의 정지 의도 플래그를 해제한다.
         self._stop_requested = False
         return True

@@ -36,8 +36,10 @@ def finish_processing(result, name):
 
 
 class Sampler:
-    previous = None
-    rate = None
+    def __init__(self):
+        self.samples = deque()
+        self.key = self.rate = None
+        self.delayed = False
 
     def sample(self, path, now):
         """현재 파일 크기와 초당 저장 바이트를 반환한다. 중복 조회는 표본을 유지한다."""
@@ -46,21 +48,26 @@ class Sampler:
                 raise ValueError
             stat = Path(path).stat()
         except (OSError, ValueError, TypeError):
-            self.previous = None
+            self.samples.clear()
+            self.delayed = False
             return None, None
         key = (path, stat.st_dev, stat.st_ino)
         size = stat.st_size
-        if self.previous:
-            old, last, at = self.previous
-            if old == key and size >= last:
-                if now - at < 1:
-                    return size, self.rate
-                self.rate = (size - last) / (now - at)
-            else:
-                self.rate = None
-        else:
-            self.rate = None
-        self.previous = key, size, now
+        if self.samples:
+            at, last = self.samples[-1]
+            if self.key != key or size < last or not 0 <= now - at <= 15:
+                self.samples.clear()
+            elif now - at < 1:
+                return size, self.rate
+        if not self.samples or size > self.samples[-1][1]:
+            self.last_growth = now
+        self.key = key
+        self.delayed = now - self.last_growth >= 30
+        self.samples.append((now, size))
+        while now - self.samples[0][0] > 15:
+            self.samples.popleft()
+        start, initial = self.samples[0]
+        self.rate = (size - initial) / (now - start) if now > start else None
         return size, self.rate
 
 
@@ -93,7 +100,12 @@ def active(recorder):
     if not isinstance(sampler, Sampler):
         sampler = recorder.dashboard_sampler = Sampler()
     size, rate = sampler.sample(recorder.output_path, time.monotonic())
-    return dict(metrics(recorder.recovery), size_bytes=size, bytes_per_second=rate)
+    return dict(
+        metrics(recorder.recovery),
+        size_bytes=size,
+        bytes_per_second=rate,
+        storage_delayed=sampler.delayed,
+    )
 
 
 def remember(recorder, name):
