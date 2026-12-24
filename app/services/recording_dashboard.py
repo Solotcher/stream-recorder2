@@ -11,6 +11,27 @@ from scripts import media_integrity as integrity
 
 _history = deque(maxlen=10)
 _refresh = Lock()
+_processing = {}
+
+
+def begin_processing(result, name):
+    _processing[result.recording_id] = dict(
+        recording_id=result.recording_id,
+        path=name,
+        state="running",
+        kind="recovery",
+        phase="recovering",
+        updated_at=result.capture_ended_at,
+    )
+
+
+def processing_jobs():
+    return list(_processing.values())
+
+
+def finish_processing(result, name):
+    _processing.pop(result.recording_id, None)
+    remember(result, name)
 
 
 class Sampler:
@@ -83,7 +104,12 @@ def remember(recorder, name):
                 files.append((path, integrity._identity(path)))
             except integrity.ERRORS:
                 files.append((path, None))
-    row = dict(metrics(recovery), name=name, ended_at=time.time(), state=state)
+    row = dict(
+        metrics(recovery),
+        name=name,
+        ended_at=getattr(recorder, "capture_ended_at", time.time()),
+        state=state,
+    )
     _history.appendleft((row, files))
 
 

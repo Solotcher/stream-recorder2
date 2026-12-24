@@ -1033,6 +1033,7 @@ const _REMUX_KIND_LABELS = {
 };
 
 const phases = new Map([
+    ['recovering', '복구 확인 중'],
     ['basic_check', '기본 검사 중'],
     ['waiting', '작업 대기 중'], ['waiting_check', '검사 대기 중'],
     ['checking_source', '원본 검사 중'], ['checking_output', '무결성 검사 중'],

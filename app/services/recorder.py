@@ -5,6 +5,8 @@ import os
 import shlex
 import signal
 from collections.abc import Callable
+from copy import copy
+from time import time
 from typing import Any
 from uuid import uuid4
 
@@ -223,7 +225,7 @@ class RecorderManager:
             if not flag_pre_acquired and not self.try_mark_recording():
                 logger.warning(f"[{channel_name}] 이미 녹화 중입니다.")
                 return
-            owns_recording = True
+            owns_recording = self.session_owner
 
             self.output_path = output_path
             self.session_record_type = record_type
@@ -241,7 +243,7 @@ class RecorderManager:
             self._handle_record_error(channel_name, e)
         finally:
             # 조기 반환 시 플래그/세션은 다른 태스크의 소유물이므로 정리하지 않는다
-            if owns_recording:
+            if owns_recording is self.session_owner and self.is_recording:
                 await self._finalize_recording(channel_name, token)
             else:
                 reset_trace_id(token)
@@ -327,7 +329,7 @@ class RecorderManager:
             if not flag_pre_acquired and not self.try_mark_recording():
                 logger.warning(f"[{channel_name}] 이미 녹화 중입니다.")
                 return
-            owns_recording = True
+            owns_recording = self.session_owner
             self.output_path = output_path
             self.session_record_type = record_type
 
@@ -340,10 +342,34 @@ class RecorderManager:
         except Exception as e:
             self._handle_record_error(channel_name, e)
         finally:
-            if owns_recording:
+            if owns_recording is self.session_owner and self.is_recording:
                 await self._finalize_recording(channel_name, token)
             else:
                 reset_trace_id(token)
+
+    def detach_capture(self, parts, name):
+        """수집이 끝난 회차의 후처리용 사본을 반환한다."""
+        result = copy(self)
+        result.dashboard_parts = tuple(parts)
+        result.capture_ended_at = time()
+        recording_dashboard.begin_processing(result, name)
+        self.blocked_broadcast = self.recovery.key
+        self._reset_session_state()
+        self.recovery = self.process = self.session_owner = self.dashboard_sampler = None
+        self.is_recording = False
+        return result
+
+    async def notify_detached(self, name):
+        await broadcast_event(
+            "recording_stopped",
+            {
+                "id": self.channel_id,
+                "name": name,
+                "recording_id": self.recording_id,
+                "ended_at": self.capture_ended_at,
+                "status": "recovering",
+            },
+        )
 
     async def _finalize_recording(self, channel_name: str, token) -> None:
         from app.core.logger import reset_trace_id
@@ -352,7 +378,7 @@ class RecorderManager:
         self.process = None
         recording_dashboard.remember(self, channel_name)
         self._reset_session_state()
-        event = {"id": self.channel_id, "name": channel_name}
+        event = {"id": self.channel_id, "name": channel_name, "recording_id": self.recording_id}
         if self.recovery:
             event["status"] = (
                 "failed" if self.recovery.status == "recording" else self.recovery.status

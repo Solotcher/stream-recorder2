@@ -137,7 +137,9 @@ async def get_remux_status() -> dict[str, Any]:
     """리먹싱 현황 통합 조회 — Redis 장애 시에도 200 + 빈 배열."""
     app_jobs = await _scan_app_jobs()
     remuxer = await _scan_remuxer_status()
-    jobs = (app_jobs or []) + (remuxer or [])
+    from app.services.recording_dashboard import processing_jobs
+
+    jobs = (app_jobs or []) + (remuxer or []) + processing_jobs()
     # remuxer 항목은 updated_at=None → 0 취급 — 최신 앱 잡 뒤에 정렬
     jobs.sort(key=lambda job: job.get("updated_at") or 0, reverse=True)
     failures = await _scan_remuxer_failures()

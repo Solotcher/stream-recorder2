@@ -494,3 +494,53 @@ def test_retry_uses_remaining_deadline_not_original_duration():
     assert original[-3:] == ["60", "-y", "a.mp4"]
     recovery.deadline = 0
     assert recovery.retry_command(original, "a.mp4", "b.mp4") is None
+
+
+@pytest.mark.asyncio
+async def test_slow_merge_does_not_hold_capture(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    from app.services import direct_recovery as dr
+    from app.services import recording_dashboard as dash
+    from app.services.recorder import RecorderManager
+    from scripts import media_integrity as mi
+
+    monkeypatch.setattr(dr.settings, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr("app.services.recorder.unregister_process", lambda *_: None)
+    monkeypatch.setattr("app.services.recorder.broadcast_event", AsyncMock())
+    manager = RecorderManager("slow")
+    assert manager.try_mark_recording()
+    old = manager.recording_id
+    manager.session_platform = "chzzk"
+    rec = manager.recovery = dr.DirectRecovery("live", None, None)
+    paths = [tmp_path / n for n in ("one.ts", "two.ts")]
+    for p in paths:
+        assert mi.protect(tmp_path, p, "recording")
+        p.write_bytes(b"part")
+    manager.output_path = str(paths[0])
+    seen, resume = threading.Event(), threading.Event()
+
+    async def attempts(owner, cmd, name, parts, error):
+        parts.append(str(paths[1]))
+        return "stopped"
+
+    def merge(*args):
+        seen.set()
+        resume.wait(3)
+        return False
+
+    monkeypatch.setattr(rec, "_attempts", attempts)
+    monkeypatch.setattr(dr, "merge_recovery_parts", merge)
+    task = asyncio.create_task(rec.finish(manager, [], "demo", 0, b""))
+    try:
+        assert await asyncio.to_thread(seen.wait, 2)
+        assert not manager.is_recording
+        assert any(j["recording_id"] == old for j in dash.processing_jobs())
+        assert manager.try_mark_recording()
+        manager.output_path = "new"
+    finally:
+        resume.set()
+        await task
+    assert manager.is_recording and manager.output_path == "new"
+    assert not dash.processing_jobs()

@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from app.core.config import settings
 from app.core.logger import logger
+from app.services import recording_dashboard
 from app.services.storage_manager import StorageManager
 from app.utils import hls_gap
 from app.utils.recovery_parts import merge_recovery_parts, youtube_clock_evidence
@@ -162,7 +163,16 @@ class DirectRecovery:
     async def finish(self, manager, cmd, name, code, error):
         parts = [manager.output_path]
         try:
-            await self._finish(manager, cmd, name, code, error, parts)
+            manager.process = None
+            self.status = await self._attempts(manager, cmd, name, parts, error)
+            if self.unresolved_stall:
+                self.status = "partial"
+            manager.output_path = parts[0]
+            if len(parts) > 1 and self.status != "partial":
+                manager = manager.detach_capture(parts, name)
+                await manager.notify_detached(name)
+            await self._finish(manager, name, code, error, parts)
+            hls_gap.finalize(self.gaps, self.status in ("ended", "stopped"))
         except (Exception, asyncio.CancelledError):
             self.status = "partial"
             manager.blocked_broadcast = self.key
@@ -171,18 +181,15 @@ class DirectRecovery:
                     self._protect_partial(path)
             hls_gap.finalize(self.gaps, False)
             raise
-        hls_gap.finalize(self.gaps, self.status in ("ended", "stopped"))
+        finally:
+            if hasattr(manager, "capture_ended_at"):
+                recording_dashboard.finish_processing(manager, name)
         if self.gaps and self.status == "partial":
             losses = [g["remaining_seconds"] for g in self.gaps]
             total = "미상" if None in losses else f"{sum(losses):.2f}초"
             await send_error_alert(name, "부분 녹화", f"누락 시간 {total}, 원본 보존")
 
-    async def _finish(self, manager, cmd, name, code, error, parts):
-        manager.process = None
-        self.status = await self._attempts(manager, cmd, name, parts, error)
-        if self.unresolved_stall:
-            self.status = "partial"
-        manager.output_path = parts[0]
+    async def _finish(self, manager, name, code, error, parts):
         if len(parts) > 1 and self.status != "partial":
             target = sibling(parts[0], "recovered")
             if await asyncio.to_thread(merge_recovery_parts, parts, target):
