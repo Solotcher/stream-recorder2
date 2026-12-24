@@ -84,12 +84,35 @@ def test_local_queue_prioritizes_capture_time(tmp_path, monkeypatch):
 
     store = tmp_path / ".integrity"
     store.mkdir()
-    for i in [2, 1]:
+    for i in [3, 1]:
         (store / (str(i) * 32 + ".recover")).write_text(json.dumps(dict(ended_at=i)))
     runs = []
-    monkeypatch.setattr(jobs, "run_recovery", lambda root, p: runs.append(p.stem[0]))
+
+    def run(root, p):
+        runs.append(p.stem[0])
+        if len(runs) == 1:
+            (store / ("2" * 32 + ".recover")).write_text(json.dumps(dict(ended_at=2)))
+
+    monkeypatch.setattr(jobs, "run_recovery", run)
     jobs.resume_pending(tmp_path)
-    assert runs == ["1", "2"]
+    assert runs == ["1", "2", "3"]
+
+
+def test_active_retry_not_in_history(history, tmp_path):
+    import json
+
+    from scripts import recovery_job as jobs
+
+    store = tmp_path / ".integrity"
+    store.mkdir(exist_ok=True)
+    rid = "a" * 32
+    ticket = store / (rid + ".retry")
+    ticket.write_text(json.dumps(dict(recording_id=rid, ended_at=1)))
+    dash.restore_recovery(tmp_path, {rid})
+    assert not dash.recent()
+    ticket.with_suffix(".started").touch()
+    with jobs.mi._lock(ticket.with_suffix(".running")):
+        assert jobs.result(ticket.with_suffix(".recover")) == "running"
 
 
 def test_recent(history):

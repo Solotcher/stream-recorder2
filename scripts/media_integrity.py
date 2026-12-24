@@ -56,9 +56,9 @@ def _lock(path, wait=False):
                 try:
                     msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                     break
-                except PermissionError:
+                except PermissionError as exc:
                     if not wait:
-                        raise
+                        raise BlockingIOError("파일 잠금 경합") from exc
                     time.sleep(0.2)
         else:
             import fcntl

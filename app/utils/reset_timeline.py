@@ -141,7 +141,7 @@ def inspect_part(path: Path, hashes=None, observe=None) -> PartTiming:
     ends = [None, None]
     for packet in _packets(path):
         index = int(packet["stream_index"])
-        if observe and tracks[index].count + 1 == int(streams[index].get("nb_frames", 0)):
+        if tracks[index].count + 1 == int(streams[index].get("nb_frames", 0)):
             _last_duration(path, streams[index], packet)
         tracks[index].add(packet)
         heapq.heappush(queues[index], (float(packet["pts_time"]), float(packet["duration_time"])))

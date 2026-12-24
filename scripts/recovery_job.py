@@ -145,13 +145,23 @@ def pending(root):
 def resume_pending(root):
     """독립 실행 시 미착수 티켓만 순서대로 재개한다."""
     with _local_queue:
-        waiting = []
-        for ticket in pending(root):
-            try:
-                waiting.append((float(json.loads(ticket.read_text("ascii"))["ended_at"]), ticket))
-            except mi.ERRORS:
-                logger.warning("인계 시각 확인 실패")
-        for _, ticket in sorted(waiting):
+        attempted = set()
+        while True:
+            waiting = []
+            for ticket in pending(root):
+                if ticket in attempted:
+                    continue
+                try:
+                    waiting.append(
+                        (float(json.loads(ticket.read_text("ascii"))["ended_at"]), ticket)
+                    )
+                except mi.ERRORS:
+                    attempted.add(ticket)
+                    logger.warning("인계 시각 확인 실패")
+            if not waiting:
+                return
+            _, ticket = min(waiting)
+            attempted.add(ticket)
             run_recovery(root, ticket)
 
 

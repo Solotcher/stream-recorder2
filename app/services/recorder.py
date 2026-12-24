@@ -455,7 +455,7 @@ class RecorderManager:
         if self.process_created is None:
             self.process_created = registered
         if self._stop_requested and self.process.returncode is None:
-            self.stop_failed = not await self._kill_process_tree(channel_name)
+            await self._stop_current(channel_name)
 
         try:
             if self.session_platform == "youtube" and self.output_path:
@@ -590,15 +590,18 @@ class RecorderManager:
                 return
 
             logger.info(f"[{channel_name}] 녹화 프로세스 트리를 강제 종료합니다.")
-            process = self.process
-            verified = await self._kill_process_tree(channel_name)
-            if not verified and self.process is process and self.is_recording:
-                self.stop_failed = True
-                return
-            if verified and self.process is process:
-                await self._async_safe_kill(channel_name)
+            await self._stop_current(channel_name)
         finally:
             reset_trace_id(token)
+
+    async def _stop_current(self, channel_name: str) -> None:
+        """종료 확인 실패는 요청 당시 회차와 프로세스에만 반영한다."""
+        process, rid = self.process, self.recording_id
+        stopped = await self._kill_process_tree(channel_name)
+        if stopped and self.process is process and self.recording_id == rid:
+            stopped = await self._async_safe_kill(channel_name)
+        if self.process is process and self.recording_id == rid and self.is_recording:
+            self.stop_failed = not stopped
 
     async def _kill_process_tree(self, channel_name: str) -> bool:
         process = self.process
@@ -630,16 +633,20 @@ class RecorderManager:
                 # 세션은 반드시 종료돼야 한다 (기존 동작 보존).
                 _, alive = psutil.wait_procs(targets, timeout=STOP_GRACE_SECONDS)
                 for proc in alive:
-                    with contextlib.suppress(Exception):
+                    with contextlib.suppress(psutil.NoSuchProcess):
                         proc.kill()
+                if alive:
+                    _, remaining = psutil.wait_procs(alive, timeout=3)
+                    return not remaining
             except Exception as e:
                 logger.warning(f"[{channel_name}] 프로세스 종료 중 예외: {e}")
+                return False
 
             return True
 
         return await asyncio.to_thread(_graceful_then_force)
 
-    async def _async_safe_kill(self, channel_name: str) -> None:
+    async def _async_safe_kill(self, channel_name: str) -> bool:
         try:
             # 강제 종료는 신원을 확인한 psutil 객체에서만 수행한다.
             # psutil.Process 재부착 시 wait()는 동기 — 스레드로 돌려 루프 봉쇄 방지
@@ -649,5 +656,6 @@ class RecorderManager:
                 await asyncio.wait_for(asyncio.to_thread(self.process.wait), timeout=3.0)
         except Exception as exc:
             logger.warning("종료 확인 보류: %s", type(exc).__name__)
-            return
+            return False
         logger.info(f"[{channel_name}] 프로세스 강제 완전 종료 완료.")
+        return True

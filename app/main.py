@@ -67,7 +67,10 @@ async def _lifespan_startup(app: FastAPI):
 
     try:
         RecorderManager.restore_active_processes()
-        await asyncio.to_thread(restore_recovery, settings.OUTPUT_DIR)
+        active = {
+            m.recording_id for m in RecorderManager.get_all_instances().values() if m.is_recording
+        }
+        await asyncio.to_thread(restore_recovery, settings.OUTPUT_DIR, active)
         if not settings.REMUXER_ENABLED:
             spawn_background_task(
                 asyncio.to_thread(resume_pending, settings.OUTPUT_DIR), name="resume-recovery"

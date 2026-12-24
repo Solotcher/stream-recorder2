@@ -85,6 +85,15 @@ def test_duplicate_presentation_with_valid_decode_order(clips, monkeypatch):
         rt.inspect_part(clips[0])
 
 
+def test_plan_checks_final_sample_like_verification(clips, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        rt, "_last_duration", lambda path, stream, packet: calls.append(stream["index"])
+    )
+    rt.inspect_part(clips[0])
+    assert sorted(calls) == [0, 1]
+
+
 def test_middle_pts_change_is_rejected(clips, tmp_path, monkeypatch):
     target = tmp_path / "joined.mp4"
     plan = rt.plan_join(tuple(rt.inspect_part(p) for p in clips))

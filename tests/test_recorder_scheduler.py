@@ -576,6 +576,7 @@ async def test_dashboard_recovery_owns_channel_until_manual_stop(tmp_path, monke
     from app.services import direct_recovery, scheduler
 
     manager = RecorderManager.get_instance("retryprobe")
+    monkeypatch.setattr(direct_recovery.settings, "OUTPUT_DIR", str(tmp_path))
     tasks = []
     waiting = asyncio.Event()
     paths = []

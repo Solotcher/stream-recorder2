@@ -266,7 +266,11 @@ async def stop_recording_manual(channel_id: str, recording_id: str | None = None
         if recorder.recording_id == recording_id and recorder.stop_failed is True:
             return {
                 "status": "stop_failed",
-                "detail": "프로세스 신원을 확인하지 못했습니다. 다시 중지해 주세요.",
+                "detail": (
+                    "생성 시각 기록이 없어 안전하게 중지할 수 없습니다. 녹화 프로세스를 확인해 주세요."
+                    if recorder.process_created is None
+                    else "종료를 확인하지 못했습니다. 다시 중지해 주세요."
+                ),
             }
         return {"status": "stop_requested", "detail": "종료 중"}
     else:

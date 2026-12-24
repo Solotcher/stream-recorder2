@@ -81,6 +81,25 @@ async def test_stop_record_falls_back_to_sigkill_on_timeout():
     fake_child.kill.assert_called()
 
 
+@pytest.mark.parametrize("survives", [True, False])
+@pytest.mark.asyncio
+async def test_stop_can_retry_failed_exit(survives):
+    rec = _make_recording_recorder("unconfirmed")
+    parent = _matching_parent(rec)
+    parent.kill.side_effect = PermissionError()
+    rec.process.wait.side_effect = TimeoutError()
+    with (
+        patch("psutil.Process", return_value=parent),
+        patch("psutil.wait_procs", return_value=([], [parent] if survives else [])),
+    ):
+        await rec.stop_record("test")
+        assert rec.capture_state == "stop_failed"
+        rec.process.wait.side_effect = None
+        with patch("psutil.wait_procs", return_value=([parent], [])):
+            await rec.stop_record("test")
+        assert not rec.stop_failed
+
+
 @pytest.mark.asyncio
 async def test_stop_record_dead_process_is_noop():
     """이미 죽은 프로세스(NoSuchProcess) — 조용히 완료 (이중 종료 방지)."""

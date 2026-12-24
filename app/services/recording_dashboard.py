@@ -136,7 +136,17 @@ def remember(recorder, name):
     )
     if isinstance(getattr(recovery, "ticket", None), Path):
         row["_ticket"] = recovery.ticket
-    _history.appendleft((row, files))
+    rid = getattr(recorder, "recording_id", None)
+    if getattr(recorder, "restored_retry", False) is True:
+        row["state"] = "partial"
+        row["missing_seconds"] = row["remaining_seconds"] = None
+    with _refresh:
+        if rid:
+            for entry in list(_history):
+                if entry[0].get("_rid") == rid:
+                    _history.remove(entry)
+            row["_rid"] = rid
+        _history.appendleft((row, files))
 
 
 def _state(path, identity):
@@ -173,13 +183,15 @@ def _state(path, identity):
     return "unknown"
 
 
-def restore_recovery(root):
+def restore_recovery(root, active=()):
     """재시작 후 티켓이 남은 최근 회차를 복원한다. 중단된 인계는 자동 재실행하지 않는다."""
     store = Path(root) / ".integrity"
     if store.is_symlink():
         return
     rows = []
     for ticket in store.glob("*.*"):
+        if ticket.stem in active:
+            continue
         if ticket.suffix not in (".recover", ".handoff", ".retry") or ticket.is_symlink():
             continue
         if ticket.suffix == ".retry" and any(
@@ -200,14 +212,15 @@ def restore_recovery(root):
                     ended_at=ended,
                     end_reason=data.get("end_reason"),
                     _ticket=ticket,
+                    _rid=ticket.stem,
                 )
             )
         except integrity.ERRORS:
             continue
     with _refresh:
-        seen = {row.get("_ticket") for row, _ in _history}
+        seen = {row.get("_rid") for row, _ in _history}
         for row in sorted(rows, key=lambda r: r["ended_at"]):
-            if row["_ticket"] not in seen:
+            if row["_rid"] not in seen:
                 _history.appendleft((row, []))
 
 
@@ -237,6 +250,7 @@ def _snapshot():
                 if s in states
             )
         public = row.copy()
+        public.pop("_rid", None)
         ticket = public.pop("_ticket", None)
         if ticket:
             public["recovery_result"] = recovery_job.result(ticket)
