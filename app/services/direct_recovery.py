@@ -217,7 +217,13 @@ class DirectRecovery:
                     and manager.session_platform == "chzzk"
                     and self.key
                     and self.reconnects == len(parts) - 1
-                    and not any(g.get("parts") or g.get("duplicates") for g in self.gaps)
+                    and not any(
+                        g.get("parts")
+                        or g.get("duplicates")
+                        or g.get("reason") == "overlap"
+                        or g.get("missing_seconds") is not None
+                        for g in self.gaps
+                    )
                 ):
                     await self._queue_reset(manager, parts)
                     return

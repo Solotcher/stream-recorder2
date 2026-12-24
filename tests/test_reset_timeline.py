@@ -65,6 +65,43 @@ def test_ambiguous_overlap_is_held(clips):
         rt.plan_join((part, part))
 
 
+@pytest.mark.parametrize("case", ["space", "collision", "interrupted", "reordered"])
+def test_hold_preserves_originals(tmp_path, monkeypatch, case):
+    import json
+    from types import SimpleNamespace
+
+    from scripts import media_integrity as mi
+    from scripts import recovery_job as jobs
+
+    parts = [tmp_path / "p1.ts", tmp_path / "p2.ts"]
+    for p in parts:
+        assert mi.protect(tmp_path, p, "recording")
+        p.write_bytes(b"source")
+    ticket = jobs.enqueue_recovery(tmp_path, "a" * 32, parts, "user_stop", 123)
+    target = tmp_path / f"p1-recovered-{ticket.stem}.mp4"
+    if case == "collision":
+        target.write_bytes(b"existing")
+    elif case == "space":
+        monkeypatch.setattr(jobs.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+    elif case == "interrupted":
+        ticket.with_suffix(".started").touch()
+    else:
+        data = json.loads(ticket.read_text())
+        data["parts"].reverse()
+        ticket.write_text(json.dumps(data))
+
+    def forbidden(*args):
+        pytest.fail("원본 검증 이전에 병합 실행")
+
+    monkeypatch.setattr(rt, "inspect_part", forbidden)
+    assert jobs.run_recovery(tmp_path, ticket) == "needs_review"
+    assert all(p.read_bytes() == b"source" and not mi.can_release(tmp_path, p) for p in parts)
+    if case == "collision":
+        assert target.read_bytes() == b"existing"
+    else:
+        assert not target.exists()
+
+
 def test_recovery_publish_once(clips, tmp_path):
     import json
 

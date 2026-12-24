@@ -30,13 +30,21 @@ def enqueue_recovery(root, rid, parts, reason, ended):
         raise ValueError("회차 정보 오류")
     ticket = Path(root) / ".integrity" / (rid + ".recover")
     entries = []
-    for path in parts:
+    for index, path in enumerate(parts):
         with mi.claim(root, path) as held:
             if not held or mi._read(root, path).get("phase") != "recording":
                 raise ValueError("복구 소유권 불명")
             identity = mi._identity(path)
             rel = mi._record(root, path)[1]
-            mi._write(root, path, phase="partial", recording_id=rid, identity=identity)
+            mi._write(
+                root,
+                path,
+                phase="partial",
+                recording_id=rid,
+                identity=identity,
+                part_index=index,
+                part_count=len(parts),
+            )
             entries.append(dict(source=rel, identity=identity))
     _publish(ticket, dict(recording_id=rid, parts=entries, end_reason=reason, ended_at=ended))
     return ticket
@@ -61,13 +69,15 @@ def pending(root):
 
 def _inputs(root, data, stack):
     paths = []
-    for entry in data["parts"]:
+    for index, entry in enumerate(data["parts"]):
         path = root / entry["source"]
         if mi._record(root, path)[1] != entry["source"] or not stack.enter_context(
             mi.claim(root, path)
         ):
             raise ValueError("원본 경로 또는 잠금 오류")
         record = mi._read(root, path)
+        if record.get("part_index") != index or record.get("part_count") != len(data["parts"]):
+            raise ValueError("원본 순서 또는 개수 변경")
         if record.get("phase") != "partial" or record.get("recording_id") != data["recording_id"]:
             raise ValueError("보호 상태 변경")
         if (
