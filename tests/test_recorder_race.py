@@ -7,6 +7,34 @@ import pytest
 from app.services.recorder import RecorderManager
 
 
+@pytest.mark.asyncio
+async def test_stop_is_bound_to_run(monkeypatch):
+    from fastapi import HTTPException
+
+    from app.api.recordings import stop_recording_manual
+
+    rec = RecorderManager("demo")
+    monkeypatch.setattr(RecorderManager, "_instances", {"demo": rec})
+    assert rec.try_mark_recording()
+    old = rec.recording_id
+    rec.release_recording_flag()
+    assert rec.try_mark_recording()
+    for stale in (old, None):
+        with pytest.raises(HTTPException) as err:
+            await stop_recording_manual("demo", stale)
+        assert err.value.status_code == 409
+    assert not rec._stop_requested
+    rec.process = object()
+    with (
+        patch.object(rec, "_kill_process_tree", AsyncMock()) as kill,
+        patch.object(rec, "_async_safe_kill", AsyncMock()),
+    ):
+        for _ in range(2):
+            await stop_recording_manual("demo", rec.recording_id)
+        assert kill.await_count == 1
+        assert rec.capture_state == "stopping"
+
+
 def test_try_mark_first_call_wins():
     rec = RecorderManager("ch_race")
     assert rec.try_mark_recording() is True

@@ -113,7 +113,10 @@ def test_same_id_other_platform_keeps_legacy_row(monkeypatch):
                 == "already_recording"
             )
         assert client.post(f"/api/channel/{key}/start").json()["code"] == "already_recording"
-    assert client.post(f"/api/channel/{key}/stop").status_code == 200
+    assert (
+        client.post(f"/api/channel/{key}/stop?recording_id={second.recording_id}").status_code
+        == 200
+    )
     assert second._stop_requested and not first._stop_requested
     assert client.delete(f"/api/channels/{key}").status_code == 200
     assert get_channel("same_user")["platform"] == "twitch"

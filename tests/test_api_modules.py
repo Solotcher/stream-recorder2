@@ -286,8 +286,9 @@ class TestRecordingsApi:
         rec.is_recording = True
         rec.stop_record = AsyncMock()
         mock_get_rec.return_value = rec
-
-        resp = client.post("/api/channel/my_channel/stop")
+        rec.recording_id = "current"
+        assert client.post("/api/channel/my_channel/stop").status_code == 409
+        resp = client.post("/api/channel/my_channel/stop?recording_id=current")
         assert resp.status_code == 200
         rec.stop_record.assert_called_once_with("사용자 강제 종료")
 

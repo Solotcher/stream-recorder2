@@ -6,6 +6,7 @@ import shlex
 import signal
 from collections.abc import Callable
 from typing import Any
+from uuid import uuid4
 
 import psutil
 
@@ -144,6 +145,7 @@ class RecorderManager:
 
     def __init__(self, channel_id: str) -> None:
         self.channel_id = channel_id
+        self.recording_id = uuid4().hex
         self.restore_pending = self._restored = False
         self.process: Any = None
         self.recovery = None
@@ -179,11 +181,20 @@ class RecorderManager:
         self.session_category = ""
         self.output_path = ""
 
+    @property
+    def capture_state(self) -> str:
+        if self._stop_requested:
+            return "stopping"
+        if self.process is not None:
+            return "recording"
+        return "reconnecting" if self.recovery and self.output_path else "preparing"
+
     def try_mark_recording(self) -> bool:
         """녹화 플래그를 await 없이 동기 선점한다(30초 폴러 재진입 레이스 방지)."""
         if self.is_recording:
             return False
         self.is_recording = True
+        self.recording_id = uuid4().hex
         self.session_owner = object()
         # 새 세션 시작 — 이전 세션의 정지 의도 플래그를 해제한다.
         self._stop_requested = False

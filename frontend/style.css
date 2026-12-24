@@ -906,3 +906,4 @@ td, th { padding: 12px; }
     .header-actions { flex-wrap: wrap; }
     .quick-action-bar > * { min-width: 0; }
 }
+.btn.stop-capture { white-space: nowrap; color: var(--danger); padding: 3px 8px; }

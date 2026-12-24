@@ -101,7 +101,7 @@ function bindEvents() {
         if (startBtn) return startChannel(startBtn.dataset.id);
 
         const stopBtn = e.target.closest('[data-action="stop-channel"]');
-        if (stopBtn) return stopChannel(stopBtn.dataset.id);
+        if (stopBtn) return stopChannel(stopBtn.dataset.id, stopBtn.dataset.run);
 
         const deleteBtn = e.target.closest('[data-action="delete-channel"]');
         if (deleteBtn) return deleteChannel(deleteBtn.dataset.id);

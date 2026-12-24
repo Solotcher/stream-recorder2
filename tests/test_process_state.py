@@ -57,7 +57,7 @@ async def test_pending_stop_waits_for_permission(monkeypatch):
     monkeypatch.setattr(RecorderManager, "_instances", {})
     recorder = RecorderManager.get_instance("test")
     recorder.restore_pending = recorder.is_recording = True
-    result = await recordings.stop_recording_manual("test")
+    result = await recordings.stop_recording_manual("test", recorder.recording_id)
     assert result["status"] == "unsupported"
     assert recorder.is_recording
 

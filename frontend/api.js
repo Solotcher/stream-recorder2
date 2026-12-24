@@ -113,6 +113,13 @@ export function parseChannelUrl(inputStr, fallbackPlatform = 'auto') {
     return fail('지원하지 않는 주소입니다. 방송 채널 링크를 확인해 주세요.');
 }
 
+function stopButton(ch) {
+    const stopping = ch.capture_state === 'stopping';
+    return `<button class="btn stop-capture" data-action="stop-channel" data-id="${escapeHtml(ch.id)}"
+        data-run="${escapeHtml(ch.recording_id || '')}" ${stopping ? 'disabled' : ''}>
+        ${stopping ? '종료 중' : '<svg class="icon" aria-hidden="true"><use href="#i-x"/></svg> 중지'}</button>`;
+}
+
 function patchRows(body, rows) {
     const old = new Map(Array.from(body.children, row => [row.dataset.key, row]));
     rows.forEach((next, i) => {
@@ -171,7 +178,7 @@ async function loadChannels() {
 
             if (ch.is_recording) {
                 actionButtons = `
-                    <button class="btn" style="color:var(--text-secondary); border-color:var(--glass-border); margin-right:4px;" data-action="stop-channel" data-id="${escapeHtml(ch.id)}"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg> 중지</button>
+                    ${stopButton(ch)}
                     <button class="btn" data-action="edit-schedule" data-id="${escapeHtml(ch.id)}" data-active="${ch.is_active !== false}" data-scheduled="${ch.scheduled_check}" data-interval="${ch.check_interval_minutes || 10}" data-duration="${ch.duration_seconds || 0}" title="자동 녹화 설정">${ch.is_active === false ? '자동 녹화 꺼짐' : ch.scheduled_check ? '주기 검사' : '자동 감지'} · 변경</button>
                     <button class="btn" style="color:var(--danger); border-color:rgba(218,54,51,0.5);" data-action="delete-channel" data-id="${escapeHtml(ch.id)}">삭제</button>
                 `;
@@ -341,11 +348,11 @@ async function loadJobs() {
                 <td>${escapeHtml(ch.title) || '<span style="color:var(--text-secondary)">제목 없음</span>'}</td>
                 <td>${escapeHtml(ch.category) || '<span style="color:var(--text-secondary)">-</span>'}</td>
                 <td>
-                    <span class="tally-dot" aria-hidden="true"></span> 녹화 중
+                    <span class="tally-dot" aria-hidden="true"></span> ${ch.capture_state === 'stopping' ? '종료 중' : ch.capture_state === 'reconnecting' ? '재연결 중' : ch.capture_state === 'preparing' ? '준비 중' : '녹화 중'}
                     <time data-started="${escapeHtml(ch.started_at)}">${elapsedTime(ch.started_at)}</time>
                     <span class="file-size">${storageText(ch.size_bytes)}</span>
                 </td><td>
-                    <button class="btn" style="color:var(--danger); border-color:rgba(218,54,51,0.5); margin-left:8px; padding:3px 8px; font-size:0.8em;" data-action="stop-channel" data-id="${escapeHtml(ch.id)}"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg> 중지</button>
+                    ${stopButton(ch)}
                 </td>
             `;
             const rate = Number.isFinite(ch.bytes_per_second) ? `${storageText(ch.bytes_per_second)}/s` : '—';
@@ -366,7 +373,7 @@ const pendingCommands = new Map();
 function syncPendingButtons() {
     for (const btn of document.querySelectorAll('#btn_manual_record,[data-action="start-channel"],[data-action="stop-channel"]')) {
         const label = pendingCommands.get(btn.dataset.id ?? null);
-        if (label && !btn.dataset.original) {
+        if (label && !btn.disabled && !btn.dataset.original) {
             btn.dataset.original = btn.innerHTML;
             btn.disabled = true;
             btn.textContent = label;
@@ -392,7 +399,7 @@ async function command(id, label, run) {
 
 export function submitManualRecord() { return command(null, '요청 중…', manualRecord); }
 export function startChannel(id) { return command(id, '녹화 준비 중…', requestStart); }
-export function stopChannel(id) { return command(id, '정지 요청 중…', requestStop); }
+export function stopChannel(id, run) { return command(id, '종료 중', () => requestStop(id, run)); }
 
 function checkCommandResult() {
     showToast('응답을 확인하지 못해 녹화 상태를 다시 조회합니다.', 'info');
@@ -635,9 +642,10 @@ async function requestStart(channel_id) {
     }
 }
 
-async function requestStop(channel_id) {
+async function requestStop(channel_id, run) {
+    if (!run) return checkCommandResult();
     try {
-        const res = await apiFetch(`${CONFIG.API_BASE}/channel/${channel_id}/stop`, {
+        const res = await apiFetch(`${CONFIG.API_BASE}/channel/${channel_id}/stop?recording_id=${encodeURIComponent(run)}`, {
             method: 'POST', signal: AbortSignal.timeout(30000)
         });
         if (res.ok) {
@@ -651,9 +659,9 @@ async function requestStop(channel_id) {
             } else {
                 showToast(data.detail || '정지 실패', 'error');
             }
-            fetchChannels();
-            fetchActiveJobs();
+            await Promise.allSettled([fetchChannels(), fetchActiveJobs()]);
         } else {
+            if (res.status === 409) return checkCommandResult();
             showToast('정지 실패', 'error');
         }
     } catch (e) {

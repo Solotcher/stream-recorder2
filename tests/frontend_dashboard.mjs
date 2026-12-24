@@ -44,6 +44,14 @@ for (const url of ['/api/channels','/api/records/active','/api/vod/downloads']) 
     assert.equal(calls.filter(path => path === url).length, 1, url);
 }
 const api = await import('../frontend/api.js');
+let stopUrl;
+globalThis.fetch = async url => {
+    if (url.includes('/stop')) stopUrl=url;
+    return response({status:'stop_requested',data:[],recent:[]});
+};
+await api.stopChannel('demo','run1');
+assert.equal(stopUrl,'/api/channel/demo/stop?recording_id=run1');
+await tick();
 let starts = 0;
 const start = Promise.withResolvers();
 globalThis.fetch = async url => {
