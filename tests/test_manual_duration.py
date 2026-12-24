@@ -54,7 +54,7 @@ async def test_watchdog_stops_after_duration(monkeypatch):
     monkeypatch.setattr("app.services.scheduler.asyncio.sleep", fake_sleep)
     with patch.object(RecorderManager, "stop_record", new=AsyncMock()) as mock_stop:
         await sch._duration_watchdog(rec, "ch_wd", 7200)
-    mock_stop.assert_awaited_once()
+    mock_stop.assert_awaited_once_with("ch_wd", reason="deadline")
     assert slept == [7200]
 
 

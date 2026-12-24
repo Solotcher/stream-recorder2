@@ -1,5 +1,7 @@
 """녹화 제어와 독립적인 세션별 저장 속도와 최근 검사 결과."""
 
+import json
+import math
 import re
 import time
 from collections import deque
@@ -90,7 +92,7 @@ def metrics(recovery):
         result[key] = (
             sum(values) if len(values) == result["reconnects"] and None not in values else None
         )
-    if reason in ("end_unknown", "reconnect_failed"):
+    if not gaps or reason in ("end_unknown", "reconnect_failed"):
         result["remaining_seconds"] = result["missing_seconds"] = None
     return result
 
@@ -165,6 +167,40 @@ def _state(path, identity):
     except integrity.ERRORS:
         return "unknown"
     return "unknown"
+
+
+def restore_recovery(root):
+    """재시작 후 티켓이 남은 최근 회차를 복원한다. 중단된 인계는 자동 재실행하지 않는다."""
+    store = Path(root) / ".integrity"
+    if store.is_symlink():
+        return
+    rows = []
+    for ticket in store.glob("*.*"):
+        if ticket.suffix not in (".recover", ".handoff") or ticket.is_symlink():
+            continue
+        if ticket.suffix == ".handoff" and ticket.with_suffix(".recover").exists():
+            continue
+        try:
+            data = json.loads(ticket.read_text(encoding="ascii"))
+            ended = float(data["ended_at"])
+            if data["recording_id"] != ticket.stem or not math.isfinite(ended):
+                continue
+            rows.append(
+                dict(
+                    name="복구 작업",
+                    state="partial",
+                    ended_at=ended,
+                    end_reason=data.get("end_reason"),
+                    _ticket=ticket,
+                )
+            )
+        except integrity.ERRORS:
+            continue
+    with _refresh:
+        seen = {row.get("_ticket") for row, _ in _history}
+        for row in sorted(rows, key=lambda r: r["ended_at"]):
+            if row["_ticket"] not in seen:
+                _history.appendleft((row, []))
 
 
 def recent():

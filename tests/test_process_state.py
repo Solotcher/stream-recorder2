@@ -35,7 +35,11 @@ def test_reattach_isolates_denied_and_rejects_reused_pid(monkeypatch):
     for pid, proc in procs.items():
         proc.create_time.return_value = 10.0
         proc.cmdline.return_value = ["yt-dlp", "-o", "demo.mp4", "test"]
-        state.register_process(str(pid), pid, {"output_path": "demo.mp4"})
+        state.register_process(
+            str(pid),
+            pid,
+            {"output_path": "demo.mp4", "recording_id": "run", "broadcast_id": "live"},
+        )
     procs[1].cmdline.side_effect = psutil.AccessDenied(1)
     procs[3].create_time.return_value = 11.0
     procs[4].cmdline.return_value = ["ffmpeg", "-i", "x", "other.mp4"]
@@ -48,6 +52,8 @@ def test_reattach_isolates_denied_and_rejects_reused_pid(monkeypatch):
     assert not held.try_mark_recording()
     assert RecorderManager.get_instance("2").process is procs[2]
     assert RecorderManager.get_instance("6").process is procs[6]
+    restored = RecorderManager.get_instance("2")
+    assert restored.recording_id == "run" and restored.session_broadcast_id == "live"
 
 
 async def test_pending_stop_waits_for_permission(monkeypatch):

@@ -277,6 +277,8 @@ class TestRecorderStartStop:
         args = mock_reg.call_args[0]
         assert args[0] == "ch_test"
         assert args[1] == 12345
+        assert args[2]["recording_id"] == r.recording_id
+        assert args[2]["broadcast_id"] == r.session_broadcast_id
 
     @pytest.mark.asyncio
     async def test_handle_completion_with_stderr(self):
@@ -369,6 +371,10 @@ class TestRecorderStartStop:
         mock_child = MagicMock()
         mock_parent.children.return_value = [mock_child]
         mock_parent.pid = 111
+        mock_parent.create_time.return_value = 10
+        mock_parent.cmdline.return_value = ["ffmpeg", "test.ts"]
+        r.output_path = "test.ts"
+        r.process_created = 10
         r.process = mock_parent
 
         with (
@@ -386,6 +392,25 @@ class TestRecorderStartStop:
         mock_child.kill.assert_not_called()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("created,output", [(20, "test.ts"), (10, "wrong.ts")])
+    async def test_reused_pid_never_signalled(self, created, output):
+        r = RecorderManager("reuse")
+        r.try_mark_recording()
+        r.output_path = "test.ts"
+        r.process_created = 10
+        r.process = MagicMock(pid=111)
+        other = MagicMock()
+        other.create_time.return_value = created
+        other.cmdline.return_value = ["ffmpeg", output]
+        with (
+            patch("app.services.recorder.psutil.Process", return_value=other),
+            patch("app.services.recorder.psutil.wait_procs", return_value=([], [])),
+        ):
+            await r.stop_record("reuse")
+        other.send_signal.assert_not_called()
+        r.process.kill.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_kill_process_tree_nosuchprocess(self):
         r = RecorderManager.get_instance("ch_test")
         r.process = MagicMock()
@@ -400,7 +425,8 @@ class TestRecorderStartStop:
         mock_proc = MagicMock()
         r.process = mock_proc
         await r._async_safe_kill("test_ch")
-        mock_proc.kill.assert_called_once()
+        mock_proc.kill.assert_not_called()
+        mock_proc.wait.assert_called_once()
 
     def test_handle_record_error(self):
         r = RecorderManager.get_instance("ch_test")
@@ -497,7 +523,8 @@ def test_retry_uses_remaining_deadline_not_original_duration():
 
 
 @pytest.mark.asyncio
-async def test_unconfirmed_end_is_not_corruption(tmp_path, monkeypatch):
+@pytest.mark.parametrize("error", [b"", b"HTTP 403"])
+async def test_unconfirmed_end_is_not_corruption(tmp_path, monkeypatch, error):
     from app.services import direct_recovery as dr
     from app.services import recording_dashboard as dash
     from app.services.recorder import RecorderManager
@@ -512,7 +539,7 @@ async def test_unconfirmed_end_is_not_corruption(tmp_path, monkeypatch):
     manager.output_path = str(path)
     refresh = AsyncMock(side_effect=[{}, TimeoutError(), {}])
     recovery = manager.recovery = dr.DirectRecovery("same", refresh, None)
-    await recovery.finish(manager, [str(path)], "demo", 0, b"")
+    await recovery.finish(manager, [str(path)], "demo", 0, error)
     assert refresh.await_count == 3
     assert recovery.status == "partial"
     assert recovery.end_reason == "end_unknown"
@@ -521,7 +548,8 @@ async def test_unconfirmed_end_is_not_corruption(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_slow_merge_does_not_hold_capture(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reconnects,replace", [(1, False), (2, False), (1, True)])
+async def test_slow_merge_does_not_hold_capture(tmp_path, monkeypatch, reconnects, replace):
     import asyncio
     import threading
 
@@ -534,6 +562,7 @@ async def test_slow_merge_does_not_hold_capture(tmp_path, monkeypatch):
     monkeypatch.setattr("app.services.recorder.unregister_process", lambda *_: None)
     monkeypatch.setattr("app.services.recorder.broadcast_event", AsyncMock())
     manager = RecorderManager("slow")
+    monkeypatch.setattr(dr.settings, "REMUXER_ENABLED", True)
     assert manager.try_mark_recording()
     old = manager.recording_id
     manager.session_platform = "chzzk"
@@ -546,6 +575,7 @@ async def test_slow_merge_does_not_hold_capture(tmp_path, monkeypatch):
     seen, resume = threading.Event(), threading.Event()
 
     async def attempts(owner, cmd, name, parts, error):
+        rec.reconnects = reconnects
         parts.append(str(paths[1]))
         return "stopped"
 
@@ -559,8 +589,11 @@ async def test_slow_merge_does_not_hold_capture(tmp_path, monkeypatch):
     task = asyncio.create_task(rec.finish(manager, [], "demo", 0, b""))
     try:
         assert await asyncio.to_thread(seen.wait, 2)
+        assert (tmp_path / ".integrity" / f"{old}.handoff").is_file()
         assert not manager.is_recording
         assert any(j["recording_id"] == old for j in dash.processing_jobs())
+        if replace:
+            paths[0].write_bytes(b"replacement")
         assert manager.try_mark_recording()
         manager.output_path = "new"
     finally:
@@ -568,3 +601,32 @@ async def test_slow_merge_does_not_hold_capture(tmp_path, monkeypatch):
         await task
     assert manager.is_recording and manager.output_path == "new"
     assert not dash.processing_jobs()
+    ticket = tmp_path / ".integrity" / f"{old}.recover"
+    assert ticket.exists() == (reconnects == 1 and not replace)
+    if reconnects == 1 and not replace:
+        assert rec.ticket == ticket
+    assert all(mi._read(tmp_path, p)["phase"] == "partial" for p in paths)
+
+
+@pytest.mark.asyncio
+async def test_empty_retry_before_confirmed_end(tmp_path, monkeypatch):
+    from app.services import direct_recovery as dr
+    from app.services.recorder import RecorderManager
+
+    monkeypatch.setattr(dr.settings, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(dr.StorageManager, "check_disk_before_recording", lambda **kw: True)
+    monkeypatch.setattr(dr, "send_error_alert", AsyncMock())
+    manager = RecorderManager("empty")
+    manager.try_mark_recording()
+    src = tmp_path / "one.ts"
+    src.write_bytes(b"first")
+    manager.output_path = str(src)
+    manager._execute_subprocess = AsyncMock(return_value=(1, b""))
+    manager._handle_completion = AsyncMock()
+    rec = manager.recovery = dr.DirectRecovery("one", None, None)
+    rec._check = AsyncMock(
+        side_effect=[{"status": "OPEN", "broadcast_id": "one"}, {"confirmed_end": True}]
+    )
+    await rec.finish(manager, [str(src)], "demo", 0, b"")
+    assert rec.status == "partial"
+    manager._handle_completion.assert_not_awaited()

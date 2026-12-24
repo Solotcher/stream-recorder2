@@ -50,6 +50,33 @@ def history(tmp_path, monkeypatch):
     return SimpleNamespace(output_path=tmp_path / "test.ts", recovery=None)
 
 
+def test_restore_interrupted_and_waiting(history, tmp_path, monkeypatch):
+    import json
+
+    from scripts import recovery_job as jobs
+
+    store = tmp_path / ".integrity"
+    store.mkdir(exist_ok=True)
+    tickets = []
+    for i, ext in enumerate(("handoff", "recover", "recover")):
+        ticket = store / (str(i) * 32 + "." + ext)
+        ticket.write_text(
+            json.dumps(dict(recording_id=ticket.stem, ended_at=i + 1, parts=[{}, {}]))
+        )
+        tickets.append(ticket)
+    tickets[-1].with_suffix(".started").touch()
+    dash.restore_recovery(tmp_path)
+    assert [row["recovery_result"] for row in dash.recent()] == [
+        "needs_review",
+        "waiting",
+        "needs_review",
+    ]
+    runs = []
+    monkeypatch.setattr(jobs, "run_recovery", lambda root, ticket: runs.append(ticket))
+    jobs.resume_pending(tmp_path)
+    assert runs == [tickets[1]]
+
+
 def test_recent(history):
     for n in range(11):
         history.recovery = SimpleNamespace(status="partial", reconnects=1, gaps=[])
@@ -86,6 +113,11 @@ def test_basic_history_is_not_full_approval(history, tmp_path, monkeypatch):
     assert dash.integrity.basic_generated(tmp_path, path, expected, target)
     assert dash.recent()[0]["state"] == "basic_ok"
     assert not dash.integrity.can_release(tmp_path, path)
+
+
+def test_no_reconnect_is_not_gap_evidence():
+    result = dash.metrics(SimpleNamespace(reconnects=0, gaps=[], end_reason="confirmed_end"))
+    assert result["missing_seconds"] is None and result["remaining_seconds"] is None
 
 
 def test_missing_gap_not_zero():

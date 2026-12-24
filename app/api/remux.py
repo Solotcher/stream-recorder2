@@ -140,7 +140,7 @@ async def dismiss_failures(items: list[FailureSelection]):
     return dict(dismissed=dismissed, skipped=len(items) - dismissed - errors, errors=errors)
 
 
-async def _scan_remuxer_failures() -> list[dict] | None:
+async def _scan_remuxer_failures() -> tuple[list[dict], bool]:
     """remuxer:failures 해시를 역직렬화한다 (field=경로 → {retries, ...})."""
     try:
         client = _get_redis()
@@ -151,8 +151,16 @@ async def _scan_remuxer_failures() -> list[dict] | None:
             if not isinstance(pending, dict):
                 pending = {}
             failures = []
+            complete = True
             for field, value in raw.items():
-                record = json.loads(value)
+                try:
+                    record = json.loads(value)
+                except (ValueError, TypeError):
+                    complete = False
+                    continue
+                if not isinstance(record, dict):
+                    complete = False
+                    continue
                 if record.get("dismissed"):
                     continue
                 due = pending.get(field)
@@ -163,12 +171,12 @@ async def _scan_remuxer_failures() -> list[dict] | None:
                     next_retry=due if isinstance(due, (int, float)) and due > time.time() else None,
                 )
                 failures.append(record)
-            return failures
+            return failures, complete
         finally:
             await client.aclose()
     except Exception as exc:
         logger.warning(f"[리먹스현황] 리먹서 실패 조회 실패 (빈 목록 반환): {exc}")
-        return None
+        return [], False
 
 
 def _resolve_inside_output_dir(path: str) -> str | None:
@@ -194,7 +202,7 @@ async def get_remux_status() -> dict[str, Any]:
     jobs = (app_jobs or []) + (remuxer or []) + processing_jobs()
     # remuxer 항목은 updated_at=None → 0 취급 — 최신 앱 잡 뒤에 정렬
     jobs.sort(key=lambda job: job.get("updated_at") or 0, reverse=True)
-    failures = await _scan_remuxer_failures()
+    failures, failures_complete = await _scan_remuxer_failures()
     return {
         "status": "success",
         "server_time": time.time(),
@@ -203,7 +211,7 @@ async def get_remux_status() -> dict[str, Any]:
         "sources_ok": {
             "app_jobs": app_jobs is not None,
             "remuxer": remuxer is not None,
-            "failures": failures is not None,
+            "failures": failures_complete,
         },
     }
 

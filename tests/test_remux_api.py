@@ -33,6 +33,16 @@ class TestRemuxStatusApi:
 
         return TestClient(app)
 
+    def test_bad_record_keeps_other_failures_visible(self, client):
+        redis = AsyncMock()
+        redis.scan.return_value = (0, [])
+        redis.get.return_value = None
+        redis.hgetall.return_value = {"bad.ts": "{", "old.ts": "null", "valid.ts": '{"retries":3}'}
+        with patch("app.api.remux._get_redis", return_value=redis):
+            data = client.get("/api/remux/status").json()
+        assert [f["path"] for f in data["remuxer_failures"]] == ["valid.ts"]
+        assert data["sources_ok"]["failures"] is False
+
     def test_dismiss_keeps_retry_budget(self, client):
         from app.api import remux
 

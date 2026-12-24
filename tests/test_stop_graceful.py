@@ -21,7 +21,16 @@ def _make_recording_recorder(channel_id: str = "bj_stop") -> RecorderManager:
     rec.is_recording = True
     rec.process = MagicMock()
     rec.process.pid = 12345
+    rec.output_path = "capture.mp4"
+    rec.process_created = 10
     return rec
+
+
+def _matching_parent(rec):
+    parent = MagicMock(pid=rec.process.pid)
+    parent.create_time.return_value = rec.process_created
+    parent.cmdline.return_value = ["ffmpeg", rec.output_path]
+    return parent
 
 
 @pytest.mark.asyncio
@@ -29,7 +38,7 @@ async def test_stop_record_sends_sigterm_first_and_spares_kill():
     """1단계: SIGTERM 우선 — 대기 내 종료하면 SIGKILL은 발동하지 않는다."""
     rec = _make_recording_recorder()
 
-    fake_parent = MagicMock()
+    fake_parent = _matching_parent(rec)
     fake_parent.children.return_value = []
     fake_child = MagicMock()
     fake_parent.children.return_value = [fake_child]
@@ -55,7 +64,7 @@ async def test_stop_record_falls_back_to_sigkill_on_timeout():
     """2단계: SIGTERM 후에도 살아있으면 SIGKILL로 마무리 — 세션은 반드시 종료."""
     rec = _make_recording_recorder("bj_stop2")
 
-    fake_parent = MagicMock()
+    fake_parent = _matching_parent(rec)
     fake_child = MagicMock()
     fake_parent.children.return_value = [fake_child]
 

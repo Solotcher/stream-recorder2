@@ -990,8 +990,8 @@ let visibleFailures = [];
 export async function dismissFailures(failureId) {
     const items = visibleFailures.filter(item => !failureId || item.failure_id === failureId);
     if (!items.length || !confirm(`실패 기록 ${items.length}건을 정리할까요?\n파일과 재시도 예약은 그대로 유지됩니다.`)) return;
+    let dismissed = 0, skipped = 0, errors = 0;
     try {
-        let dismissed = 0, skipped = 0, errors = 0;
         for (let i = 0; i < items.length; i += 500) {
             const res = await apiFetch(`${CONFIG.API_BASE}/remux/failures/dismiss`, {
                 method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(items.slice(i,i+500))
@@ -1004,7 +1004,8 @@ export async function dismissFailures(failureId) {
         }
         showToast(`정리 ${dismissed}건 · 건너뜀 ${skipped}건 · 오류 ${errors}건`, errors ? 'error' : 'success');
     } catch (e) {
-        showToast(`기록 정리 실패: ${e.message}`, 'error');
+        const unknown = items.length - dismissed - skipped - errors;
+        showToast(`정리 ${dismissed}건 · 건너뜀 ${skipped}건 · 오류 ${errors}건 · 미확인 ${unknown}건: ${e.message}`, 'error');
     } finally {
         await fetchRemuxJobs();
     }

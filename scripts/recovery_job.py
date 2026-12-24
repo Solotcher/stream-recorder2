@@ -25,7 +25,17 @@ def _publish(path, data):
         Path(tmp.name).unlink(missing_ok=True)
 
 
-def enqueue_recovery(root, rid, parts, reason, ended):
+def save_handoff(root, rid, parts, reason, ended, identities):
+    """수집을 해제하기 전에 중단 시 확인할 원본 목록을 확정한다."""
+    if not re.fullmatch("[0-9a-f]{32}", rid):
+        raise ValueError("잘못된 회차")
+    entries = [dict(source=mi._record(root, p)[1], identity=identities[p]) for p in parts]
+    ticket = Path(root) / ".integrity" / (rid + ".handoff")
+    _publish(ticket, dict(recording_id=rid, parts=entries, end_reason=reason, ended_at=ended))
+    return ticket
+
+
+def enqueue_recovery(root, rid, parts, reason, ended, expected=None):
     if not re.fullmatch("[0-9a-f]{32}", rid) or len(parts) < 2:
         raise ValueError("회차 정보 오류")
     ticket = Path(root) / ".integrity" / (rid + ".recover")
@@ -35,6 +45,8 @@ def enqueue_recovery(root, rid, parts, reason, ended):
             if not held or mi._read(root, path).get("phase") != "recording":
                 raise ValueError("복구 소유권 불명")
             identity = mi._identity(path)
+            if expected is not None and identity != expected[path]:
+                raise ValueError("수집 이후 원본 변경")
             rel = mi._record(root, path)[1]
             mi._write(
                 root,
@@ -51,6 +63,8 @@ def enqueue_recovery(root, rid, parts, reason, ended):
 
 
 def result(ticket):
+    if ticket.suffix == ".handoff":
+        return "needs_review"
     if ticket.with_suffix(".joined").is_file():
         return "joined_partial"
     if ticket.with_suffix(".started").exists():
@@ -65,6 +79,12 @@ def pending(root):
     for ticket in store.glob("*.recover"):
         if not ticket.is_symlink() and result(ticket) == "waiting":
             yield ticket
+
+
+def resume_pending(root):
+    """독립 실행 시 미착수 티켓만 순서대로 재개한다."""
+    for ticket in sorted(pending(root), key=lambda p: p.stat().st_mtime_ns):
+        run_recovery(root, ticket)
 
 
 def _inputs(root, data, stack):
@@ -104,7 +124,7 @@ def _report(data, plan):
                 missing_seconds=None,
                 remaining_seconds=None,
                 recovered_seconds=0,
-                evidence="clock_reset" if i else None,
+                evidence="start_jump" if i else None,
             )
         )
         at += part.duration

@@ -61,6 +61,8 @@ class DirectRecovery:
         self.gaps = []
         self.reconnects = 0
         self.unresolved_stall = False
+        self.identities = {}
+        self.empty_retry = False
 
     def expired(self):
         return self.deadline is not None and time.monotonic() >= self.deadline
@@ -106,18 +108,24 @@ class DirectRecovery:
         for attempt, delay in enumerate(DELAYS, start=1):
             if self.stop.is_set() or self.expired():
                 return "stopped"
-            if not self.key or _PERMANENT.search(error) or parts[0] not in cmd:
+            query_only = getattr(manager, "session_platform", None) == "tiktok" and re.search(
+                rb"\b403\b", error
+            )
+            if not self.key or (_PERMANENT.search(error) and not query_only) or parts[0] not in cmd:
                 return "partial"
             meta = await self._check(delay)
             if self.stop.is_set() or self.expired() or not manager.is_recording:
                 return "stopped"
             if meta.get("confirmed_end") and broadcast_key(meta) in (None, self.key):
+                if query_only:
+                    self.end_reason = "confirmed_end"
+                    return "partial"
                 return "ended"
             if meta.get("status") != "OPEN":
                 self.end_reason = "end_unknown"
                 continue
             self.end_reason = "reconnect_failed"
-            if broadcast_key(meta) != self.key:
+            if query_only or broadcast_key(meta) != self.key:
                 return "partial"
             if not StorageManager.check_disk_before_recording(channel_name=name):
                 return "partial"
@@ -136,9 +144,11 @@ class DirectRecovery:
                 code, error = await manager._execute_subprocess(retry, name)
                 manager.process = None
                 if os.path.isfile(path) and os.path.getsize(path):
+                    self.identities[path] = integrity._identity(path)
                     parts.append(path)
                     self.unresolved_stall = error.startswith(YOUTUBE_STALL)
                 else:
+                    self.empty_retry = True
                     self._protect_partial(path)
                     if error.startswith(YOUTUBE_STALL):
                         self.unresolved_stall = True
@@ -170,24 +180,51 @@ class DirectRecovery:
         parts = [manager.output_path]
         try:
             manager.process = None
+            self.identities[parts[0]] = integrity._identity(parts[0])
             self.status = await self._attempts(manager, cmd, name, parts, error)
+            for path in parts:
+                if path not in self.identities:
+                    self.identities[path] = integrity._identity(path)
             if self.status == "stopped":
-                self.end_reason = "user_stop" if self.stop.is_set() else "deadline"
+                self.end_reason = getattr(manager, "stop_reason", None) or (
+                    "user_stop" if self.stop.is_set() else "deadline"
+                )
             elif self.status == "ended":
                 self.end_reason = "confirmed_end"
             elif not self.end_reason:
                 self.end_reason = "reconnect_failed"
-            if self.unresolved_stall:
+            if self.unresolved_stall or self.empty_retry or not self._unchanged():
                 self.status = "partial"
+                if self.empty_retry:
+                    self.end_reason = "reconnect_failed"
             manager.output_path = parts[0]
             if (
                 len(parts) > 1
                 and self.status != "partial"
                 and getattr(manager, "recovery", None) is self
             ):
-                manager = manager.detach_capture(parts, name)
+                ended = time.time()
+                self.ticket = await asyncio.to_thread(
+                    recovery_job.save_handoff,
+                    settings.OUTPUT_DIR,
+                    manager.recording_id,
+                    parts,
+                    self.end_reason,
+                    ended,
+                    self.identities,
+                )
+                manager = manager.detach_capture(parts, name, ended)
                 await manager.notify_detached(name)
             await self._finish(manager, name, code, error, parts)
+            if hasattr(manager, "capture_ended_at") and (
+                self.status != "partial" or self.ticket.suffix == ".recover"
+            ):
+                try:
+                    self.ticket.with_suffix(".handoff").unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("완료된 인계 표식 정리 실패")
+                if self.status != "partial":
+                    self.ticket = None
             hls_gap.finalize(self.gaps, self.status in ("ended", "stopped"))
         except (Exception, asyncio.CancelledError):
             self.status = "partial"
@@ -205,10 +242,26 @@ class DirectRecovery:
             total = "미상" if None in losses else f"{sum(losses):.2f}초"
             await send_error_alert(name, "부분 녹화", f"누락 시간 {total}, 원본 보존")
 
+    def _unchanged(self):
+        try:
+            return all(
+                not os.path.islink(p) and integrity._identity(p) == identity
+                for p, identity in self.identities.items()
+            )
+        except integrity.ERRORS:
+            return False
+
     async def _finish(self, manager, name, code, error, parts):
         if len(parts) > 1 and self.status != "partial":
             target = sibling(parts[0], "recovered")
-            if await asyncio.to_thread(merge_recovery_parts, parts, target):
+            joined = self._unchanged() and await asyncio.to_thread(
+                merge_recovery_parts, parts, target
+            )
+            if not self._unchanged():
+                self.status = "partial"
+                if joined:
+                    self._protect_partial(target)
+            elif joined:
                 manager.output_path = target
             else:
                 self.status = "partial"
@@ -262,6 +315,7 @@ class DirectRecovery:
             parts,
             self.end_reason,
             manager.capture_ended_at,
+            self.identities,
         )
         self.ticket = ticket
         if not settings.REMUXER_ENABLED:

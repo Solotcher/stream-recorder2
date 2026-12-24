@@ -5,6 +5,7 @@ import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from struct import Struct
 from tempfile import TemporaryDirectory, TemporaryFile
 
 from app.utils.recovery_parts import _probe
@@ -89,7 +90,7 @@ def _packets(path):
             )
 
 
-def inspect_part(path: Path, hashes=None) -> PartTiming:
+def inspect_part(path: Path, hashes=None, observe=None) -> PartTiming:
     meta = _probe(
         path,
         "-protocol_whitelist",
@@ -109,6 +110,13 @@ def inspect_part(path: Path, hashes=None) -> PartTiming:
     for packet in _packets(path):
         index = int(packet["stream_index"])
         tracks[index].add(packet)
+        if observe:
+            observe(
+                index,
+                float(packet["pts_time"]),
+                float(packet["dts_time"]),
+                float(packet["duration_time"]),
+            )
         hashes[index].update(bytes.fromhex(packet["data_hash"].split(":")[1]))
     video, audio = tracks
     if not all(t.count and t.codec[-1] for t in tracks):
@@ -125,20 +133,50 @@ def plan_join(parts):
     if len(parts) < 2:
         raise ValueError("파트 부족")
     for left, right in zip(parts[:-1], parts[1:], strict=True):
+        # 시작점이 같거나 증가하면 실제 구간 겹침과 구별할 수 없어 보류한다.
         for a, b in zip(left.tracks, right.tracks, strict=True):
             if a.codec != b.codec or b.start >= a.start or b.start > 3 or b.start < 0:
                 raise ValueError("시간축 초기화 근거 부족")
     return parts
 
 
-def verify_join(plan, output):
+def _verified_output(plan, output, files):
+    timing = Struct("ddd")
     hashes = [hashlib.sha256(), hashlib.sha256()]
+    elapsed = 0
+
+    def save(index, pts, dts, duration):
+        files[index].write(timing.pack(pts + shift, dts + shift, duration))
+
     for part in plan:
-        if inspect_part(part.path, hashes).tracks != part.tracks:
+        shift = elapsed - part.tracks[0].start
+        if inspect_part(part.path, hashes, save).tracks != part.tracks:
             raise ValueError("입력 변경")
-    result = inspect_part(output)
+        elapsed += part.duration
+    for stream in files:
+        stream.seek(0)
+    origin = None
+
+    def check(index, pts, dts, duration):
+        nonlocal origin
+        raw = files[index].read(timing.size)
+        if len(raw) != timing.size:
+            raise ValueError("추가 패킷")
+        p, d, length = timing.unpack(raw)
+        if origin is None:
+            origin = pts - p
+        if max(abs(pts - p - origin), abs(dts - d - origin), abs(duration - length)) > 0.00005:
+            raise ValueError("패킷 시간축 변경")
+
+    result = inspect_part(output, observe=check)
     if result.hashes != tuple(h.digest() for h in hashes):
         raise ValueError("패킷 내용 불일치")
+    return result
+
+
+def verify_join(plan, output):
+    with TemporaryFile() as video, TemporaryFile() as audio:
+        result = _verified_output(plan, output, (video, audio))
     for i, track in enumerate(result.tracks):
         if track.codec != plan[0].tracks[i].codec or track.count != sum(
             p.tracks[i].count for p in plan

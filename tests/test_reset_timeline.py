@@ -7,11 +7,11 @@ from app.utils import reset_timeline as rt
 
 
 @pytest.fixture
-def clips(tmp_path):
+def clips(tmp_path, request):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("FFmpeg 필요")
     paths = []
-    for offset in (20, 2):
+    for offset in getattr(request, "param", (20, 2)):
         path = tmp_path / f"clip{offset}.ts"
         subprocess.run(
             [
@@ -47,6 +47,7 @@ def clips(tmp_path):
     return paths
 
 
+@pytest.mark.parametrize("clips", [(20, 2), (20, 2, 1)], indirect=True)
 def test_offset_reset_preserves_tracks(clips, tmp_path):
     target = tmp_path / "out.mp4"
     plan = rt.plan_join(tuple(rt.inspect_part(p) for p in clips))
@@ -63,6 +64,23 @@ def test_ambiguous_overlap_is_held(clips):
     part = rt.inspect_part(clips[0])
     with pytest.raises(ValueError):
         rt.plan_join((part, part))
+
+
+def test_middle_pts_change_is_rejected(clips, tmp_path, monkeypatch):
+    target = tmp_path / "joined.mp4"
+    plan = rt.plan_join(tuple(rt.inspect_part(p) for p in clips))
+    rt.join(plan, target)
+    original = rt._packets
+
+    def altered(path):
+        for i, packet in enumerate(original(path)):
+            if path == target and i == 35:
+                packet["pts_time"] = str(float(packet["pts_time"]) + 0.01)
+            yield packet
+
+    monkeypatch.setattr(rt, "_packets", altered)
+    with pytest.raises(ValueError):
+        rt.verify_join(plan, target)
 
 
 @pytest.mark.parametrize("case", ["space", "collision", "interrupted", "reordered"])
@@ -117,5 +135,6 @@ def test_recovery_publish_once(clips, tmp_path):
     target = next(tmp_path.glob("*.mp4"))
     report = json.loads(target.with_suffix(".segments.json").read_text())
     assert report["segments"][1]["remaining_seconds"] is None
+    assert report["segments"][1]["evidence"] == "start_jump"
     assert all(not mi.can_release(tmp_path, p) for p in [*clips, target])
     assert len(list(tmp_path.glob("*.mp4"))) == 1
