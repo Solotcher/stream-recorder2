@@ -40,6 +40,13 @@ class TestApiLiveUserRoom:
     """api-live/user/room 기반 라이브 감지 (주 감지 경로)."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["2", True, 9, "4"])
+    async def test_unknown_status_not_confirmed_end(self, status):
+        ex = TikTokExtractor("test_user")
+        with patch.object(ex, "_fetch_text", AsyncMock(return_value=_api_live_response(status))):
+            assert await ex.recovery_metadata() == {}
+
+    @pytest.mark.asyncio
     async def test_api_live_detects_live_channel(self):
         """status=2 → 라이브 감지 + roomId 확보."""
         ex = TikTokExtractor("test_user")

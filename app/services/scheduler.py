@@ -374,7 +374,7 @@ async def _duration_watchdog(recorder: Any, channel_name: str, seconds: int, own
         return
     if recorder.is_recording:
         logger.info(f"[{channel_name}] 설정 시간({seconds}초) 도달. 녹화 자동 종료.")
-        await recorder.stop_record(channel_name)
+        await recorder.stop_record(channel_name, reason="deadline")
 
 
 _last_scheduled_check: dict[str, float] = {}

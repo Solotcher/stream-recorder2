@@ -42,6 +42,9 @@ async def get_channels_list():
         channels.append(ch)
         recorder = RecorderManager.get_instance(ch.get("id"))
         ch["is_recording"] = recorder.is_recording
+        if recorder.is_recording:
+            ch["recording_id"] = recorder.recording_id
+            ch["capture_state"] = recorder.capture_state
         ch["last_check"] = last_checks.get(ch.get("id"))
     return {"status": "success", "data": channels}
 

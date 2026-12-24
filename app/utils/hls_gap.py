@@ -227,7 +227,9 @@ def _save(root, current, temp, report):
     target = current.with_name(f"gap-{uuid4().hex}.piece")
     if not integrity.protect(root, target, "recording"):
         raise OSError("보호 불가")
+    identity = integrity._identity(temp)
     os.link(temp, target)
+    report.setdefault("identities", {})[str(target)] = identity
     report["saved"].append(str(target))
     if not integrity.protect(root, target, "pending"):
         raise OSError("보호 갱신 불가")

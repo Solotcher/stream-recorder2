@@ -71,6 +71,56 @@ const path = require('node:path');
         });
         const expectedValues = value => [[value, true], [value, value]];
         assert.deepEqual(restored, ['720p', '720p', '480p', '480p'].flatMap(expectedValues));
+        await page.addStyleTag({path:path.join(__dirname,'../frontend/style.css')});
+        await page.evaluate(() => {
+            document.body.innerHTML = `<main class="main-content"><section class="panel"><div class="table-container">
+                <table><thead><tr>${['플랫폼','채널명','방송제목','카테고리','상태 · 경과 시간 · 용량','작업'].map(h=>`<th>${h}</th>`).join('')}</tr></thead>
+                <tbody id="activeJobsTbody"></tbody></table></div></section></main>`;
+        });
+        for (const [width,zoom] of [[390,1],[1280,1],[1440,1],[1920,1],[1440,1.25],[1440,1.5]]) {
+            await page.setViewportSize({width,height:900});
+            await page.evaluate(z => {document.body.style.zoom=z;},zoom);
+            for (const theme of ['light','dark']) {
+                const sizes = await page.evaluate(async theme => {
+                    document.documentElement.dataset.theme=theme;
+                    const {fetchActiveJobs}=await import('/api.js');
+                    const ch={id:'demo',platform:'kick',name:'quin69',title:'긴 제목 '.repeat(60),
+                        category:'test',size_bytes:12345678,reconnects:0,recording_id:'r'};
+                    window.fetch=async()=>({ok:true,json:async()=>({data:[ch]})});
+                    const sizes=[];
+                    for(const rate of [0,987654,1234567890]){
+                        ch.bytes_per_second=rate;
+                        await fetchActiveJobs();
+                        const row=document.querySelector('#activeJobsTbody tr');
+                        const button=row.querySelector('button');
+                        sizes.push([button.offsetTop,row.offsetHeight,...Array.from(row.cells,c=>c.offsetWidth)]);
+                    }
+                    return {sizes,overflow:document.querySelector('.table-container').scrollWidth >
+                        document.querySelector('.table-container').clientWidth,
+                        layout:getComputedStyle(document.querySelector('table')).tableLayout};
+                },theme);
+                assert.equal(sizes.overflow,false);
+                if(width/zoom>=1280) assert.equal(sizes.layout,'fixed');
+                assert.deepEqual(sizes.sizes[0],sizes.sizes[1]);
+                assert.deepEqual(sizes.sizes[0],sizes.sizes[2]);
+            }
+        }
+        const elapsed=await page.evaluate(async()=>{
+            const {stopChannel}=await import('/api.js');
+            let finish;
+            const wait=new Promise(resolve=>{finish=resolve;});
+            window.fetch=async()=>{await wait;return {ok:true,json:async()=>({status:'stop_requested',data:[]})};};
+            const btn=document.querySelector('#activeJobsTbody button');
+            const start=performance.now();
+            const request=stopChannel(btn.dataset.id,btn.dataset.run);
+            const locked=btn.disabled && btn.textContent.includes('종료 중');
+            const elapsed=performance.now()-start;
+            finish();
+            await request;
+            return locked ? elapsed : -1;
+        });
+        assert.ok(elapsed>=0 && elapsed<=100);
+        console.log('중지 버튼 잠금(ms)', elapsed);
     } finally {
         await browser.close();
     }

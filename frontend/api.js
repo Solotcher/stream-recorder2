@@ -52,6 +52,7 @@ export async function apiFetch(path, { promptForKey = true, ...options } = {}) {
 function showAuthRetry() {
     authErrorShown = true;
     _lastFailedPaths = [];
+    visibleFailures = [];
     previousWork.clear();
     const button = document.getElementById('authRetry');
     if (button) button.hidden = false;
@@ -113,6 +114,13 @@ export function parseChannelUrl(inputStr, fallbackPlatform = 'auto') {
     return fail('지원하지 않는 주소입니다. 방송 채널 링크를 확인해 주세요.');
 }
 
+function stopButton(ch) {
+    const stopping = ch.capture_state === 'stopping';
+    return `<button class="btn stop-capture" data-action="stop-channel" data-id="${escapeHtml(ch.id)}"
+        data-run="${escapeHtml(ch.recording_id || '')}" ${stopping ? 'disabled' : ''}>
+        ${stopping ? '종료 중' : '<svg class="icon" aria-hidden="true"><use href="#i-x"/></svg> 중지'}</button>`;
+}
+
 function patchRows(body, rows) {
     const old = new Map(Array.from(body.children, row => [row.dataset.key, row]));
     rows.forEach((next, i) => {
@@ -171,7 +179,7 @@ async function loadChannels() {
 
             if (ch.is_recording) {
                 actionButtons = `
-                    <button class="btn" style="color:var(--text-secondary); border-color:var(--glass-border); margin-right:4px;" data-action="stop-channel" data-id="${escapeHtml(ch.id)}"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg> 중지</button>
+                    ${stopButton(ch)}
                     <button class="btn" data-action="edit-schedule" data-id="${escapeHtml(ch.id)}" data-active="${ch.is_active !== false}" data-scheduled="${ch.scheduled_check}" data-interval="${ch.check_interval_minutes || 10}" data-duration="${ch.duration_seconds || 0}" title="자동 녹화 설정">${ch.is_active === false ? '자동 녹화 꺼짐' : ch.scheduled_check ? '주기 검사' : '자동 감지'} · 변경</button>
                     <button class="btn" style="color:var(--danger); border-color:rgba(218,54,51,0.5);" data-action="delete-channel" data-id="${escapeHtml(ch.id)}">삭제</button>
                 `;
@@ -267,7 +275,11 @@ function renderHistory(rows, seconds) {
         });
         state.textContent = inspectionLabels.get(row.state) ?? '미확인';
         state.dataset.result = row.state;
-        detail.textContent = recoveryText(row);
+        const reason = {end_unknown: '종료 확인 불가 · 원본 보존', reconnect_failed: '재연결 실패',
+            user_stop: '사용자 중지', deadline: '예약 시간 종료', confirmed_end: '방송 종료 확인'}[row.end_reason];
+        const recovery = {waiting: '병합 대기', running: '복구 진행 중', needs_review: '복구 확인 필요 · 원본 보존',
+            joined_partial: 'MP4 생성 완료 · 실제 누락 미상'}[row.recovery_result];
+        detail.textContent = [reason, recovery, recoveryText(row)].filter(Boolean).join(' · ');
         item.append(name, state, time, detail);
         return item;
     });
@@ -337,21 +349,30 @@ async function loadJobs() {
 
             tr.innerHTML = `
                 <td><span class="platform-name">${escapeHtml(ch.platform).toUpperCase()}</span> ${badgeLabel}</td>
-                <td><strong>${escapeHtml(ch.name)}</strong></td>
+                <td><strong tabindex="0" title="${escapeHtml(ch.name)}">${escapeHtml(ch.name)}</strong></td>
                 <td>${escapeHtml(ch.title) || '<span style="color:var(--text-secondary)">제목 없음</span>'}</td>
                 <td>${escapeHtml(ch.category) || '<span style="color:var(--text-secondary)">-</span>'}</td>
                 <td>
-                    <span class="tally-dot" aria-hidden="true"></span> 녹화 중
+                    <span class="tally-dot" aria-hidden="true"></span> ${ch.capture_state === 'stop_failed' ? '중지 실패 · 재시도 필요' : ch.capture_state === 'stopping' ? '종료 중' : ch.capture_state === 'reconnecting' ? '재연결 중' : ch.capture_state === 'preparing' ? '준비 중' : '녹화 중'}
                     <time data-started="${escapeHtml(ch.started_at)}">${elapsedTime(ch.started_at)}</time>
                     <span class="file-size">${storageText(ch.size_bytes)}</span>
                 </td><td>
-                    <button class="btn" style="color:var(--danger); border-color:rgba(218,54,51,0.5); margin-left:8px; padding:3px 8px; font-size:0.8em;" data-action="stop-channel" data-id="${escapeHtml(ch.id)}"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg> 중지</button>
+                    ${stopButton(ch)}
                 </td>
             `;
-            const rate = Number.isFinite(ch.bytes_per_second) ? `${storageText(ch.bytes_per_second)}/s` : '—';
+            const rate = Number.isFinite(ch.bytes_per_second) ? `${storageText(ch.bytes_per_second)}/s` : '측정 중';
             const details = document.createElement('div');
             details.className = 'recording-metrics';
-            details.textContent = `저장 속도 ${rate} · ${recoveryText(ch)}`;
+            const speed = document.createElement('span');
+            speed.className = ch.storage_delayed ? 'rate-line storage-delay' : 'rate-line';
+            speed.textContent = `저장 속도 ${rate}${ch.storage_delayed ? ' · 저장 지연' : ''}`;
+            details.append(speed);
+            for (const text of recoveryText(ch).split(' · ')) {
+                const metric = document.createElement('span');
+                metric.className = 'metric';
+                metric.textContent = text;
+                details.append(metric);
+            }
             tr.cells[4].append(details);
             return tr;
         });
@@ -366,7 +387,7 @@ const pendingCommands = new Map();
 function syncPendingButtons() {
     for (const btn of document.querySelectorAll('#btn_manual_record,[data-action="start-channel"],[data-action="stop-channel"]')) {
         const label = pendingCommands.get(btn.dataset.id ?? null);
-        if (label && !btn.dataset.original) {
+        if (label && !btn.disabled && !btn.dataset.original) {
             btn.dataset.original = btn.innerHTML;
             btn.disabled = true;
             btn.textContent = label;
@@ -392,7 +413,7 @@ async function command(id, label, run) {
 
 export function submitManualRecord() { return command(null, '요청 중…', manualRecord); }
 export function startChannel(id) { return command(id, '녹화 준비 중…', requestStart); }
-export function stopChannel(id) { return command(id, '정지 요청 중…', requestStop); }
+export function stopChannel(id, run) { return command(id, '종료 중', () => requestStop(id, run)); }
 
 function checkCommandResult() {
     showToast('응답을 확인하지 못해 녹화 상태를 다시 조회합니다.', 'info');
@@ -635,9 +656,10 @@ async function requestStart(channel_id) {
     }
 }
 
-async function requestStop(channel_id) {
+async function requestStop(channel_id, run) {
+    if (!run) return checkCommandResult();
     try {
-        const res = await apiFetch(`${CONFIG.API_BASE}/channel/${channel_id}/stop`, {
+        const res = await apiFetch(`${CONFIG.API_BASE}/channel/${channel_id}/stop?recording_id=${encodeURIComponent(run)}`, {
             method: 'POST', signal: AbortSignal.timeout(30000)
         });
         if (res.ok) {
@@ -651,9 +673,9 @@ async function requestStop(channel_id) {
             } else {
                 showToast(data.detail || '정지 실패', 'error');
             }
-            fetchChannels();
-            fetchActiveJobs();
+            await Promise.allSettled([fetchChannels(), fetchActiveJobs()]);
         } else {
+            if (res.status === 409) return checkCommandResult();
             showToast('정지 실패', 'error');
         }
     } catch (e) {
@@ -964,6 +986,31 @@ function _renderVodCard(dl) {
 // 작업 섹션 — 변환·병합 폴링 + 재시도 (2026-11-13)
 // ═══════════════════════════════════════════════════════════════════
 
+let visibleFailures = [];
+export async function dismissFailures(failureId) {
+    const items = visibleFailures.filter(item => !failureId || item.failure_id === failureId);
+    if (!items.length || !confirm(`실패 기록 ${items.length}건을 정리할까요?\n파일과 재시도 예약은 그대로 유지됩니다.`)) return;
+    let dismissed = 0, skipped = 0, errors = 0;
+    try {
+        for (let i = 0; i < items.length; i += 500) {
+            const res = await apiFetch(`${CONFIG.API_BASE}/remux/failures/dismiss`, {
+                method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(items.slice(i,i+500))
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const counts = await res.json();
+            dismissed += counts.dismissed;
+            skipped += counts.skipped;
+            errors += counts.errors;
+        }
+        showToast(`정리 ${dismissed}건 · 건너뜀 ${skipped}건 · 오류 ${errors}건`, errors ? 'error' : 'success');
+    } catch (e) {
+        const unknown = items.length - dismissed - skipped - errors;
+        showToast(`정리 ${dismissed}건 · 건너뜀 ${skipped}건 · 오류 ${errors}건 · 미확인 ${unknown}건: ${e.message}`, 'error');
+    } finally {
+        await fetchRemuxJobs();
+    }
+}
+
 let _lastFailedPaths = []; // 전체 재시도 대상 — 마지막 조회의 실패 경로 스냅샷
 let previousWork = new Set();
 
@@ -996,6 +1043,10 @@ async function loadRemux() {
         const jobs = data.jobs.filter(j => j.state !== 'completed' || j.phase === 'basic_ok');
         const failures = data.remuxer_failures || [];
         const partial = Object.values(data.sources_ok ?? {}).includes(false);
+        visibleFailures = failures.filter(f => f.failure_id && f.version)
+            .map(({failure_id, version}) => ({failure_id, version}));
+        const clear = document.getElementById('dismiss-failures');
+        if (clear) clear.disabled = partial || !failures.length || visibleFailures.length !== failures.length;
         const active = jobs.filter(j => ['running', 'remuxing', 'queued'].includes(j.state));
         _setText('stat-work-value', partial ? '–' : String(active.length));
 
@@ -1013,6 +1064,8 @@ async function loadRemux() {
 
         returnInterval.remux = active.length ? CONFIG.POLL_ACTIVE : CONFIG.POLL_IDLE;
     } catch (e) {
+        const clear = document.getElementById('dismiss-failures');
+        if (clear) clear.disabled = true;
         throw e;
     }
 }
@@ -1025,6 +1078,7 @@ const _REMUX_KIND_LABELS = {
 };
 
 const phases = new Map([
+    ['recovering', '복구 확인 중'],
     ['basic_check', '기본 검사 중'],
     ['waiting', '작업 대기 중'], ['waiting_check', '검사 대기 중'],
     ['checking_source', '원본 검사 중'], ['checking_output', '무결성 검사 중'],
@@ -1120,6 +1174,7 @@ function _renderFailureRow(fail) {
                 자동 재시도 ${retries}회 · 마지막 오류: ${lastError}${nextRetry ? ` · 다음 자동 재시도 ${nextRetry}` : ''}
             </div>
             <div style="margin-top:8px; text-align:right;">
+                ${fail.version && fail.failure_id ? `<button type="button" class="btn" data-action="dismiss-failure" data-failure-id="${escapeHtml(fail.failure_id)}" aria-label="${name} 실패 기록 삭제">기록 삭제</button>` : ''}
                 <button type="button" class="btn" data-action="retry-job" data-path="${escapeHtml(fail.path)}"
                     aria-label="${name} 재시도">재시도</button>
             </div>

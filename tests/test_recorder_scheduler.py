@@ -576,6 +576,7 @@ async def test_dashboard_recovery_owns_channel_until_manual_stop(tmp_path, monke
     from app.services import direct_recovery, scheduler
 
     manager = RecorderManager.get_instance("retryprobe")
+    monkeypatch.setattr(direct_recovery.settings, "OUTPUT_DIR", str(tmp_path))
     tasks = []
     waiting = asyncio.Event()
     paths = []
@@ -613,7 +614,9 @@ async def test_dashboard_recovery_owns_channel_until_manual_stop(tmp_path, monke
     )
     await asyncio.wait_for(waiting.wait(), 2)
     assert not manager.try_mark_recording()
-    assert (await stop_recording_manual("retryprobe"))["status"] == "stop_requested"
+    assert (await stop_recording_manual("retryprobe", manager.recording_id))[
+        "status"
+    ] == "stop_requested"
     await asyncio.wait_for(tasks[0], 3)
     assert len(set(paths)) == 2 and all(Path(p).exists() for p in paths)
     assert not manager.is_recording and manager.recovery is None

@@ -61,9 +61,20 @@ async def _lifespan_startup(app: FastAPI):
     await schedule_background_updates_async()
 
     from app.services.recorder import RecorderManager
+    from app.services.recording_dashboard import restore_recovery
+    from app.utils.async_tasks import spawn_background_task
+    from scripts.recovery_job import resume_pending
 
     try:
         RecorderManager.restore_active_processes()
+        active = {
+            m.recording_id for m in RecorderManager.get_all_instances().values() if m.is_recording
+        }
+        await asyncio.to_thread(restore_recovery, settings.OUTPUT_DIR, active)
+        if not settings.REMUXER_ENABLED:
+            spawn_background_task(
+                asyncio.to_thread(resume_pending, settings.OUTPUT_DIR), name="resume-recovery"
+            )
     except Exception as e:
         logger.error(f"프로세스 복구 실패: {e}")
 

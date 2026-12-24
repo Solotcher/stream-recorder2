@@ -35,7 +35,11 @@ def test_reattach_isolates_denied_and_rejects_reused_pid(monkeypatch):
     for pid, proc in procs.items():
         proc.create_time.return_value = 10.0
         proc.cmdline.return_value = ["yt-dlp", "-o", "demo.mp4", "test"]
-        state.register_process(str(pid), pid, {"output_path": "demo.mp4"})
+        state.register_process(
+            str(pid),
+            pid,
+            {"output_path": "demo.mp4", "recording_id": "run", "broadcast_id": "live"},
+        )
     procs[1].cmdline.side_effect = psutil.AccessDenied(1)
     procs[3].create_time.return_value = 11.0
     procs[4].cmdline.return_value = ["ffmpeg", "-i", "x", "other.mp4"]
@@ -48,6 +52,26 @@ def test_reattach_isolates_denied_and_rejects_reused_pid(monkeypatch):
     assert not held.try_mark_recording()
     assert RecorderManager.get_instance("2").process is procs[2]
     assert RecorderManager.get_instance("6").process is procs[6]
+    restored = RecorderManager.get_instance("2")
+    assert restored.recording_id == "run" and restored.session_broadcast_id == "live"
+
+
+async def test_retry_reattach_never_releases_last_part(tmp_path, monkeypatch, valid_media):
+    from app.services.recorder import RecorderManager
+    from scripts import media_integrity as mi
+
+    path = tmp_path / "retry.ts"
+    assert mi.protect(tmp_path, path, "recording")
+    path.write_bytes(b"x" * 8192)
+    rec = RecorderManager("restored")
+    rec.process = Mock()
+    rec.output_path = str(path)
+    rec.restored_retry = True
+    rec._handle_completion = AsyncMock()
+    monkeypatch.setattr(rec, "_finalize_recording", AsyncMock())
+    await rec._finish_restored()
+    rec._handle_completion.assert_not_awaited()
+    assert mi._read(tmp_path, path)["phase"] == "partial"
 
 
 async def test_pending_stop_waits_for_permission(monkeypatch):
@@ -57,7 +81,7 @@ async def test_pending_stop_waits_for_permission(monkeypatch):
     monkeypatch.setattr(RecorderManager, "_instances", {})
     recorder = RecorderManager.get_instance("test")
     recorder.restore_pending = recorder.is_recording = True
-    result = await recordings.stop_recording_manual("test")
+    result = await recordings.stop_recording_manual("test", recorder.recording_id)
     assert result["status"] == "unsupported"
     assert recorder.is_recording
 

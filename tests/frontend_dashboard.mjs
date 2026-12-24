@@ -44,6 +44,14 @@ for (const url of ['/api/channels','/api/records/active','/api/vod/downloads']) 
     assert.equal(calls.filter(path => path === url).length, 1, url);
 }
 const api = await import('../frontend/api.js');
+let stopUrl;
+globalThis.fetch = async url => {
+    if (url.includes('/stop')) stopUrl=url;
+    return response({status:'stop_requested',data:[],recent:[]});
+};
+await api.stopChannel('demo','run1');
+assert.equal(stopUrl,'/api/channel/demo/stop?recording_id=run1');
+await tick();
 let starts = 0;
 const start = Promise.withResolvers();
 globalThis.fetch = async url => {
@@ -128,6 +136,26 @@ assert.doesNotMatch(work.innerHTML,/오디오/);
 job.phase = 'waiting_check';
 await api.fetchRemuxJobs();
 assert.doesNotMatch(work.innerHTML,/영상 1\/1|<progress/);
+result = {jobs:[],remuxer_failures:[{path:'demo.ts',failure_id:'a',version:'v'}],sources_ok:{app_jobs:false}};
+await api.fetchRemuxJobs();
+assert.match(work.innerHTML,/data-action="dismiss-failure"/);
+assert.equal(el('dismiss-failures').disabled,true);
+result.sources_ok.app_jobs=true;
+await api.fetchRemuxJobs();
+assert.equal(el('dismiss-failures').disabled,false);
+result.remuxer_failures=Array.from({length:501},(_,i)=>({failure_id:String(i),version:'v',path:`${i}.ts`}));
+await api.fetchRemuxJobs();
+let batches=0, notice='';
+const previousCreate=document.createElement;
+document.createElement=()=>({...node(),appendChild(child){if(child.textContent) notice=child.textContent;}});
+globalThis.confirm=()=>true;
+globalThis.fetch=async url=>url.endsWith('/dismiss') ?
+    (++batches===1 ? response({dismissed:500,skipped:0,errors:0}) : {ok:false,status:503}) : response(result);
+await api.dismissFailures();
+assert.equal(batches,2);
+assert.match(notice,/정리 500건.*미확인 1건/);
+document.createElement=previousCreate;
+globalThis.fetch=async()=>response(result);
 result = {jobs:[],remuxer_failures:[],sources_ok:{app_jobs:false}};
 await api.fetchRemuxJobs();
 assert.match(work.innerHTML,/상태 확인 필요/);

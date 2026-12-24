@@ -33,6 +33,48 @@ class TestRemuxStatusApi:
 
         return TestClient(app)
 
+    def test_bad_record_keeps_other_failures_visible(self, client):
+        redis = AsyncMock()
+        redis.scan.return_value = (0, [])
+        redis.get.return_value = None
+        redis.hgetall.return_value = {"bad.ts": "{", "old.ts": "null", "valid.ts": '{"retries":3}'}
+        with patch("app.api.remux._get_redis", return_value=redis):
+            data = client.get("/api/remux/status").json()
+        assert [f["path"] for f in data["remuxer_failures"]] == ["valid.ts"]
+        assert data["sources_ok"]["failures"] is False
+
+    def test_dismiss_keeps_retry_budget(self, client):
+        from app.api import remux
+
+        redis = AsyncMock()
+        records = {"a.ts": json.dumps(dict(retries=3, next_retry=9999999999))}
+        redis.hgetall.return_value = records
+        redis.get.return_value = None
+
+        def compare(script, num, key, path, before, after):
+            if records[path] != before:
+                return 0
+            records[path] = after
+            return 1
+
+        redis.eval.side_effect = compare
+        with patch.object(remux, "_get_redis", return_value=redis):
+
+            def failures():
+                return client.get("/api/remux/status").json()["remuxer_failures"]
+
+            item = failures()[0]
+            assert not item.get("next_retry")
+            selection = [{k: item[k] for k in ("failure_id", "version")}]
+            url = "/api/remux/failures/dismiss"
+            assert client.post(url, json=selection).json()["dismissed"] == 1
+            assert json.loads(records["a.ts"])["retries"] == 3
+            assert not failures()
+            records["a.ts"] = json.dumps(dict(retries=4))
+            assert client.post(url, json=selection).json()["skipped"] == 1
+            assert failures()[0]["retries"] == 4
+            assert client.post(url, json=[{"path": "a.ts"}]).status_code == 422
+
     def test_status_aggregates_jobs_and_failures(self, client):
         """remux_job:* 스캔과 remuxer:failures 해시가 한 응답으로 집계된다."""
         redis = AsyncMock()

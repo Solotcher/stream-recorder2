@@ -67,7 +67,7 @@ async def test_stop_during_prepare(monkeypatch):
     monkeypatch.setattr(scheduler, "spawn_background_task", Mock())
 
     async def build(*args, **kwargs):
-        await recordings.stop_recording_manual("demo")
+        await recordings.stop_recording_manual("demo", manager.recording_id)
         assert manager._stop_requested
         return [["dummy"]], "demo.mp4"
 

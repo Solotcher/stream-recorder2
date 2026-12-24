@@ -5,7 +5,9 @@ import os
 import shlex
 import signal
 from collections.abc import Callable
+from copy import copy
 from typing import Any
+from uuid import uuid4
 
 import psutil
 
@@ -92,6 +94,12 @@ class RecorderManager:
                 manager.restore_pending = proc is None
                 manager._restored = True
                 manager.process = proc
+                manager.process_created = info.get("created")
+                manager.recording_id = meta.get("recording_id") or manager.recording_id
+                manager.session_broadcast_id = meta.get("broadcast_id")
+                manager.restored_retry = bool(meta.get("retry")) or os.path.basename(
+                    meta.get("output_path") or ""
+                ).startswith("retry-")
                 manager.session_platform = meta.get("platform", "unknown")
                 manager.session_channel_name = meta.get("name", ch_id)
                 manager.session_title = meta.get("title", "")
@@ -134,7 +142,11 @@ class RecorderManager:
         name = self.session_channel_name
         token = set_trace_id(f"REC-{self.channel_id}-RESTORED")
         try:
-            if self.process is not None and _is_valid_recording(self.output_path):
+            if self.restored_retry:
+                if self.output_path:
+                    integrity.protect(settings.OUTPUT_DIR, self.output_path, "partial")
+                self.blocked_broadcast = self.session_broadcast_id
+            elif self.process is not None and _is_valid_recording(self.output_path):
                 await self._handle_completion(None, b"", name)
         except Exception as exc:
             self._handle_record_error(name, exc)
@@ -144,8 +156,12 @@ class RecorderManager:
 
     def __init__(self, channel_id: str) -> None:
         self.channel_id = channel_id
+        self.recording_id = uuid4().hex
         self.restore_pending = self._restored = False
         self.process: Any = None
+        self.restored_retry = self.stop_failed = False
+        self.process_created = None
+        self.stop_reason = None
         self.recovery = None
         self.blocked_broadcast = None
         self.session_owner = None
@@ -179,12 +195,26 @@ class RecorderManager:
         self.session_category = ""
         self.output_path = ""
 
+    @property
+    def capture_state(self) -> str:
+        if self.stop_failed:
+            return "stop_failed"
+        if self._stop_requested:
+            return "stopping"
+        if self.process is not None:
+            return "recording"
+        return "reconnecting" if self.recovery and self.output_path else "preparing"
+
     def try_mark_recording(self) -> bool:
         """녹화 플래그를 await 없이 동기 선점한다(30초 폴러 재진입 레이스 방지)."""
         if self.is_recording:
             return False
         self.is_recording = True
+        self.recording_id = uuid4().hex
         self.session_owner = object()
+        self.stop_reason = self.process_created = None
+        self.stop_failed = self.restored_retry = False
+        self.dashboard_sampler = None
         # 새 세션 시작 — 이전 세션의 정지 의도 플래그를 해제한다.
         self._stop_requested = False
         return True
@@ -212,7 +242,7 @@ class RecorderManager:
             if not flag_pre_acquired and not self.try_mark_recording():
                 logger.warning(f"[{channel_name}] 이미 녹화 중입니다.")
                 return
-            owns_recording = True
+            owns_recording = self.session_owner
 
             self.output_path = output_path
             self.session_record_type = record_type
@@ -230,7 +260,7 @@ class RecorderManager:
             self._handle_record_error(channel_name, e)
         finally:
             # 조기 반환 시 플래그/세션은 다른 태스크의 소유물이므로 정리하지 않는다
-            if owns_recording:
+            if owns_recording is self.session_owner and self.is_recording:
                 await self._finalize_recording(channel_name, token)
             else:
                 reset_trace_id(token)
@@ -316,7 +346,7 @@ class RecorderManager:
             if not flag_pre_acquired and not self.try_mark_recording():
                 logger.warning(f"[{channel_name}] 이미 녹화 중입니다.")
                 return
-            owns_recording = True
+            owns_recording = self.session_owner
             self.output_path = output_path
             self.session_record_type = record_type
 
@@ -329,10 +359,34 @@ class RecorderManager:
         except Exception as e:
             self._handle_record_error(channel_name, e)
         finally:
-            if owns_recording:
+            if owns_recording is self.session_owner and self.is_recording:
                 await self._finalize_recording(channel_name, token)
             else:
                 reset_trace_id(token)
+
+    def detach_capture(self, parts, name, ended):
+        """수집이 끝난 회차의 후처리용 사본을 반환한다."""
+        result = copy(self)
+        result.dashboard_parts = tuple(parts)
+        result.capture_ended_at = ended
+        recording_dashboard.begin_processing(result, name)
+        self.blocked_broadcast = self.recovery.key
+        self._reset_session_state()
+        self.recovery = self.process = self.session_owner = self.dashboard_sampler = None
+        self.is_recording = False
+        return result
+
+    async def notify_detached(self, name):
+        await broadcast_event(
+            "recording_stopped",
+            {
+                "id": self.channel_id,
+                "name": name,
+                "recording_id": self.recording_id,
+                "ended_at": self.capture_ended_at,
+                "status": "recovering",
+            },
+        )
 
     async def _finalize_recording(self, channel_name: str, token) -> None:
         from app.core.logger import reset_trace_id
@@ -341,7 +395,7 @@ class RecorderManager:
         self.process = None
         recording_dashboard.remember(self, channel_name)
         self._reset_session_state()
-        event = {"id": self.channel_id, "name": channel_name}
+        event = {"id": self.channel_id, "name": channel_name, "recording_id": self.recording_id}
         if self.recovery:
             event["status"] = (
                 "failed" if self.recovery.status == "recording" else self.recovery.status
@@ -383,7 +437,13 @@ class RecorderManager:
             stderr=asyncio.subprocess.PIPE,
         )
 
+        self.process_created = None
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            self.process_created = psutil.Process(self.process.pid).create_time()
         meta_info = {
+            "recording_id": self.recording_id,
+            "broadcast_id": self.session_broadcast_id,
+            "retry": bool(self.recovery and self.recovery.reconnects),
             "platform": self.session_platform,
             "name": channel_name,
             "title": self.session_title,
@@ -391,9 +451,11 @@ class RecorderManager:
             "output_path": self.output_path,
             "part": self.session_part,
         }
-        register_process(self.channel_id, self.process.pid, meta_info)
+        registered = register_process(self.channel_id, self.process.pid, meta_info)
+        if self.process_created is None:
+            self.process_created = registered
         if self._stop_requested and self.process.returncode is None:
-            await self._kill_process_tree(channel_name)
+            await self._stop_current(channel_name)
 
         try:
             if self.session_platform == "youtube" and self.output_path:
@@ -504,13 +566,17 @@ class RecorderManager:
             session_part=self.session_part,
         )
 
-    async def stop_record(self, channel_name: str) -> None:
+    async def stop_record(self, channel_name: str, *, reason="user_stop") -> None:
         from app.core.logger import reset_trace_id, set_trace_id
 
         # 정지 의도 플래그 — YouTube 재시도 게이트가 SIGKILL(rc=-9) 후에도
         # stderr tail의 우연한 재시도 문구(403 등)로 재시작하지 못하게 막는다
         # (T3 보강 — '_SIGTERM received' 마커는 SIGKILL에서 남지 않음, Task 8 실측).
+        self.stop_reason = self.stop_reason or reason
+        self.stop_failed = False
         self._stop_requested = True
+        if self.session_broadcast_id:
+            self.blocked_broadcast = self.session_broadcast_id
         if self.recovery:
             self.recovery.stop.set()
             self.blocked_broadcast = self.recovery.key
@@ -524,23 +590,39 @@ class RecorderManager:
                 return
 
             logger.info(f"[{channel_name}] 녹화 프로세스 트리를 강제 종료합니다.")
-            process = self.process
-            await self._kill_process_tree(channel_name)
-            if self.process is process:
-                await self._async_safe_kill(channel_name)
+            await self._stop_current(channel_name)
         finally:
             reset_trace_id(token)
 
-    async def _kill_process_tree(self, channel_name: str) -> None:
+    async def _stop_current(self, channel_name: str) -> None:
+        """종료 확인 실패는 요청 당시 회차와 프로세스에만 반영한다."""
+        process, rid = self.process, self.recording_id
+        stopped = await self._kill_process_tree(channel_name)
+        if stopped and self.process is process and self.recording_id == rid:
+            stopped = await self._async_safe_kill(channel_name)
+        if self.process is process and self.recording_id == rid and self.is_recording:
+            self.stop_failed = not stopped
+
+    async def _kill_process_tree(self, channel_name: str) -> bool:
         process = self.process
         restored = self._restored
+        created, output = self.process_created, self.output_path
 
-        def _graceful_then_force() -> None:
+        def _graceful_then_force() -> bool:
             try:
                 parent = process if restored else psutil.Process(process.pid)
+                if (
+                    created is None
+                    or parent.create_time() != created
+                    or not output
+                    or output not in parent.cmdline()
+                    or not parent.is_running()
+                ):
+                    logger.warning("프로세스 신원 불일치: 종료 신호 보류")
+                    return False
                 targets = [parent, *parent.children(recursive=True)]
-            except psutil.NoSuchProcess:
-                return
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                return False
             # 1단계: SIGTERM — ffmpeg가 mp4 trailer(moov)를 기록하고
             # 정상 마감할 기회를 준다 (2026-10-20 tiktok moov 파손 대책).
             for proc in targets:
@@ -551,21 +633,29 @@ class RecorderManager:
                 # 세션은 반드시 종료돼야 한다 (기존 동작 보존).
                 _, alive = psutil.wait_procs(targets, timeout=STOP_GRACE_SECONDS)
                 for proc in alive:
-                    with contextlib.suppress(Exception):
+                    with contextlib.suppress(psutil.NoSuchProcess):
                         proc.kill()
+                if alive:
+                    _, remaining = psutil.wait_procs(alive, timeout=3)
+                    return not remaining
             except Exception as e:
                 logger.warning(f"[{channel_name}] 프로세스 종료 중 예외: {e}")
+                return False
 
-        await asyncio.to_thread(_graceful_then_force)
+            return True
 
-    async def _async_safe_kill(self, channel_name: str) -> None:
+        return await asyncio.to_thread(_graceful_then_force)
+
+    async def _async_safe_kill(self, channel_name: str) -> bool:
         try:
-            self.process.kill()
+            # 강제 종료는 신원을 확인한 psutil 객체에서만 수행한다.
             # psutil.Process 재부착 시 wait()는 동기 — 스레드로 돌려 루프 봉쇄 방지
             if inspect.iscoroutinefunction(self.process.wait):
                 await asyncio.wait_for(self.process.wait(), timeout=3.0)
             else:
                 await asyncio.wait_for(asyncio.to_thread(self.process.wait), timeout=3.0)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("종료 확인 보류: %s", type(exc).__name__)
+            return False
         logger.info(f"[{channel_name}] 프로세스 강제 완전 종료 완료.")
+        return True

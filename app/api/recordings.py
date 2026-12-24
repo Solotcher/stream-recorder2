@@ -43,6 +43,8 @@ async def get_active_records() -> dict[str, Any]:
                     "record_type": session.record_type if session else "scheduled",
                     "started_at": started_at,
                     "is_recording": True,
+                    "recording_id": recorder.recording_id,
+                    "capture_state": recorder.capture_state,
                     **dashboard.active(recorder),
                 }
             )
@@ -239,7 +241,7 @@ async def start_recording_scheduled_manual(channel_id: str) -> dict[str, Any]:
 
 
 @router.post("/channel/{channel_id}/stop")
-async def stop_recording_manual(channel_id: str) -> dict[str, str]:
+async def stop_recording_manual(channel_id: str, recording_id: str | None = None) -> dict[str, str]:
     """실행 중인 녹화 프로세스 강제 종료"""
     try:
         channel_id = validate_channel_key(channel_id)
@@ -248,6 +250,10 @@ async def stop_recording_manual(channel_id: str) -> dict[str, str]:
 
     recorder = RecorderManager.get_instance(channel_id)
     if recorder.is_recording:
+        if not recording_id or recording_id != recorder.recording_id:
+            raise HTTPException(status_code=409, detail="녹화 회차를 다시 확인하세요.")
+        if recorder.capture_state == "stopping":
+            return {"status": "stop_requested", "detail": "종료 중"}
         if recorder.process is None:
             if getattr(recorder, "restore_pending", False) is True:
                 return {"status": "unsupported", "detail": "프로세스 권한 확인 중 — 정지 보류"}
@@ -257,6 +263,16 @@ async def stop_recording_manual(channel_id: str) -> dict[str, str]:
                 "detail": "녹화 준비 또는 재연결 중지를 요청했습니다.",
             }
         await recorder.stop_record("사용자 강제 종료")
+        if recorder.recording_id == recording_id and recorder.stop_failed is True:
+            return {
+                "status": "stop_failed",
+                "detail": (
+                    "생성 시각 기록이 없어 안전하게 중지할 수 없습니다. 녹화 프로세스를 확인해 주세요."
+                    if recorder.process_created is None
+                    else "종료를 확인하지 못했습니다. 다시 중지해 주세요."
+                ),
+            }
+        return {"status": "stop_requested", "detail": "종료 중"}
     else:
         # 만약 녹화 중이 아닌데 세션이 꼬여있는 경우 방어
         from app.services.session_manager import SessionManager
@@ -264,5 +280,3 @@ async def stop_recording_manual(channel_id: str) -> dict[str, str]:
         SessionManager.end_session(channel_id)
         await broadcast_event("recording_stopped", {"id": channel_id})
         return {"status": "success", "code": "already_stopped"}
-
-    return {"status": "success"}

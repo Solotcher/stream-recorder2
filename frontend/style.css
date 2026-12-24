@@ -328,6 +328,33 @@ h3 {
 .table-container {
     overflow-x: auto;
 }
+.table-container:has(#activeJobsTbody) { container-type: inline-size; }
+#activeJobsTbody :is(.platform-name,.status-badge,.stop-capture,.rate-line,.metric) {
+    display: inline-block;
+    white-space: nowrap;
+}
+#activeJobsTbody .rate-line { display: block; }
+#activeJobsTbody .metric { margin-right: .65em; }
+#activeJobsTbody .storage-delay { color: var(--danger); }
+@container (min-width: 60rem) {
+    table:has(#activeJobsTbody) { table-layout: fixed; }
+    table:has(#activeJobsTbody) :is(th, td) { padding-inline: .5rem; }
+    table:has(#activeJobsTbody) th { white-space: nowrap; }
+    table:has(#activeJobsTbody) th:nth-child(1) { width: max(8%, 6rem); }
+    table:has(#activeJobsTbody) th:nth-child(2) { width: 12%; }
+    table:has(#activeJobsTbody) th:nth-child(4) { width: 10%; }
+    table:has(#activeJobsTbody) th:nth-child(5) { width: max(26%, 18rem); }
+    table:has(#activeJobsTbody) th:nth-child(6) { width: max(8%, 6rem); }
+    table:has(#activeJobsTbody) :is(th,td):is(:first-child,:last-child) { text-align: center; }
+    #activeJobsTbody .platform-name { display: block; margin-bottom: .4rem; }
+    #activeJobsTbody td:nth-child(2) strong {
+        display: block;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    #activeJobsTbody td:nth-child(2) strong:focus { white-space: normal; }
+}
 
 .recording-metrics, .recording-history {
     font-variant-numeric: tabular-nums;
@@ -362,6 +389,8 @@ h3 {
 #recordingNotice { color: var(--danger); }
 @media (max-width: 900px) {
     #recentRecordings li > :is(time, span) { grid-column: 1 / -1; }
+}
+@container (width < 60rem) {
     .table-container table:has(#activeJobsTbody) { min-width: 0; }
     table:has(#activeJobsTbody) thead { position: absolute; clip-path: inset(50%); }
     #activeJobsTbody tr { display: grid; padding-block: .5rem; border-bottom: 1px solid var(--rule); }
@@ -906,3 +935,4 @@ td, th { padding: 12px; }
     .header-actions { flex-wrap: wrap; }
     .quick-action-bar > * { min-width: 0; }
 }
+.btn.stop-capture { white-space: nowrap; color: var(--danger); padding: 3px 8px; }

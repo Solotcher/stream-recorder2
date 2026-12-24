@@ -1,5 +1,7 @@
 """녹화 제어와 독립적인 세션별 저장 속도와 최근 검사 결과."""
 
+import json
+import math
 import re
 import time
 from collections import deque
@@ -8,14 +10,38 @@ from threading import Lock
 
 from app.core.config import settings
 from scripts import media_integrity as integrity
+from scripts import recovery_job
 
 _history = deque(maxlen=10)
 _refresh = Lock()
+_processing = {}
+
+
+def begin_processing(result, name):
+    _processing[result.recording_id] = dict(
+        recording_id=result.recording_id,
+        path=name,
+        state="running",
+        kind="recovery",
+        phase="recovering",
+        updated_at=result.capture_ended_at,
+    )
+
+
+def processing_jobs():
+    return list(_processing.values())
+
+
+def finish_processing(result, name):
+    _processing.pop(result.recording_id, None)
+    remember(result, name)
 
 
 class Sampler:
-    previous = None
-    rate = None
+    def __init__(self):
+        self.samples = deque()
+        self.key = self.rate = None
+        self.delayed = False
 
     def sample(self, path, now):
         """현재 파일 크기와 초당 저장 바이트를 반환한다. 중복 조회는 표본을 유지한다."""
@@ -24,21 +50,26 @@ class Sampler:
                 raise ValueError
             stat = Path(path).stat()
         except (OSError, ValueError, TypeError):
-            self.previous = None
+            self.samples.clear()
+            self.delayed = False
             return None, None
         key = (path, stat.st_dev, stat.st_ino)
         size = stat.st_size
-        if self.previous:
-            old, last, at = self.previous
-            if old == key and size >= last:
-                if now - at < 1:
-                    return size, self.rate
-                self.rate = (size - last) / (now - at)
-            else:
-                self.rate = None
-        else:
-            self.rate = None
-        self.previous = key, size, now
+        if self.samples:
+            at, last = self.samples[-1]
+            if self.key != key or size < last or not 0 <= now - at <= 15:
+                self.samples.clear()
+            elif now - at < 1:
+                return size, self.rate
+        if not self.samples or size > self.samples[-1][1]:
+            self.last_growth = now
+        self.key = key
+        self.delayed = now - self.last_growth >= 30
+        self.samples.append((now, size))
+        while now - self.samples[0][0] > 15:
+            self.samples.popleft()
+        start, initial = self.samples[0]
+        self.rate = (size - initial) / (now - start) if now > start else None
         return size, self.rate
 
 
@@ -53,11 +84,20 @@ def metrics(recovery):
     count = getattr(recovery, "reconnects", None)
     gaps = recovery.gaps if isinstance(count, int) else []
     result = {"reconnects": count if isinstance(count, int) else None}
+    reason = getattr(recovery, "end_reason", None)
+    if isinstance(reason, str):
+        result["end_reason"] = reason
     for key in ("missing_seconds", "recovered_seconds", "remaining_seconds"):
         values = [gap.get(key) for gap in gaps]
         result[key] = (
             sum(values) if len(values) == result["reconnects"] and None not in values else None
         )
+    if (
+        not gaps
+        or reason in ("end_unknown", "reconnect_failed")
+        or getattr(recovery, "empty_retry", False)
+    ):
+        result["remaining_seconds"] = result["missing_seconds"] = None
     return result
 
 
@@ -66,7 +106,12 @@ def active(recorder):
     if not isinstance(sampler, Sampler):
         sampler = recorder.dashboard_sampler = Sampler()
     size, rate = sampler.sample(recorder.output_path, time.monotonic())
-    return dict(metrics(recorder.recovery), size_bytes=size, bytes_per_second=rate)
+    return dict(
+        metrics(recorder.recovery),
+        size_bytes=size,
+        bytes_per_second=rate,
+        storage_delayed=sampler.delayed,
+    )
 
 
 def remember(recorder, name):
@@ -83,8 +128,25 @@ def remember(recorder, name):
                 files.append((path, integrity._identity(path)))
             except integrity.ERRORS:
                 files.append((path, None))
-    row = dict(metrics(recovery), name=name, ended_at=time.time(), state=state)
-    _history.appendleft((row, files))
+    row = dict(
+        metrics(recovery),
+        name=name,
+        ended_at=getattr(recorder, "capture_ended_at", time.time()),
+        state=state,
+    )
+    if isinstance(getattr(recovery, "ticket", None), Path):
+        row["_ticket"] = recovery.ticket
+    rid = getattr(recorder, "recording_id", None)
+    if getattr(recorder, "restored_retry", False) is True:
+        row["state"] = "partial"
+        row["missing_seconds"] = row["remaining_seconds"] = None
+    with _refresh:
+        if rid:
+            for entry in list(_history):
+                if entry[0].get("_rid") == rid:
+                    _history.remove(entry)
+            row["_rid"] = rid
+        _history.appendleft((row, files))
 
 
 def _state(path, identity):
@@ -121,6 +183,47 @@ def _state(path, identity):
     return "unknown"
 
 
+def restore_recovery(root, active=()):
+    """재시작 후 티켓이 남은 최근 회차를 복원한다. 중단된 인계는 자동 재실행하지 않는다."""
+    store = Path(root) / ".integrity"
+    if store.is_symlink():
+        return
+    rows = []
+    for ticket in store.glob("*.*"):
+        if ticket.stem in active:
+            continue
+        if ticket.suffix not in (".recover", ".handoff", ".retry") or ticket.is_symlink():
+            continue
+        if ticket.suffix == ".retry" and any(
+            ticket.with_suffix(ext).exists() for ext in (".handoff", ".recover")
+        ):
+            continue
+        if ticket.suffix == ".handoff" and ticket.with_suffix(".recover").exists():
+            continue
+        try:
+            data = json.loads(ticket.read_text(encoding="ascii"))
+            ended = float(data["ended_at"])
+            if data["recording_id"] != ticket.stem or not math.isfinite(ended):
+                continue
+            rows.append(
+                dict(
+                    name="복구 작업",
+                    state="partial",
+                    ended_at=ended,
+                    end_reason=data.get("end_reason"),
+                    _ticket=ticket,
+                    _rid=ticket.stem,
+                )
+            )
+        except integrity.ERRORS:
+            continue
+    with _refresh:
+        seen = {row.get("_rid") for row, _ in _history}
+        for row in sorted(rows, key=lambda r: r["ended_at"]):
+            if row["_rid"] not in seen:
+                _history.appendleft((row, []))
+
+
 def recent():
     """검사 중인 항목만 갱신하고 확정된 결과는 다음 녹화와 분리한다."""
     with _refresh:
@@ -146,5 +249,11 @@ def _snapshot():
                 )
                 if s in states
             )
-        rows.append(row.copy())
+        public = row.copy()
+        public.pop("_rid", None)
+        ticket = public.pop("_ticket", None)
+        if ticket:
+            public["recovery_result"] = recovery_job.result(ticket)
+            public["missing_seconds"] = public["remaining_seconds"] = None
+        rows.append(public)
     return rows

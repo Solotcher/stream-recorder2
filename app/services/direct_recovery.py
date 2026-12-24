@@ -9,12 +9,14 @@ from uuid import uuid4
 
 from app.core.config import settings
 from app.core.logger import logger
+from app.services import recording_dashboard
 from app.services.storage_manager import StorageManager
 from app.utils import hls_gap
 from app.utils.recovery_parts import merge_recovery_parts, youtube_clock_evidence
 from app.utils.telegram_bot import send_error_alert
 from app.utils.youtube_retry import YOUTUBE_STALL
 from scripts import media_integrity as integrity
+from scripts import recovery_job
 
 DELAYS = (1, 2, 4)
 _PERMANENT = re.compile(rb"\b(?:401|403)\b|Permission denied|No space left|Error writing", re.I)
@@ -55,9 +57,12 @@ class DirectRecovery:
         self.deadline = time.monotonic() + seconds if seconds else None
         self.stop = asyncio.Event()
         self.status = "recording"
+        self.end_reason = None
         self.gaps = []
         self.reconnects = 0
         self.unresolved_stall = False
+        self.identities = {}
+        self.empty_retry = False
 
     def expired(self):
         return self.deadline is not None and time.monotonic() >= self.deadline
@@ -103,16 +108,24 @@ class DirectRecovery:
         for attempt, delay in enumerate(DELAYS, start=1):
             if self.stop.is_set() or self.expired():
                 return "stopped"
-            if not self.key or _PERMANENT.search(error) or parts[0] not in cmd:
+            query_only = getattr(manager, "session_platform", None) == "tiktok" and re.search(
+                rb"\b403\b", error
+            )
+            if not self.key or (_PERMANENT.search(error) and not query_only) or parts[0] not in cmd:
                 return "partial"
             meta = await self._check(delay)
             if self.stop.is_set() or self.expired() or not manager.is_recording:
                 return "stopped"
-            if meta.get("confirmed_end"):
+            if meta.get("confirmed_end") and broadcast_key(meta) in (None, self.key):
+                if query_only:
+                    self.end_reason = "confirmed_end"
+                    return "partial"
                 return "ended"
             if meta.get("status") != "OPEN":
+                self.end_reason = "end_unknown"
                 continue
-            if broadcast_key(meta) != self.key:
+            self.end_reason = "reconnect_failed"
+            if query_only or broadcast_key(meta) != self.key:
                 return "partial"
             if not StorageManager.check_disk_before_recording(channel_name=name):
                 return "partial"
@@ -122,6 +135,15 @@ class DirectRecovery:
                 return "stopped"
             manager.output_path = path
             self.reconnects += 1
+            if getattr(manager, "recovery", None) is self:
+                self.retry_marker = await asyncio.to_thread(
+                    recovery_job.save_retry,
+                    settings.OUTPUT_DIR,
+                    manager.recording_id,
+                    self.identities,
+                    path,
+                    self.reconnects,
+                )
             url = direct_playlist(retry)
             if meta.get("stream_url") and meta["stream_url"] != url:
                 url = None
@@ -131,27 +153,44 @@ class DirectRecovery:
                 code, error = await manager._execute_subprocess(retry, name)
                 manager.process = None
                 if os.path.isfile(path) and os.path.getsize(path):
+                    self.identities[path] = integrity._identity(path)
                     parts.append(path)
                     self.unresolved_stall = error.startswith(YOUTUBE_STALL)
                 else:
+                    self.empty_retry = True
                     self._protect_partial(path)
                     if error.startswith(YOUTUBE_STALL):
                         self.unresolved_stall = True
-            if attempt == len(DELAYS) and parts[-1] == path and code == 0:
-                return await self._last_exit(error)
+            for gap in self.gaps:
+                for piece in gap["parts"]:
+                    if piece in gap.get("identities", {}):
+                        self.identities[piece] = gap["identities"][piece]
+            if attempt == len(DELAYS):
+                if getattr(manager, "session_platform", None) == "tiktok":
+                    return await self._last_exit(
+                        error, query_on_failure=True, failed=code != 0 or parts[-1] != path
+                    )
+                if parts[-1] == path and code == 0:
+                    return await self._last_exit(error)
         return "stopped" if self.stop.is_set() or self.expired() else "partial"
 
-    async def _last_exit(self, error):
+    async def _last_exit(self, error, *, query_on_failure=False, failed=False):
         """마지막 수집 이후에는 방송 종료만 확인하고 추가 녹화하지 않는다."""
         if self.stop.is_set() or self.expired():
             return "stopped"
-        if self.unresolved_stall or _PERMANENT.search(error):
+        failed = failed or self.unresolved_stall or bool(_PERMANENT.search(error))
+        if failed and not query_on_failure:
             return "partial"
         meta = await self._check(0)
         if self.stop.is_set() or self.expired():
             return "stopped"
         if meta.get("confirmed_end") and broadcast_key(meta) in (None, self.key):
+            if failed:
+                self.end_reason = "confirmed_end"
+                return "partial"
             return "ended"
+        if meta.get("status") != "OPEN":
+            self.end_reason = "end_unknown"
         return "partial"
 
     @staticmethod
@@ -162,7 +201,56 @@ class DirectRecovery:
     async def finish(self, manager, cmd, name, code, error):
         parts = [manager.output_path]
         try:
-            await self._finish(manager, cmd, name, code, error, parts)
+            manager.process = None
+            self.identities[parts[0]] = integrity._identity(parts[0])
+            self.status = await self._attempts(manager, cmd, name, parts, error)
+            for path in parts:
+                if path not in self.identities:
+                    self.identities[path] = integrity._identity(path)
+            if self.status == "stopped":
+                self.end_reason = getattr(manager, "stop_reason", None) or (
+                    "user_stop" if self.stop.is_set() else "deadline"
+                )
+            elif self.status == "ended":
+                self.end_reason = "confirmed_end"
+            elif not self.end_reason:
+                self.end_reason = "reconnect_failed"
+            if self.unresolved_stall or self.empty_retry or not self._unchanged():
+                self.status = "partial"
+            manager.output_path = parts[0]
+            if (
+                len(parts) > 1
+                and self.status != "partial"
+                and getattr(manager, "recovery", None) is self
+            ):
+                ended = time.time()
+                self.ticket = await asyncio.to_thread(
+                    recovery_job.save_handoff,
+                    settings.OUTPUT_DIR,
+                    manager.recording_id,
+                    parts,
+                    self.end_reason,
+                    ended,
+                    self.identities,
+                )
+                manager = manager.detach_capture(parts, name, ended)
+                await manager.notify_detached(name)
+            await self._finish(manager, name, code, error, parts)
+            if hasattr(manager, "capture_ended_at") and (
+                self.status != "partial" or self.ticket.suffix == ".recover"
+            ):
+                try:
+                    self.ticket.with_suffix(".handoff").unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("완료된 인계 표식 정리 실패")
+                if self.status != "partial":
+                    self.ticket = None
+            hls_gap.finalize(self.gaps, self.status in ("ended", "stopped"))
+            if hasattr(self, "retry_marker"):
+                try:
+                    self.retry_marker.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("재접속 표식 정리 실패")
         except (Exception, asyncio.CancelledError):
             self.status = "partial"
             manager.blocked_broadcast = self.key
@@ -171,47 +259,88 @@ class DirectRecovery:
                     self._protect_partial(path)
             hls_gap.finalize(self.gaps, False)
             raise
-        hls_gap.finalize(self.gaps, self.status in ("ended", "stopped"))
+        finally:
+            if hasattr(manager, "capture_ended_at"):
+                recording_dashboard.finish_processing(manager, name)
         if self.gaps and self.status == "partial":
             losses = [g["remaining_seconds"] for g in self.gaps]
             total = "미상" if None in losses else f"{sum(losses):.2f}초"
             await send_error_alert(name, "부분 녹화", f"누락 시간 {total}, 원본 보존")
 
-    async def _finish(self, manager, cmd, name, code, error, parts):
-        manager.process = None
-        self.status = await self._attempts(manager, cmd, name, parts, error)
-        if self.unresolved_stall:
-            self.status = "partial"
-        manager.output_path = parts[0]
+    def _unchanged(self):
+        try:
+            return all(
+                not os.path.islink(p) and integrity._identity(p) == identity
+                for p, identity in self.identities.items()
+            )
+        except integrity.ERRORS:
+            return False
+
+    async def _finish(self, manager, name, code, error, parts):
         if len(parts) > 1 and self.status != "partial":
             target = sibling(parts[0], "recovered")
-            if await asyncio.to_thread(merge_recovery_parts, parts, target):
+            joined = self._unchanged() and await asyncio.to_thread(
+                merge_recovery_parts, parts, target
+            )
+            if not self._unchanged():
+                self.status = "partial"
+                if joined:
+                    self._protect_partial(target)
+            elif joined:
                 manager.output_path = target
             else:
                 self.status = "partial"
+                if (
+                    hasattr(manager, "capture_ended_at")
+                    and manager.session_platform == "chzzk"
+                    and self.key
+                    and self.reconnects == len(parts) - 1
+                    and not any(
+                        g.get("parts")
+                        or g.get("duplicates")
+                        or g.get("reason") == "overlap"
+                        or g.get("missing_seconds") is not None
+                        for g in self.gaps
+                    )
+                ):
+                    await self._queue_reset(manager, parts)
+                    return
         if self.status == "partial":
             for path in parts:
                 self._protect_partial(path)
             manager.blocked_broadcast = self.key
             logger.warning(f"[{name}] 부분 녹화: 원본 {len(parts)}개 보존, 정상 후처리 보류")
             return
-        if len(parts) > 1:
+        if len(parts) > 1 and not await asyncio.to_thread(
+            integrity.finish,
+            settings.OUTPUT_DIR,
+            parts,
+            manager.output_path,
+            retain=True,
+            expected=self.identities,
+        ):
+            self.status = "partial"
             for path in parts:
-                if not integrity.protect(settings.OUTPUT_DIR, path, "pending"):
-                    self.status = "partial"
-                    manager.blocked_broadcast = self.key
-                    logger.warning("[%s] 복구 파트 보호 기록 실패: 원본 유지 및 후처리 보류", name)
-                    integrity.protect(settings.OUTPUT_DIR, manager.output_path, "partial")
-                    return
-            if not await asyncio.to_thread(
-                integrity.finish, settings.OUTPUT_DIR, parts, manager.output_path, retain=True
-            ):
-                self.status = "partial"
-                integrity.protect(settings.OUTPUT_DIR, manager.output_path, "partial")
-                return
+                self._protect_partial(path)
+            integrity.protect(settings.OUTPUT_DIR, manager.output_path, "partial")
+            return
         evidence = (
             youtube_clock_evidence(error)
             if len(parts) == 1 and manager.session_platform == "youtube"
             else b""
         )
         await manager._handle_completion(code, evidence, name)
+
+    async def _queue_reset(self, manager, parts):
+        ticket = await asyncio.to_thread(
+            recovery_job.enqueue_recovery,
+            settings.OUTPUT_DIR,
+            manager.recording_id,
+            parts,
+            self.end_reason,
+            manager.capture_ended_at,
+            self.identities,
+        )
+        self.ticket = ticket
+        if not settings.REMUXER_ENABLED:
+            await asyncio.to_thread(recovery_job.resume_pending, settings.OUTPUT_DIR)

@@ -37,7 +37,7 @@ def _save_pids(data: dict) -> None:
         logger.error(f"PID 파일 저장 실패: {e}")
 
 
-def register_process(channel_id: str, pid: int, metadata: dict) -> None:
+def register_process(channel_id: str, pid: int, metadata: dict) -> float | None:
     data = _load_pids()
     data[channel_id] = {"pid": pid, "metadata": metadata}
     try:
@@ -46,6 +46,7 @@ def register_process(channel_id: str, pid: int, metadata: dict) -> None:
         logger.warning(f"[{channel_id}] PID={pid} 시작 시간 확인 불가")
     _save_pids(data)
     logger.info(f"프로세스 상태 저장됨: [{channel_id}] PID={pid}")
+    return data[channel_id].get("created")
 
 
 def unregister_process(channel_id: str) -> None:

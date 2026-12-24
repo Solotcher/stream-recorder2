@@ -139,7 +139,7 @@ class TikTokExtractor(BaseExtractor):
                 return None
             user = data.get("data", {}).get("user", {})
             status = user.get("status")
-            if status is None:
+            if type(status) is not int or status not in (2, 4):
                 return None
 
             room_id = str(user.get("roomId") or "")
