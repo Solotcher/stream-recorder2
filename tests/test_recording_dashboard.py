@@ -77,6 +77,21 @@ def test_restore_interrupted_and_waiting(history, tmp_path, monkeypatch):
     assert runs == [tickets[1]]
 
 
+def test_local_queue_prioritizes_capture_time(tmp_path, monkeypatch):
+    import json
+
+    from scripts import recovery_job as jobs
+
+    store = tmp_path / ".integrity"
+    store.mkdir()
+    for i in [2, 1]:
+        (store / (str(i) * 32 + ".recover")).write_text(json.dumps(dict(ended_at=i)))
+    runs = []
+    monkeypatch.setattr(jobs, "run_recovery", lambda root, p: runs.append(p.stem[0]))
+    jobs.resume_pending(tmp_path)
+    assert runs == ["1", "2"]
+
+
 def test_recent(history):
     for n in range(11):
         history.recovery = SimpleNamespace(status="partial", reconnects=1, gaps=[])

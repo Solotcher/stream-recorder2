@@ -92,7 +92,11 @@ def metrics(recovery):
         result[key] = (
             sum(values) if len(values) == result["reconnects"] and None not in values else None
         )
-    if not gaps or reason in ("end_unknown", "reconnect_failed"):
+    if (
+        not gaps
+        or reason in ("end_unknown", "reconnect_failed")
+        or getattr(recovery, "empty_retry", False)
+    ):
         result["remaining_seconds"] = result["missing_seconds"] = None
     return result
 
@@ -176,7 +180,11 @@ def restore_recovery(root):
         return
     rows = []
     for ticket in store.glob("*.*"):
-        if ticket.suffix not in (".recover", ".handoff") or ticket.is_symlink():
+        if ticket.suffix not in (".recover", ".handoff", ".retry") or ticket.is_symlink():
+            continue
+        if ticket.suffix == ".retry" and any(
+            ticket.with_suffix(ext).exists() for ext in (".handoff", ".recover")
+        ):
             continue
         if ticket.suffix == ".handoff" and ticket.with_suffix(".recover").exists():
             continue

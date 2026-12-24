@@ -409,6 +409,7 @@ class TestRecorderStartStop:
             await r.stop_record("reuse")
         other.send_signal.assert_not_called()
         r.process.kill.assert_not_called()
+        assert r.capture_state != "stopping"
 
     @pytest.mark.asyncio
     async def test_kill_process_tree_nosuchprocess(self):
@@ -629,4 +630,25 @@ async def test_empty_retry_before_confirmed_end(tmp_path, monkeypatch):
     )
     await rec.finish(manager, [str(src)], "demo", 0, b"")
     assert rec.status == "partial"
+    assert rec.end_reason == "confirmed_end"
     manager._handle_completion.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tiktok_last_retry_queries_end_even_after_403(tmp_path, monkeypatch):
+    from app.services import direct_recovery as dr
+    from app.services.recorder import RecorderManager
+
+    monkeypatch.setattr(dr.settings, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(dr, "DELAYS", (0,))
+    monkeypatch.setattr(dr.StorageManager, "check_disk_before_recording", lambda **kw: True)
+    manager = RecorderManager("test")
+    manager.try_mark_recording()
+    manager.session_platform = "tiktok"
+    rec = dr.DirectRecovery("one", None, None)
+    rec._check = AsyncMock(side_effect=[{"status": "OPEN", "broadcast_id": "one"}, {}])
+    manager._execute_subprocess = AsyncMock(return_value=(1, b"HTTP 403"))
+    first = str(tmp_path / "first.mp4")
+    assert await rec._attempts(manager, [first], "test", [first], b"") == "partial"
+    assert rec._check.await_count == 2
+    assert rec.end_reason == "end_unknown"

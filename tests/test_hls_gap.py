@@ -174,6 +174,15 @@ def test_direct_requires_ts_and_explicit_source(cmd, expected):
     assert direct_playlist(cmd) == expected
 
 
+def test_gap_identity_at_publication(tmp_path):
+    original = tmp_path / "temp"
+    original.write_bytes(b"sample")
+    report = {"saved": []}
+    gap._save(tmp_path, tmp_path / "current.ts", original, report)
+    path = report["saved"][0]
+    assert report["identities"][path] == gap.integrity._identity(path)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "failed", "cancelled"])
 async def test_dashboard_gap_requires_verified_merge(tmp_path, monkeypatch, valid_media, outcome):

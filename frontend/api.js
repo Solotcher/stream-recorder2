@@ -277,7 +277,7 @@ function renderHistory(rows, seconds) {
         state.dataset.result = row.state;
         const reason = {end_unknown: '종료 확인 불가 · 원본 보존', reconnect_failed: '재연결 실패',
             user_stop: '사용자 중지', deadline: '예약 시간 종료', confirmed_end: '방송 종료 확인'}[row.end_reason];
-        const recovery = {waiting: '병합 대기', needs_review: '복구 확인 필요 · 원본 보존',
+        const recovery = {waiting: '병합 대기', running: '복구 진행 중', needs_review: '복구 확인 필요 · 원본 보존',
             joined_partial: 'MP4 생성 완료 · 실제 누락 미상'}[row.recovery_result];
         detail.textContent = [reason, recovery, recoveryText(row)].filter(Boolean).join(' · ');
         item.append(name, state, time, detail);
@@ -353,7 +353,7 @@ async function loadJobs() {
                 <td>${escapeHtml(ch.title) || '<span style="color:var(--text-secondary)">제목 없음</span>'}</td>
                 <td>${escapeHtml(ch.category) || '<span style="color:var(--text-secondary)">-</span>'}</td>
                 <td>
-                    <span class="tally-dot" aria-hidden="true"></span> ${ch.capture_state === 'stopping' ? '종료 중' : ch.capture_state === 'reconnecting' ? '재연결 중' : ch.capture_state === 'preparing' ? '준비 중' : '녹화 중'}
+                    <span class="tally-dot" aria-hidden="true"></span> ${ch.capture_state === 'stop_failed' ? '중지 실패 · 재시도 필요' : ch.capture_state === 'stopping' ? '종료 중' : ch.capture_state === 'reconnecting' ? '재연결 중' : ch.capture_state === 'preparing' ? '준비 중' : '녹화 중'}
                     <time data-started="${escapeHtml(ch.started_at)}">${elapsedTime(ch.started_at)}</time>
                     <span class="file-size">${storageText(ch.size_bytes)}</span>
                 </td><td>

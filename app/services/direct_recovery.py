@@ -135,6 +135,15 @@ class DirectRecovery:
                 return "stopped"
             manager.output_path = path
             self.reconnects += 1
+            if getattr(manager, "recovery", None) is self:
+                self.retry_marker = await asyncio.to_thread(
+                    recovery_job.save_retry,
+                    settings.OUTPUT_DIR,
+                    manager.recording_id,
+                    self.identities,
+                    path,
+                    self.reconnects,
+                )
             url = direct_playlist(retry)
             if meta.get("stream_url") and meta["stream_url"] != url:
                 url = None
@@ -152,20 +161,33 @@ class DirectRecovery:
                     self._protect_partial(path)
                     if error.startswith(YOUTUBE_STALL):
                         self.unresolved_stall = True
-            if attempt == len(DELAYS) and parts[-1] == path and code == 0:
-                return await self._last_exit(error)
+            for gap in self.gaps:
+                for piece in gap["parts"]:
+                    if piece in gap.get("identities", {}):
+                        self.identities[piece] = gap["identities"][piece]
+            if attempt == len(DELAYS):
+                if getattr(manager, "session_platform", None) == "tiktok":
+                    return await self._last_exit(
+                        error, query_on_failure=True, failed=code != 0 or parts[-1] != path
+                    )
+                if parts[-1] == path and code == 0:
+                    return await self._last_exit(error)
         return "stopped" if self.stop.is_set() or self.expired() else "partial"
 
-    async def _last_exit(self, error):
+    async def _last_exit(self, error, *, query_on_failure=False, failed=False):
         """마지막 수집 이후에는 방송 종료만 확인하고 추가 녹화하지 않는다."""
         if self.stop.is_set() or self.expired():
             return "stopped"
-        if self.unresolved_stall or _PERMANENT.search(error):
+        failed = failed or self.unresolved_stall or bool(_PERMANENT.search(error))
+        if failed and not query_on_failure:
             return "partial"
         meta = await self._check(0)
         if self.stop.is_set() or self.expired():
             return "stopped"
         if meta.get("confirmed_end") and broadcast_key(meta) in (None, self.key):
+            if failed:
+                self.end_reason = "confirmed_end"
+                return "partial"
             return "ended"
         if meta.get("status") != "OPEN":
             self.end_reason = "end_unknown"
@@ -195,8 +217,6 @@ class DirectRecovery:
                 self.end_reason = "reconnect_failed"
             if self.unresolved_stall or self.empty_retry or not self._unchanged():
                 self.status = "partial"
-                if self.empty_retry:
-                    self.end_reason = "reconnect_failed"
             manager.output_path = parts[0]
             if (
                 len(parts) > 1
@@ -226,6 +246,11 @@ class DirectRecovery:
                 if self.status != "partial":
                     self.ticket = None
             hls_gap.finalize(self.gaps, self.status in ("ended", "stopped"))
+            if hasattr(self, "retry_marker"):
+                try:
+                    self.retry_marker.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("재접속 표식 정리 실패")
         except (Exception, asyncio.CancelledError):
             self.status = "partial"
             manager.blocked_broadcast = self.key
@@ -286,20 +311,19 @@ class DirectRecovery:
             manager.blocked_broadcast = self.key
             logger.warning(f"[{name}] 부분 녹화: 원본 {len(parts)}개 보존, 정상 후처리 보류")
             return
-        if len(parts) > 1:
+        if len(parts) > 1 and not await asyncio.to_thread(
+            integrity.finish,
+            settings.OUTPUT_DIR,
+            parts,
+            manager.output_path,
+            retain=True,
+            expected=self.identities,
+        ):
+            self.status = "partial"
             for path in parts:
-                if not integrity.protect(settings.OUTPUT_DIR, path, "pending"):
-                    self.status = "partial"
-                    manager.blocked_broadcast = self.key
-                    logger.warning("[%s] 복구 파트 보호 기록 실패: 원본 유지 및 후처리 보류", name)
-                    integrity.protect(settings.OUTPUT_DIR, manager.output_path, "partial")
-                    return
-            if not await asyncio.to_thread(
-                integrity.finish, settings.OUTPUT_DIR, parts, manager.output_path, retain=True
-            ):
-                self.status = "partial"
-                integrity.protect(settings.OUTPUT_DIR, manager.output_path, "partial")
-                return
+                self._protect_partial(path)
+            integrity.protect(settings.OUTPUT_DIR, manager.output_path, "partial")
+            return
         evidence = (
             youtube_clock_evidence(error)
             if len(parts) == 1 and manager.session_platform == "youtube"
@@ -319,4 +343,4 @@ class DirectRecovery:
         )
         self.ticket = ticket
         if not settings.REMUXER_ENABLED:
-            await asyncio.to_thread(recovery_job.run_recovery, settings.OUTPUT_DIR, ticket)
+            await asyncio.to_thread(recovery_job.resume_pending, settings.OUTPUT_DIR)

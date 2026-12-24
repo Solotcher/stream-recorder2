@@ -581,7 +581,15 @@ def finish_generated(root, sources, target, **kwargs):
 
 
 def finish(
-    root, sources, target, *, retain=False, require_audio=False, on_phase=None, on_progress=None
+    root,
+    sources,
+    target,
+    *,
+    retain=False,
+    require_audio=False,
+    on_phase=None,
+    on_progress=None,
+    expected=None,
 ):
     """모든 입력과 결과가 동일한 상태로 검사를 통과해야 해제한다."""
     paths = list(dict.fromkeys(Path(p) for p in [*sources, target]))
@@ -590,8 +598,14 @@ def finish(
         with ExitStack() as stack:
             if not all(stack.enter_context(claim(root, p)) for p in paths):
                 return False
+            if expected is not None and any(
+                expected.get(str(p)) != _identity(p) for p in paths if p != target
+            ):
+                return False
             for p in paths:
                 old = _read(root, p)
+                if expected is not None and p != target and old.get("phase") == "recording":
+                    _write(root, p, phase="pending", identity=expected[str(p)])
                 if (
                     p != target
                     and old.get("phase") == "held"
@@ -613,6 +627,10 @@ def finish(
                     on_progress,
                 )
             )
+            if expected is not None and any(
+                expected.get(str(p)) != _identity(p) for p in paths if p != target
+            ):
+                return False
             if any(r["state"] != "ok" for r in results) or not all(
                 _matches(root, p, "held") for p in paths
             ):

@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -12,6 +13,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from scripts import media_integrity as mi
 
 logger = logging.getLogger(__name__)
+_local_queue = threading.Lock()
 
 
 def _publish(path, data):
@@ -23,6 +25,32 @@ def _publish(path, data):
         os.link(tmp.name, path)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
+
+
+def save_retry(root, rid, identities, current, count):
+    """재접속 프로세스를 시작하기 전에 완료된 파트와 다음 경로를 남긴다."""
+    if not re.fullmatch("[0-9a-f]{32}", rid):
+        raise ValueError("회차 정보 오류")
+    marker = Path(root) / ".integrity" / (rid + ".retry")
+    entries = [
+        dict(source=mi._record(root, p)[1], identity=identity) for p, identity in identities.items()
+    ]
+    relative = mi._record(root, current)[1]
+    with NamedTemporaryFile(dir=marker.parent, mode="w", delete=False) as f:
+        json.dump(
+            dict(
+                recording_id=rid,
+                parts=entries,
+                current=relative,
+                reconnects=count,
+                ended_at=os.stat(next(iter(identities))).st_mtime,
+            ),
+            f,
+        )
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, marker)
+    return marker
 
 
 def save_handoff(root, rid, parts, reason, ended, identities):
@@ -62,13 +90,42 @@ def enqueue_recovery(root, rid, parts, reason, ended, expected=None):
     return ticket
 
 
+def _target(root, ticket, data):
+    first = root / data["parts"][0]["source"]
+    mi._record(root, first)
+    return first.with_name(f"{first.stem}-recovered-{ticket.stem}.mp4")
+
+
+def _published(ticket):
+    root = ticket.parent.parent
+    try:
+        data = json.loads(ticket.read_text("ascii"))
+        saved = json.loads(ticket.with_suffix(".joined").read_text("ascii"))
+        target = _target(root, ticket, data)
+        report = target.with_suffix(".segments.json")
+        return (
+            not report.is_symlink()
+            and mi._read(root, target).get("phase") == "partial"
+            and mi._identity(target) == saved["media"]
+            and mi._identity(report) == saved["report"]
+        )
+    except (*mi.ERRORS, IndexError, AttributeError):
+        return False
+
+
 def result(ticket):
-    if ticket.suffix == ".handoff":
+    if ticket.suffix in (".handoff", ".retry"):
         return "needs_review"
     if ticket.with_suffix(".joined").is_file():
-        return "joined_partial"
+        return "joined_partial" if _published(ticket) else "needs_review"
     if ticket.with_suffix(".started").exists():
-        return "needs_review"
+        try:
+            with mi._lock(ticket.with_suffix(".running")):
+                return "needs_review"
+        except BlockingIOError:
+            return "running"
+        except OSError:
+            return "needs_review"
     return "waiting"
 
 
@@ -77,14 +134,25 @@ def pending(root):
     if store.is_symlink():
         return
     for ticket in store.glob("*.recover"):
-        if not ticket.is_symlink() and result(ticket) == "waiting":
+        if (
+            not ticket.is_symlink()
+            and not ticket.with_suffix(".started").exists()
+            and not ticket.with_suffix(".joined").exists()
+        ):
             yield ticket
 
 
 def resume_pending(root):
     """독립 실행 시 미착수 티켓만 순서대로 재개한다."""
-    for ticket in sorted(pending(root), key=lambda p: p.stat().st_mtime_ns):
-        run_recovery(root, ticket)
+    with _local_queue:
+        waiting = []
+        for ticket in pending(root):
+            try:
+                waiting.append((float(json.loads(ticket.read_text("ascii"))["ended_at"]), ticket))
+            except mi.ERRORS:
+                logger.warning("인계 시각 확인 실패")
+        for _, ticket in sorted(waiting):
+            run_recovery(root, ticket)
 
 
 def _inputs(root, data, stack):
@@ -141,7 +209,7 @@ def _report(data, plan):
 def _join(root, ticket, data, paths):
     from app.utils import reset_timeline as rt
 
-    target = paths[0].with_name(f"{paths[0].stem}-recovered-{ticket.stem}.mp4")
+    target = _target(root, ticket, data)
     report = target.with_suffix(".segments.json")
     if target.exists() or report.exists() or mi._read(root, target):
         raise ValueError("결과 충돌")
@@ -175,11 +243,12 @@ def run_recovery(root, ticket):
             raise ValueError("잘못된 인계 경로")
         if result(ticket) != "waiting":
             return result(ticket)
-        _publish(ticket.with_suffix(".started"), {})
-        data = json.loads(ticket.read_text(encoding="ascii"))
-        if data["recording_id"] != ticket.stem:
-            raise ValueError("다른 회차")
         with ExitStack() as stack:
+            stack.enter_context(mi._lock(ticket.with_suffix(".running")))
+            _publish(ticket.with_suffix(".started"), {})
+            data = json.loads(ticket.read_text(encoding="ascii"))
+            if data["recording_id"] != ticket.stem:
+                raise ValueError("다른 회차")
             _join(root, ticket, data, _inputs(root, data, stack))
         return "joined_partial"
     except (*mi.ERRORS, IndexError, AttributeError) as exc:

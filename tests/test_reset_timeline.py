@@ -66,6 +66,25 @@ def test_ambiguous_overlap_is_held(clips):
         rt.plan_join((part, part))
 
 
+def test_duplicate_presentation_with_valid_decode_order(clips, monkeypatch):
+    packets = rt._packets
+
+    def shifted(path):
+        previous = None
+        count = 0
+        for packet in packets(path):
+            if packet["stream_index"] == "0":
+                count += 1
+                if count == 12:
+                    packet["pts_time"] = previous
+                previous = packet["pts_time"]
+            yield packet
+
+    monkeypatch.setattr(rt, "_packets", shifted)
+    with pytest.raises(ValueError):
+        rt.inspect_part(clips[0])
+
+
 def test_middle_pts_change_is_rejected(clips, tmp_path, monkeypatch):
     target = tmp_path / "joined.mp4"
     plan = rt.plan_join(tuple(rt.inspect_part(p) for p in clips))
@@ -138,3 +157,5 @@ def test_recovery_publish_once(clips, tmp_path):
     assert report["segments"][1]["evidence"] == "start_jump"
     assert all(not mi.can_release(tmp_path, p) for p in [*clips, target])
     assert len(list(tmp_path.glob("*.mp4"))) == 1
+    target.unlink()
+    assert jobs.result(ticket) == "needs_review"

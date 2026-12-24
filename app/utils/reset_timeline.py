@@ -1,6 +1,7 @@
 """동일 회차의 MP4 시간축 초기화 후보를 패킷 단위로 검증한다."""
 
 import hashlib
+import heapq
 import os
 import subprocess
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ _CODEC = (
     "sample_rate",
     "channels",
     "channel_layout",
+    "time_base",
     "extradata_hash",
 )
 
@@ -55,7 +57,7 @@ class PartTiming:
     hashes: tuple
 
 
-def _packets(path):
+def _packets(path, *options):
     fields = "stream_index,pts_time,dts_time,duration_time,flags,data_hash"
     with TemporaryFile() as data, TemporaryFile() as errors:
         subprocess.run(
@@ -66,6 +68,7 @@ def _packets(path):
                 "-protocol_whitelist",
                 "file",
                 "-show_packets",
+                *options,
                 "-show_entries",
                 f"packet={fields}",
                 "-show_data_hash",
@@ -90,6 +93,33 @@ def _packets(path):
             )
 
 
+def _last_duration(path, stream, packet):
+    # 일부 ffprobe는 MP4 편집 목록의 시작 지연을 마지막 샘플에서 다시 뺀다.
+    start = float(stream["start_time"])
+    end = float(packet["dts_time"]) + float(packet["duration_time"])
+    if start <= 0 or abs(end - float(stream["duration"])) > 0.00005:
+        return
+    last = None
+    count = 0
+    for raw in _packets(path, "-ignore_editlist", "1", "-select_streams", str(stream["index"])):
+        last = raw
+        count += 1
+    if (
+        last
+        and count == int(stream["nb_frames"])
+        and last["data_hash"] == packet["data_hash"]
+        and abs(float(last["duration_time"]) - float(packet["duration_time"]) - start) <= 0.00005
+    ):
+        packet["duration_time"] = last["duration_time"]
+
+
+def _present(queue, previous):
+    start, length = heapq.heappop(queue)
+    if previous is not None and abs(start - previous) > 0.00005:
+        raise ValueError("표시 시각 중복 또는 공백")
+    return start + length
+
+
 def inspect_part(path: Path, hashes=None, observe=None) -> PartTiming:
     meta = _probe(
         path,
@@ -107,9 +137,16 @@ def inspect_part(path: Path, hashes=None, observe=None) -> PartTiming:
         raise ValueError("지원하지 않는 컨테이너 또는 트랙")
     tracks = tuple(Track(tuple(s.get(k) for k in _CODEC)) for s in streams)
     hashes = hashes or [hashlib.sha256() for _ in tracks]
+    queues = [[], []]
+    ends = [None, None]
     for packet in _packets(path):
         index = int(packet["stream_index"])
+        if observe and tracks[index].count + 1 == int(streams[index].get("nb_frames", 0)):
+            _last_duration(path, streams[index], packet)
         tracks[index].add(packet)
+        heapq.heappush(queues[index], (float(packet["pts_time"]), float(packet["duration_time"])))
+        if len(queues[index]) > 32:
+            ends[index] = _present(queues[index], ends[index])
         if observe:
             observe(
                 index,
@@ -118,6 +155,9 @@ def inspect_part(path: Path, hashes=None, observe=None) -> PartTiming:
                 float(packet["duration_time"]),
             )
         hashes[index].update(bytes.fromhex(packet["data_hash"].split(":")[1]))
+    for i, queue in enumerate(queues):
+        while queue:
+            ends[i] = _present(queue, ends[i])
     video, audio = tracks
     if not all(t.count and t.codec[-1] for t in tracks):
         raise ValueError("트랙 정보 부족")

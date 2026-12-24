@@ -97,6 +97,9 @@ class RecorderManager:
                 manager.process_created = info.get("created")
                 manager.recording_id = meta.get("recording_id") or manager.recording_id
                 manager.session_broadcast_id = meta.get("broadcast_id")
+                manager.restored_retry = bool(meta.get("retry")) or os.path.basename(
+                    meta.get("output_path") or ""
+                ).startswith("retry-")
                 manager.session_platform = meta.get("platform", "unknown")
                 manager.session_channel_name = meta.get("name", ch_id)
                 manager.session_title = meta.get("title", "")
@@ -139,7 +142,11 @@ class RecorderManager:
         name = self.session_channel_name
         token = set_trace_id(f"REC-{self.channel_id}-RESTORED")
         try:
-            if self.process is not None and _is_valid_recording(self.output_path):
+            if self.restored_retry:
+                if self.output_path:
+                    integrity.protect(settings.OUTPUT_DIR, self.output_path, "partial")
+                self.blocked_broadcast = self.session_broadcast_id
+            elif self.process is not None and _is_valid_recording(self.output_path):
                 await self._handle_completion(None, b"", name)
         except Exception as exc:
             self._handle_record_error(name, exc)
@@ -152,6 +159,7 @@ class RecorderManager:
         self.recording_id = uuid4().hex
         self.restore_pending = self._restored = False
         self.process: Any = None
+        self.restored_retry = self.stop_failed = False
         self.process_created = None
         self.stop_reason = None
         self.recovery = None
@@ -189,6 +197,8 @@ class RecorderManager:
 
     @property
     def capture_state(self) -> str:
+        if self.stop_failed:
+            return "stop_failed"
         if self._stop_requested:
             return "stopping"
         if self.process is not None:
@@ -203,6 +213,7 @@ class RecorderManager:
         self.recording_id = uuid4().hex
         self.session_owner = object()
         self.stop_reason = self.process_created = None
+        self.stop_failed = self.restored_retry = False
         self.dashboard_sampler = None
         # 새 세션 시작 — 이전 세션의 정지 의도 플래그를 해제한다.
         self._stop_requested = False
@@ -432,6 +443,7 @@ class RecorderManager:
         meta_info = {
             "recording_id": self.recording_id,
             "broadcast_id": self.session_broadcast_id,
+            "retry": bool(self.recovery and self.recovery.reconnects),
             "platform": self.session_platform,
             "name": channel_name,
             "title": self.session_title,
@@ -439,9 +451,11 @@ class RecorderManager:
             "output_path": self.output_path,
             "part": self.session_part,
         }
-        register_process(self.channel_id, self.process.pid, meta_info)
+        registered = register_process(self.channel_id, self.process.pid, meta_info)
+        if self.process_created is None:
+            self.process_created = registered
         if self._stop_requested and self.process.returncode is None:
-            await self._kill_process_tree(channel_name)
+            self.stop_failed = not await self._kill_process_tree(channel_name)
 
         try:
             if self.session_platform == "youtube" and self.output_path:
@@ -559,6 +573,7 @@ class RecorderManager:
         # stderr tail의 우연한 재시도 문구(403 등)로 재시작하지 못하게 막는다
         # (T3 보강 — '_SIGTERM received' 마커는 SIGKILL에서 남지 않음, Task 8 실측).
         self.stop_reason = self.stop_reason or reason
+        self.stop_failed = False
         self._stop_requested = True
         if self.session_broadcast_id:
             self.blocked_broadcast = self.session_broadcast_id
@@ -577,6 +592,9 @@ class RecorderManager:
             logger.info(f"[{channel_name}] 녹화 프로세스 트리를 강제 종료합니다.")
             process = self.process
             verified = await self._kill_process_tree(channel_name)
+            if not verified and self.process is process and self.is_recording:
+                self.stop_failed = True
+                return
             if verified and self.process is process:
                 await self._async_safe_kill(channel_name)
         finally:

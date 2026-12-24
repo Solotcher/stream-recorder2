@@ -56,6 +56,24 @@ def test_reattach_isolates_denied_and_rejects_reused_pid(monkeypatch):
     assert restored.recording_id == "run" and restored.session_broadcast_id == "live"
 
 
+async def test_retry_reattach_never_releases_last_part(tmp_path, monkeypatch, valid_media):
+    from app.services.recorder import RecorderManager
+    from scripts import media_integrity as mi
+
+    path = tmp_path / "retry.ts"
+    assert mi.protect(tmp_path, path, "recording")
+    path.write_bytes(b"x" * 8192)
+    rec = RecorderManager("restored")
+    rec.process = Mock()
+    rec.output_path = str(path)
+    rec.restored_retry = True
+    rec._handle_completion = AsyncMock()
+    monkeypatch.setattr(rec, "_finalize_recording", AsyncMock())
+    await rec._finish_restored()
+    rec._handle_completion.assert_not_awaited()
+    assert mi._read(tmp_path, path)["phase"] == "partial"
+
+
 async def test_pending_stop_waits_for_permission(monkeypatch):
     from app.api import recordings
     from app.services.recorder import RecorderManager

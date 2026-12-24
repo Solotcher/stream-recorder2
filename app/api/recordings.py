@@ -263,6 +263,11 @@ async def stop_recording_manual(channel_id: str, recording_id: str | None = None
                 "detail": "녹화 준비 또는 재연결 중지를 요청했습니다.",
             }
         await recorder.stop_record("사용자 강제 종료")
+        if recorder.recording_id == recording_id and recorder.stop_failed is True:
+            return {
+                "status": "stop_failed",
+                "detail": "프로세스 신원을 확인하지 못했습니다. 다시 중지해 주세요.",
+            }
         return {"status": "stop_requested", "detail": "종료 중"}
     else:
         # 만약 녹화 중이 아닌데 세션이 꼬여있는 경우 방어
