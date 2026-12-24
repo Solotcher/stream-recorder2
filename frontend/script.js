@@ -17,6 +17,7 @@ import {
     fetchRemuxJobs,
     retryRemuxJob,
     retryAllRemuxJobs,
+    dismissFailures,
     fetchSummary,
     updateTimers
 } from './api.js';
@@ -123,6 +124,9 @@ function bindEvents() {
         if (retryJobBtn) return retryRemuxJob(retryJobBtn.dataset.path);
 
         if (e.target.closest('#btn_retry_all_jobs')) return retryAllRemuxJobs();
+        if (e.target.closest('#dismiss-failures')) return dismissFailures();
+        const dismiss = e.target.closest('[data-action="dismiss-failure"]');
+        if (dismiss) return dismissFailures(dismiss.dataset.failureId);
     });
 
     // 채널 목록 화질 변경 (api.js에서 주입되는 select)

@@ -8,6 +8,7 @@ POST /remux/retry  — .ts는 리먹서 명령 큐(LPUSH), .webm은 변환 Celer
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -15,7 +16,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
-from app.api.schemas import RemuxRetryRequest
+from app.api.schemas import FailureSelection, RemuxRetryRequest
 from app.core.logger import logger
 from scripts.media_integrity import PROGRESS_FIELDS
 
@@ -99,18 +100,69 @@ async def _scan_remuxer_status() -> list[dict] | None:
         return None
 
 
+def _digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+_DISMISS = """
+if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+return 1
+"""
+
+
+@router.post("/remux/failures/dismiss")
+async def dismiss_failures(items: list[FailureSelection]):
+    """확인한 버전만 숨기고 재시도 횟수와 예약은 유지한다."""
+    if not items or len(items) > 500:
+        raise HTTPException(status_code=422, detail="1~500건을 선택하세요.")
+    client = _get_redis()
+    dismissed = errors = 0
+    try:
+        raw = await client.hgetall(REMUXER_FAILURES_KEY)
+        paths = {_digest(path): path for path in raw}
+        for item in items:
+            path = paths.get(item.failure_id)
+            if path is None or _digest(raw[path]) != item.version:
+                continue
+            try:
+                record = json.loads(raw[path])
+                if not record.get("dismissed"):
+                    record["dismissed"] = True
+                    dismissed += await client.eval(
+                        _DISMISS, 1, REMUXER_FAILURES_KEY, path, raw[path], json.dumps(record)
+                    )
+            except Exception as exc:
+                logger.warning("실패 기록 정리 오류: %s", type(exc).__name__)
+                errors += 1
+    finally:
+        await client.aclose()
+    return dict(dismissed=dismissed, skipped=len(items) - dismissed - errors, errors=errors)
+
+
 async def _scan_remuxer_failures() -> list[dict] | None:
     """remuxer:failures 해시를 역직렬화한다 (field=경로 → {retries, ...})."""
     try:
         client = _get_redis()
         try:
             raw = await client.hgetall(REMUXER_FAILURES_KEY)
+            schedule = await client.get("remuxer:scheduled") if raw else None
+            pending = json.loads(schedule) if isinstance(schedule, str) else {}
+            if not isinstance(pending, dict):
+                pending = {}
             failures = []
             for field, value in raw.items():
-                try:
-                    failures.append({**json.loads(value), "path": field})
-                except (json.JSONDecodeError, TypeError):
+                record = json.loads(value)
+                if record.get("dismissed"):
                     continue
+                due = pending.get(field)
+                record.update(
+                    path=field,
+                    failure_id=_digest(field),
+                    version=_digest(value),
+                    next_retry=due if isinstance(due, (int, float)) and due > time.time() else None,
+                )
+                failures.append(record)
             return failures
         finally:
             await client.aclose()

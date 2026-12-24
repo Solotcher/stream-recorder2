@@ -52,6 +52,7 @@ export async function apiFetch(path, { promptForKey = true, ...options } = {}) {
 function showAuthRetry() {
     authErrorShown = true;
     _lastFailedPaths = [];
+    visibleFailures = [];
     previousWork.clear();
     const button = document.getElementById('authRetry');
     if (button) button.hidden = false;
@@ -985,6 +986,30 @@ function _renderVodCard(dl) {
 // 작업 섹션 — 변환·병합 폴링 + 재시도 (2026-11-13)
 // ═══════════════════════════════════════════════════════════════════
 
+let visibleFailures = [];
+export async function dismissFailures(failureId) {
+    const items = visibleFailures.filter(item => !failureId || item.failure_id === failureId);
+    if (!items.length || !confirm(`실패 기록 ${items.length}건을 정리할까요?\n파일과 재시도 예약은 그대로 유지됩니다.`)) return;
+    try {
+        let dismissed = 0, skipped = 0, errors = 0;
+        for (let i = 0; i < items.length; i += 500) {
+            const res = await apiFetch(`${CONFIG.API_BASE}/remux/failures/dismiss`, {
+                method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(items.slice(i,i+500))
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const counts = await res.json();
+            dismissed += counts.dismissed;
+            skipped += counts.skipped;
+            errors += counts.errors;
+        }
+        showToast(`정리 ${dismissed}건 · 건너뜀 ${skipped}건 · 오류 ${errors}건`, errors ? 'error' : 'success');
+    } catch (e) {
+        showToast(`기록 정리 실패: ${e.message}`, 'error');
+    } finally {
+        await fetchRemuxJobs();
+    }
+}
+
 let _lastFailedPaths = []; // 전체 재시도 대상 — 마지막 조회의 실패 경로 스냅샷
 let previousWork = new Set();
 
@@ -1017,6 +1042,10 @@ async function loadRemux() {
         const jobs = data.jobs.filter(j => j.state !== 'completed' || j.phase === 'basic_ok');
         const failures = data.remuxer_failures || [];
         const partial = Object.values(data.sources_ok ?? {}).includes(false);
+        visibleFailures = failures.filter(f => f.failure_id && f.version)
+            .map(({failure_id, version}) => ({failure_id, version}));
+        const clear = document.getElementById('dismiss-failures');
+        if (clear) clear.disabled = partial || !failures.length || visibleFailures.length !== failures.length;
         const active = jobs.filter(j => ['running', 'remuxing', 'queued'].includes(j.state));
         _setText('stat-work-value', partial ? '–' : String(active.length));
 
@@ -1034,6 +1063,8 @@ async function loadRemux() {
 
         returnInterval.remux = active.length ? CONFIG.POLL_ACTIVE : CONFIG.POLL_IDLE;
     } catch (e) {
+        const clear = document.getElementById('dismiss-failures');
+        if (clear) clear.disabled = true;
         throw e;
     }
 }
@@ -1142,6 +1173,7 @@ function _renderFailureRow(fail) {
                 자동 재시도 ${retries}회 · 마지막 오류: ${lastError}${nextRetry ? ` · 다음 자동 재시도 ${nextRetry}` : ''}
             </div>
             <div style="margin-top:8px; text-align:right;">
+                ${fail.version && fail.failure_id ? `<button type="button" class="btn" data-action="dismiss-failure" data-failure-id="${escapeHtml(fail.failure_id)}" aria-label="${name} 실패 기록 삭제">기록 삭제</button>` : ''}
                 <button type="button" class="btn" data-action="retry-job" data-path="${escapeHtml(fail.path)}"
                     aria-label="${name} 재시도">재시도</button>
             </div>

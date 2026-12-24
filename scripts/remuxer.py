@@ -272,6 +272,7 @@ class RemuxWorker:
             payload = json.dumps(
                 {
                     "retries": retries + 1,
+                    "event_id": uuid4().hex,
                     "last_error": str(error)[:300],
                     "last_attempt": time.time(),
                     "next_retry": next_retry,
@@ -632,6 +633,10 @@ class RemuxWorker:
             now = time.time()
             to_process = [item for item in pending if now >= item[0]]
             pending = [item for item in pending if now < item[0]]
+            schedule = json.dumps({path: due for due, path in pending})
+            self._redis_call(
+                lambda client, value=schedule: client.set("remuxer:scheduled", value, ex=15)
+            )
 
             for _, ts_path in to_process:
                 self.submit(ts_path)

@@ -80,6 +80,11 @@ class ConfigRequest(BaseModel):
         return v
 
 
+class FailureSelection(BaseModel):
+    failure_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    version: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class RemuxRetryRequest(BaseModel):
     """리먹스/변환 재시도 요청 모델"""
 
