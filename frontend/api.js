@@ -274,7 +274,9 @@ function renderHistory(rows, seconds) {
         });
         state.textContent = inspectionLabels.get(row.state) ?? '미확인';
         state.dataset.result = row.state;
-        detail.textContent = recoveryText(row);
+        const reason = {end_unknown: '종료 확인 불가 · 원본 보존', reconnect_failed: '재연결 실패',
+            user_stop: '사용자 중지', deadline: '예약 시간 종료', confirmed_end: '방송 종료 확인'}[row.end_reason];
+        detail.textContent = [reason, recoveryText(row)].filter(Boolean).join(' · ');
         item.append(name, state, time, detail);
         return item;
     });

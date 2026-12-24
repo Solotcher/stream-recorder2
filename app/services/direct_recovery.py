@@ -56,6 +56,7 @@ class DirectRecovery:
         self.deadline = time.monotonic() + seconds if seconds else None
         self.stop = asyncio.Event()
         self.status = "recording"
+        self.end_reason = None
         self.gaps = []
         self.reconnects = 0
         self.unresolved_stall = False
@@ -109,10 +110,12 @@ class DirectRecovery:
             meta = await self._check(delay)
             if self.stop.is_set() or self.expired() or not manager.is_recording:
                 return "stopped"
-            if meta.get("confirmed_end"):
+            if meta.get("confirmed_end") and broadcast_key(meta) in (None, self.key):
                 return "ended"
             if meta.get("status") != "OPEN":
+                self.end_reason = "end_unknown"
                 continue
+            self.end_reason = "reconnect_failed"
             if broadcast_key(meta) != self.key:
                 return "partial"
             if not StorageManager.check_disk_before_recording(channel_name=name):
@@ -153,6 +156,8 @@ class DirectRecovery:
             return "stopped"
         if meta.get("confirmed_end") and broadcast_key(meta) in (None, self.key):
             return "ended"
+        if meta.get("status") != "OPEN":
+            self.end_reason = "end_unknown"
         return "partial"
 
     @staticmethod
@@ -165,10 +170,20 @@ class DirectRecovery:
         try:
             manager.process = None
             self.status = await self._attempts(manager, cmd, name, parts, error)
+            if self.status == "stopped":
+                self.end_reason = "user_stop" if self.stop.is_set() else "deadline"
+            elif self.status == "ended":
+                self.end_reason = "confirmed_end"
+            elif not self.end_reason:
+                self.end_reason = "reconnect_failed"
             if self.unresolved_stall:
                 self.status = "partial"
             manager.output_path = parts[0]
-            if len(parts) > 1 and self.status != "partial":
+            if (
+                len(parts) > 1
+                and self.status != "partial"
+                and getattr(manager, "recovery", None) is self
+            ):
                 manager = manager.detach_capture(parts, name)
                 await manager.notify_detached(name)
             await self._finish(manager, name, code, error, parts)

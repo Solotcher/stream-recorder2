@@ -74,11 +74,16 @@ def metrics(recovery):
     count = getattr(recovery, "reconnects", None)
     gaps = recovery.gaps if isinstance(count, int) else []
     result = {"reconnects": count if isinstance(count, int) else None}
+    reason = getattr(recovery, "end_reason", None)
+    if isinstance(reason, str):
+        result["end_reason"] = reason
     for key in ("missing_seconds", "recovered_seconds", "remaining_seconds"):
         values = [gap.get(key) for gap in gaps]
         result[key] = (
             sum(values) if len(values) == result["reconnects"] and None not in values else None
         )
+    if reason in ("end_unknown", "reconnect_failed"):
+        result["remaining_seconds"] = result["missing_seconds"] = None
     return result
 
 

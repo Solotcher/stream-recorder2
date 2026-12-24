@@ -497,6 +497,30 @@ def test_retry_uses_remaining_deadline_not_original_duration():
 
 
 @pytest.mark.asyncio
+async def test_unconfirmed_end_is_not_corruption(tmp_path, monkeypatch):
+    from app.services import direct_recovery as dr
+    from app.services import recording_dashboard as dash
+    from app.services.recorder import RecorderManager
+
+    monkeypatch.setattr(dr, "DELAYS", (0, 0, 0))
+    monkeypatch.setattr(dr.settings, "OUTPUT_DIR", str(tmp_path))
+    path = tmp_path / "sample.mp4"
+    path.write_bytes(b"recorded")
+    manager = RecorderManager("demo")
+    manager.try_mark_recording()
+    manager.session_platform = "tiktok"
+    manager.output_path = str(path)
+    refresh = AsyncMock(side_effect=[{}, TimeoutError(), {}])
+    recovery = manager.recovery = dr.DirectRecovery("same", refresh, None)
+    await recovery.finish(manager, [str(path)], "demo", 0, b"")
+    assert refresh.await_count == 3
+    assert recovery.status == "partial"
+    assert recovery.end_reason == "end_unknown"
+    assert dash.metrics(recovery)["remaining_seconds"] is None
+    assert path.read_bytes() == b"recorded"
+
+
+@pytest.mark.asyncio
 async def test_slow_merge_does_not_hold_capture(tmp_path, monkeypatch):
     import asyncio
     import threading
