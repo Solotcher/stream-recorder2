@@ -71,6 +71,39 @@ const path = require('node:path');
         });
         const expectedValues = value => [[value, true], [value, value]];
         assert.deepEqual(restored, ['720p', '720p', '480p', '480p'].flatMap(expectedValues));
+        await page.addStyleTag({path:path.join(__dirname,'../frontend/style.css')});
+        await page.evaluate(() => {
+            document.body.innerHTML = `<main class="main-content"><section class="panel"><div class="table-container">
+                <table><thead><tr>${['플랫폼','채널명','방송제목','카테고리','상태 · 경과 시간 · 용량','작업'].map(h=>`<th>${h}</th>`).join('')}</tr></thead>
+                <tbody id="activeJobsTbody"></tbody></table></div></section></main>`;
+        });
+        for (const width of [390,1280,1440,1920]) {
+            await page.setViewportSize({width,height:900});
+            for (const theme of ['light','dark']) {
+                const sizes = await page.evaluate(async theme => {
+                    document.documentElement.dataset.theme=theme;
+                    const {fetchActiveJobs}=await import('/api.js');
+                    const ch={id:'demo',platform:'kick',name:'quin69',title:'긴 제목 '.repeat(60),
+                        category:'test',size_bytes:12345678,reconnects:0,recording_id:'r'};
+                    window.fetch=async()=>({ok:true,json:async()=>({data:[ch]})});
+                    const sizes=[];
+                    for(const rate of [0,987654,1234567890]){
+                        ch.bytes_per_second=rate;
+                        await fetchActiveJobs();
+                        const row=document.querySelector('#activeJobsTbody tr');
+                        const button=row.querySelector('button');
+                        sizes.push([button.offsetTop,row.offsetHeight,...Array.from(row.cells,c=>c.offsetWidth)]);
+                    }
+                    return {sizes,overflow:document.querySelector('.table-container').scrollWidth >
+                        document.querySelector('.table-container').clientWidth,
+                        layout:getComputedStyle(document.querySelector('table')).tableLayout};
+                },theme);
+                assert.equal(sizes.overflow,false);
+                if(width>=1280) assert.equal(sizes.layout,'fixed');
+                assert.deepEqual(sizes.sizes[0],sizes.sizes[1]);
+                assert.deepEqual(sizes.sizes[0],sizes.sizes[2]);
+            }
+        }
     } finally {
         await browser.close();
     }

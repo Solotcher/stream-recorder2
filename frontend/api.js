@@ -348,7 +348,7 @@ async function loadJobs() {
 
             tr.innerHTML = `
                 <td><span class="platform-name">${escapeHtml(ch.platform).toUpperCase()}</span> ${badgeLabel}</td>
-                <td><strong>${escapeHtml(ch.name)}</strong></td>
+                <td><strong tabindex="0" title="${escapeHtml(ch.name)}">${escapeHtml(ch.name)}</strong></td>
                 <td>${escapeHtml(ch.title) || '<span style="color:var(--text-secondary)">제목 없음</span>'}</td>
                 <td>${escapeHtml(ch.category) || '<span style="color:var(--text-secondary)">-</span>'}</td>
                 <td>
@@ -362,7 +362,16 @@ async function loadJobs() {
             const rate = Number.isFinite(ch.bytes_per_second) ? `${storageText(ch.bytes_per_second)}/s` : '측정 중';
             const details = document.createElement('div');
             details.className = 'recording-metrics';
-            details.textContent = `저장 속도 ${rate}${ch.storage_delayed ? ' · 저장 지연' : ''} · ${recoveryText(ch)}`;
+            const speed = document.createElement('span');
+            speed.className = ch.storage_delayed ? 'rate-line storage-delay' : 'rate-line';
+            speed.textContent = `저장 속도 ${rate}${ch.storage_delayed ? ' · 저장 지연' : ''}`;
+            details.append(speed);
+            for (const text of recoveryText(ch).split(' · ')) {
+                const metric = document.createElement('span');
+                metric.className = 'metric';
+                metric.textContent = text;
+                details.append(metric);
+            }
             tr.cells[4].append(details);
             return tr;
         });
