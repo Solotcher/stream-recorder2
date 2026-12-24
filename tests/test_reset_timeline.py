@@ -63,3 +63,22 @@ def test_ambiguous_overlap_is_held(clips):
     part = rt.inspect_part(clips[0])
     with pytest.raises(ValueError):
         rt.plan_join((part, part))
+
+
+def test_recovery_publish_once(clips, tmp_path):
+    import json
+
+    from scripts import media_integrity as mi
+    from scripts import recovery_job as jobs
+
+    rid = "b" * 32
+    for p in clips:
+        mi._write(tmp_path, p, phase="recording")
+    ticket = jobs.enqueue_recovery(tmp_path, rid, clips, "user_stop", 123)
+    assert jobs.run_recovery(tmp_path, ticket) == "joined_partial"
+    assert jobs.run_recovery(tmp_path, ticket) == "joined_partial"
+    target = next(tmp_path.glob("*.mp4"))
+    report = json.loads(target.with_suffix(".segments.json").read_text())
+    assert report["segments"][1]["remaining_seconds"] is None
+    assert all(not mi.can_release(tmp_path, p) for p in [*clips, target])
+    assert len(list(tmp_path.glob("*.mp4"))) == 1

@@ -16,6 +16,7 @@ from app.utils.recovery_parts import merge_recovery_parts, youtube_clock_evidenc
 from app.utils.telegram_bot import send_error_alert
 from app.utils.youtube_retry import YOUTUBE_STALL
 from scripts import media_integrity as integrity
+from scripts import recovery_job
 
 DELAYS = (1, 2, 4)
 _PERMANENT = re.compile(rb"\b(?:401|403)\b|Permission denied|No space left|Error writing", re.I)
@@ -211,6 +212,15 @@ class DirectRecovery:
                 manager.output_path = target
             else:
                 self.status = "partial"
+                if (
+                    hasattr(manager, "capture_ended_at")
+                    and manager.session_platform == "chzzk"
+                    and self.key
+                    and self.reconnects == len(parts) - 1
+                    and not any(g.get("parts") or g.get("duplicates") for g in self.gaps)
+                ):
+                    await self._queue_reset(manager, parts)
+                    return
         if self.status == "partial":
             for path in parts:
                 self._protect_partial(path)
@@ -237,3 +247,16 @@ class DirectRecovery:
             else b""
         )
         await manager._handle_completion(code, evidence, name)
+
+    async def _queue_reset(self, manager, parts):
+        ticket = await asyncio.to_thread(
+            recovery_job.enqueue_recovery,
+            settings.OUTPUT_DIR,
+            manager.recording_id,
+            parts,
+            self.end_reason,
+            manager.capture_ended_at,
+        )
+        self.ticket = ticket
+        if not settings.REMUXER_ENABLED:
+            await asyncio.to_thread(recovery_job.run_recovery, settings.OUTPUT_DIR, ticket)

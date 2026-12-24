@@ -1,0 +1,157 @@
+"""회차별 복구 인계. 원본은 접수 시부터 부분 보호하며 완료 표식은 마지막에 쓴다."""
+
+import json
+import logging
+import os
+import re
+import shutil
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+
+from scripts import media_integrity as mi
+
+logger = logging.getLogger(__name__)
+
+
+def _publish(path, data):
+    with NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as tmp:
+        json.dump(data, tmp, allow_nan=False)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    try:
+        os.link(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def enqueue_recovery(root, rid, parts, reason, ended):
+    if not re.fullmatch("[0-9a-f]{32}", rid) or len(parts) < 2:
+        raise ValueError("회차 정보 오류")
+    ticket = Path(root) / ".integrity" / (rid + ".recover")
+    entries = []
+    for path in parts:
+        with mi.claim(root, path) as held:
+            if not held or mi._read(root, path).get("phase") != "recording":
+                raise ValueError("복구 소유권 불명")
+            identity = mi._identity(path)
+            rel = mi._record(root, path)[1]
+            mi._write(root, path, phase="partial", recording_id=rid, identity=identity)
+            entries.append(dict(source=rel, identity=identity))
+    _publish(ticket, dict(recording_id=rid, parts=entries, end_reason=reason, ended_at=ended))
+    return ticket
+
+
+def result(ticket):
+    if ticket.with_suffix(".joined").is_file():
+        return "joined_partial"
+    if ticket.with_suffix(".started").exists():
+        return "needs_review"
+    return "waiting"
+
+
+def pending(root):
+    store = Path(root) / ".integrity"
+    if store.is_symlink():
+        return
+    for ticket in store.glob("*.recover"):
+        if not ticket.is_symlink() and result(ticket) == "waiting":
+            yield ticket
+
+
+def _inputs(root, data, stack):
+    paths = []
+    for entry in data["parts"]:
+        path = root / entry["source"]
+        if mi._record(root, path)[1] != entry["source"] or not stack.enter_context(
+            mi.claim(root, path)
+        ):
+            raise ValueError("원본 경로 또는 잠금 오류")
+        record = mi._read(root, path)
+        if record.get("phase") != "partial" or record.get("recording_id") != data["recording_id"]:
+            raise ValueError("보호 상태 변경")
+        if (
+            not path.is_file()
+            or mi._identity(path) != entry["identity"]
+            or record.get("identity") != entry["identity"]
+        ):
+            raise ValueError("원본 변경")
+        paths.append(path)
+    return paths
+
+
+def _report(data, plan):
+    segments = []
+    at = 0
+    for i, part in enumerate(plan):
+        segments.append(
+            dict(
+                index=i + 1,
+                source=data["parts"][i]["source"],
+                start=at,
+                end=at + part.duration,
+                utc=None,
+                missing_seconds=None,
+                remaining_seconds=None,
+                recovered_seconds=0,
+                evidence="clock_reset" if i else None,
+            )
+        )
+        at += part.duration
+    return dict(
+        recording_id=data["recording_id"],
+        end_reason=data["end_reason"],
+        ended_at=data["ended_at"],
+        segments=segments,
+        verification="packet_copy_and_boundary_decode",
+        state="partial",
+    )
+
+
+def _join(root, ticket, data, paths):
+    from app.utils import reset_timeline as rt
+
+    target = paths[0].with_name(f"{paths[0].stem}-recovered-{ticket.stem}.mp4")
+    report = target.with_suffix(".segments.json")
+    if target.exists() or report.exists() or mi._read(root, target):
+        raise ValueError("결과 충돌")
+    if shutil.disk_usage(root).free < sum(p.stat().st_size for p in paths) + 5 * 1024**3:
+        raise ValueError("저장 공간 부족")
+    plan = rt.plan_join(tuple(rt.inspect_part(p) for p in paths))
+    with TemporaryDirectory(dir=ticket.parent) as folder:
+        temp = Path(folder) / "output.mp4"
+        rt.join(plan, temp)
+        if [mi._identity(p) for p in paths] != [p["identity"] for p in data["parts"]]:
+            raise ValueError("처리 중 원본 변경")
+        if not mi.protect(root, target, "partial"):
+            raise ValueError("결과 보호 실패")
+        _publish(report, _report(data, plan))
+        os.link(temp, target)
+        _publish(
+            ticket.with_suffix(".joined"),
+            dict(media=mi._identity(target), report=mi._identity(report)),
+        )
+
+
+def run_recovery(root, ticket):
+    root = Path(root).resolve()
+    ticket = Path(ticket)
+    try:
+        if (
+            ticket.is_symlink()
+            or ticket.resolve().parent != root / ".integrity"
+            or not re.fullmatch(r"[a-f0-9]{32}\.recover", ticket.name)
+        ):
+            raise ValueError("잘못된 인계 경로")
+        if result(ticket) != "waiting":
+            return result(ticket)
+        _publish(ticket.with_suffix(".started"), {})
+        data = json.loads(ticket.read_text(encoding="ascii"))
+        if data["recording_id"] != ticket.stem:
+            raise ValueError("다른 회차")
+        with ExitStack() as stack:
+            _join(root, ticket, data, _inputs(root, data, stack))
+        return "joined_partial"
+    except (*mi.ERRORS, IndexError, AttributeError) as exc:
+        logger.warning("자동 복구 보류: %s", type(exc).__name__)
+        return "needs_review"

@@ -19,8 +19,12 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers.polling import PollingObserver as Observer
+
+from scripts import recovery_job
 
 # Redis 보고/명령 프로토콜 키 (Task 8 대시보드가 읽고 쓴다)
 STATUS_KEY = "remuxer:status"  # STRING: JSON 배열 [{file, state, percent}], TTL 60초 하트비트
@@ -534,6 +538,12 @@ class RemuxWorker:
     def process(self, ts_path: str):
         changed = False
         try:
+            if self.running and ts_path.endswith(".recover"):
+                with self.lock:
+                    self._status[ts_path].update(state="running", phase="recovering")
+                self._publish_status()
+                recovery_job.run_recovery(self.config.WATCH_DIR, ts_path)
+                return
             if not self.running or not self.is_valid_target(ts_path) or self.is_remuxed(ts_path):
                 return
             with self.lock:
@@ -559,12 +569,22 @@ class RemuxWorker:
 
     def _dispatch_ready(self, now):
         """재시도 루프 한 곳에서만 후보를 정렬하고 빈 자리만 배정한다."""
+        tickets = list(recovery_job.pending(self.config.WATCH_DIR))
         with self.lock:
+            for ticket in tickets:
+                if str(ticket) not in self.processing_files:
+                    self._candidates.setdefault(str(ticket), None)
             candidates = list(self._candidates.items())
         ready = []
         for path, previous in candidates:
             try:
-                ended = self._ready_time(path, previous, now)
+                if path.endswith(".recover"):
+                    data = json.loads(Path(path).read_text(encoding="ascii"))
+                    ended = float(data["ended_at"])
+                    with self.lock:
+                        self._candidates[path] = (None, now)
+                else:
+                    ended = self._ready_time(path, previous, now)
             except FileNotFoundError:
                 self._discard_candidate(path)
             except integrity.ERRORS as exc:

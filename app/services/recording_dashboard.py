@@ -8,6 +8,7 @@ from threading import Lock
 
 from app.core.config import settings
 from scripts import media_integrity as integrity
+from scripts import recovery_job
 
 _history = deque(maxlen=10)
 _refresh = Lock()
@@ -115,6 +116,8 @@ def remember(recorder, name):
         ended_at=getattr(recorder, "capture_ended_at", time.time()),
         state=state,
     )
+    if isinstance(getattr(recovery, "ticket", None), Path):
+        row["_ticket"] = recovery.ticket
     _history.appendleft((row, files))
 
 
@@ -177,5 +180,10 @@ def _snapshot():
                 )
                 if s in states
             )
-        rows.append(row.copy())
+        public = row.copy()
+        ticket = public.pop("_ticket", None)
+        if ticket:
+            public["recovery_result"] = recovery_job.result(ticket)
+            public["missing_seconds"] = public["remaining_seconds"] = None
+        rows.append(public)
     return rows

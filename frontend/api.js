@@ -276,7 +276,9 @@ function renderHistory(rows, seconds) {
         state.dataset.result = row.state;
         const reason = {end_unknown: '종료 확인 불가 · 원본 보존', reconnect_failed: '재연결 실패',
             user_stop: '사용자 중지', deadline: '예약 시간 종료', confirmed_end: '방송 종료 확인'}[row.end_reason];
-        detail.textContent = [reason, recoveryText(row)].filter(Boolean).join(' · ');
+        const recovery = {waiting: '병합 대기', needs_review: '복구 확인 필요 · 원본 보존',
+            joined_partial: 'MP4 생성 완료 · 실제 누락 미상'}[row.recovery_result];
+        detail.textContent = [reason, recovery, recoveryText(row)].filter(Boolean).join(' · ');
         item.append(name, state, time, detail);
         return item;
     });

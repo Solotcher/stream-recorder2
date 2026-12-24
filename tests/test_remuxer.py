@@ -432,6 +432,29 @@ def test_retry_gives_up_after_max_retries(tmp_path, fake_redis, monkeypatch):
     assert worker.retry_queue.empty(), "상한 도달 파일이 재시도 큐에 재등록됐다"
 
 
+def test_recovery_queue_shares_slot(fake_redis, monkeypatch, tmp_path):
+    from scripts import recovery_job as jobs
+
+    worker = _make_worker(fake_redis)
+    monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
+    monkeypatch.setattr(worker.config, "CONCURRENCY", 1)
+    submitted = []
+    monkeypatch.setattr(worker.executor, "submit", lambda fn, path: submitted.append(path))
+    parts = [tmp_path / "a.ts", tmp_path / "b.ts"]
+    for path in parts:
+        assert integrity.protect(tmp_path, path, "recording")
+        path.write_bytes(b"data")
+        worker.submit(str(path))
+    ticket = jobs.enqueue_recovery(tmp_path, "a" * 32, parts, "user_stop", 1)
+    worker._dispatch_ready(0)
+    worker._dispatch_ready(60)
+    assert submitted == [str(ticket)]
+    parts[1].write_bytes(b"changed")
+    worker.process(str(ticket))
+    assert jobs.result(ticket) == "needs_review"
+    assert not list(tmp_path.glob("*.mp4"))
+
+
 def test_submit_uses_bounded_pool(fake_redis, monkeypatch, tmp_path):
     """submit은 파일당 스레드 대신 CONCURRENCY 크기 고정 풀로 제출한다(검수 I10)."""
     from concurrent.futures import ThreadPoolExecutor
