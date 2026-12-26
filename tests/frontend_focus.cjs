@@ -148,6 +148,23 @@ const path = require('node:path');
         assert.match(outcome.label,/개별 MP4 1\/2 일부 실패.*누락 미상/);
         assert.deepEqual(outcome.calls,[`/api/remux/preserved/${'a'.repeat(32)}/retry`]);
         assert.ok(outcome.focused && outcome.replaced);
+        for (const width of [486, 300, 900, 901, 1100]) {
+            const layout = await page.evaluate(width => {
+                document.body.style.zoom = 1;
+                const list = document.querySelector('#recentRecordings');
+                list.className = 'recording-history';
+                list.style.width = `${width}px`;
+                const [name, state, time, detail] = list.firstElementChild.children;
+                name.textContent = '복구 작업';
+                const single = el => el.offsetHeight <= Math.ceil(parseFloat(getComputedStyle(el).lineHeight));
+                return {
+                    readable: single(name) && single(time) && name.offsetTop === state.offsetTop,
+                    stacked: detail.offsetTop > time.offsetTop,
+                    fits: list.scrollWidth <= list.clientWidth,
+                };
+            }, width);
+            assert.deepEqual(layout, {readable:true, stacked:width <= 900, fits:true});
+        }
         console.log('중지 버튼 잠금(ms)', elapsed);
     } finally {
         await browser.close();
