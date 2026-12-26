@@ -382,13 +382,14 @@ h3 {
     border-top: 1px solid var(--rule);
     padding-block: .75rem;
 }
-#recentRecordings { margin-top: .75rem; }
+#recentRecordings { margin-top: .75rem; container-type: inline-size; }
 #recentRecordings strong, #recentRecordings b { color: var(--ink); }
 #recentRecordings [data-result="ok"] { color: var(--ok); }
 #recentRecordings :is([data-result="damaged"], [data-result="partial"], [data-result="failed"]),
 #recordingNotice { color: var(--danger); }
-@media (max-width: 900px) {
+@container (max-width: 900px) {
     #recentRecordings li > :is(time, span) { grid-column: 1 / -1; }
+    #recentRecordings li > span { word-break: keep-all; }
 }
 @container (width < 60rem) {
     .table-container table:has(#activeJobsTbody) { min-width: 0; }
