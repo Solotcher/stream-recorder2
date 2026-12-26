@@ -35,7 +35,7 @@ jobs:
         run: ruff format --check
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Playwright 1.57의 Chromium 의존성 설치 환경
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
