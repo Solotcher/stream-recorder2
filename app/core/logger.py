@@ -74,7 +74,11 @@ def redact(text: str) -> str:
 
 def _mask_query_secrets(record: logging.LogRecord) -> bool:
     """구버전 클라이언트의 인증 URL도 로그에 남지 않도록 인자 형태를 보존한다."""
-    record.msg, record.args = redact(record.getMessage()), ()
+    if record.name == "uvicorn.access" and isinstance(record.args, tuple) and len(record.args) == 5:
+        # AccessFormatter는 요청 정보와 숫자 상태 코드를 직접 해체한다.
+        record.args = tuple(redact(arg) if isinstance(arg, str) else arg for arg in record.args)
+    else:
+        record.msg, record.args = redact(record.getMessage()), ()
     if record.exc_info:
         record.exc_text = redact(logging.Formatter().formatException(record.exc_info))
     if hasattr(record, "trace_id"):
