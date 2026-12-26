@@ -66,6 +66,18 @@ def test_proxy_public_origin_requires_explicit_allowlist(client, monkeypatch):
         assert ws.receive_json()["event"] == "ready"
 
 
+def test_access_formatter_keeps_request_without_secret():
+    from uvicorn.logging import AccessFormatter
+
+    args = ("localhost", "GET", "/ws?ticket=secret", "1.1", 200)
+    record = logging.LogRecord(
+        "uvicorn.access", logging.INFO, "", 1, '%s - "%s %s HTTP/%s" %d', args, None
+    )
+    logging.getLogger("uvicorn.access").filter(record)
+    line = AccessFormatter("%(request_line)s %(status_code)s", use_colors=False).format(record)
+    assert "GET /ws" in line and "200" in line and "secret" not in line
+
+
 def test_websocket_query_secrets_redacted():
     record = logging.LogRecord(
         "uvicorn.access", logging.INFO, "", 1, "%s", ("/ws?api_key=demo&ticket=secret",), None
