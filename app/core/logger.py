@@ -62,17 +62,23 @@ def setup_logger() -> logging.Logger:
     return logger
 
 
-_QUERY_SECRET = re.compile(r"([?&](?:api_key|ticket)=)[^&\s\"']+", re.IGNORECASE)
+_SECRET = re.compile(
+    r"""(?i)(?:https?|socks[45]h?|rtmps?|redis)://[^\s"'<>]+|"""
+    r"""(?:cookies?|authorization|x-api-key|api[_-]?key|ticket|token|signature|sig|visitor_data|base_url|password|passwd|proxy|username)["']?\s*[:=][^\r\n]*"""
+)
+
+
+def redact(text: str) -> str:
+    return _SECRET.sub("***", text)
 
 
 def _mask_query_secrets(record: logging.LogRecord) -> bool:
     """구버전 클라이언트의 인증 URL도 로그에 남지 않도록 인자 형태를 보존한다."""
-    if isinstance(record.msg, str):
-        record.msg = _QUERY_SECRET.sub(r"\1***", record.msg)
-    if isinstance(record.args, tuple):
-        record.args = tuple(
-            _QUERY_SECRET.sub(r"\1***", arg) if isinstance(arg, str) else arg for arg in record.args
-        )
+    record.msg, record.args = redact(record.getMessage()), ()
+    if record.exc_info:
+        record.exc_text = redact(logging.Formatter().formatException(record.exc_info))
+    if hasattr(record, "trace_id"):
+        record.trace_id = redact(str(record.trace_id))
     return True
 
 

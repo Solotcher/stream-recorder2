@@ -57,6 +57,17 @@ jobs:
           node tests/frontend_youtube_url.mjs
           node tests/ws_reconnect.mjs
 
+      - name: Browser regression and media tools
+        env:
+          SR2_CHROMIUM: "1"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          npm install --no-save --no-package-lock playwright@1.57.0
+          npx playwright install --with-deps chromium
+          node tests/frontend_dashboard.mjs
+          node tests/frontend_focus.cjs
+
       - name: Run tests
         run: python -m pytest tests/ -v --tb=short --cov=app --cov-report=term-missing
         # API_KEY env 변수를 여기서 주입하지 않는다 — pydantic-settings는 환경변수가

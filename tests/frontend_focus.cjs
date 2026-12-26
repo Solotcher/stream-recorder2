@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 
 (async () => {
-    const browser = await chromium.launch({ channel: 'msedge' });
+    const browser = await chromium.launch(process.env.SR2_CHROMIUM === '1' ? {} : { channel: 'msedge' });
     try {
         const page = await browser.newPage();
         await page.route('**/*', route => {
@@ -120,6 +120,34 @@ const path = require('node:path');
             return locked ? elapsed : -1;
         });
         assert.ok(elapsed>=0 && elapsed<=100);
+        const outcome = await page.evaluate(async () => {
+            const {fetchActiveJobs} = await import('/api.js');
+            const list=document.createElement('ul');
+            list.id='recentRecordings';
+            document.body.append(list);
+            const row={name:'sample',state:'partial',ended_at:1,recording_id:'a'.repeat(32),
+                end_reason:'end_unknown',copy_done:1,copy_total:2,copy_state:'review',retryable:true};
+            const calls=[];
+            window.fetch=async url=>{
+                if(url.includes('/retry')) calls.push(url);
+                return {ok:true,json:async()=>({data:[],recent:[row]})};
+            };
+            await fetchActiveJobs();
+            list.querySelector('button').focus();
+            row.ended_at=2;
+            await fetchActiveJobs();
+            const button=list.querySelector('button');
+            const focused=document.activeElement===button;
+            button.click();
+            button.click();
+            const label=list.textContent;
+            row.recording_id='b'.repeat(32);
+            await fetchActiveJobs();
+            return {calls,label,focused,replaced:!button.isConnected};
+        });
+        assert.match(outcome.label,/개별 MP4 1\/2 일부 실패.*누락 미상/);
+        assert.deepEqual(outcome.calls,[`/api/remux/preserved/${'a'.repeat(32)}/retry`]);
+        assert.ok(outcome.focused && outcome.replaced);
         console.log('중지 버튼 잠금(ms)', elapsed);
     } finally {
         await browser.close();

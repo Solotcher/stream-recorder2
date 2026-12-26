@@ -267,6 +267,8 @@ async def trigger_recording(
         if hasattr(type(extractor), "recovery_metadata"):
             refresh = extractor.recovery_metadata
         recorder.recovery = DirectRecovery(key, refresh, duration_seconds)
+        if platform == "tiktok" and hasattr(type(extractor), "get_flv_stream_urls"):
+            recorder.recovery.refresh_urls = extractor.get_flv_stream_urls
     # FLV 플랫폼은 후보 수와 무관하게 폴백 러너: 단일 후보도 4KB 검증·찌꺼기 정리를 받는다.
     if platform in FLV_PLATFORMS:
         spawn_background_task(

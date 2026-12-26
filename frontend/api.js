@@ -242,7 +242,7 @@ function storageText(bytes) {
 }
 
 function recoveryText(job) {
-    if (!Number.isInteger(job.reconnects)) return '재연결 정보 없음';
+    if (!Number.isInteger(job.reconnects)) return '재연결 정보 없음 · 누락 미상';
     const seconds = n => Number.isFinite(n) ? `${+n.toFixed(2)}초` : '미상';
     return `재연결 ${job.reconnects}회 · 누락 ${seconds(job.missing_seconds)} · 복구 ${seconds(job.recovered_seconds)} · 미복구 ${seconds(job.remaining_seconds)}`;
 }
@@ -261,6 +261,7 @@ function renderHistory(rows, seconds) {
     const snapshot = JSON.stringify(rows ?? null);
     if (historySnapshot === snapshot && list.children.length) return;
     historySnapshot = snapshot;
+    const focusedRun = list.contains?.(document.activeElement) && document.activeElement?.dataset?.copyRun;
     const items = (rows ?? []).slice(0, 10).map(row => {
         const item = document.createElement('li');
         const name = document.createElement('strong');
@@ -279,8 +280,31 @@ function renderHistory(rows, seconds) {
             user_stop: '사용자 중지', deadline: '예약 시간 종료', confirmed_end: '방송 종료 확인'}[row.end_reason];
         const recovery = {waiting: '병합 대기', running: '복구 진행 중', needs_review: '복구 확인 필요 · 원본 보존',
             joined_partial: 'MP4 생성 완료 · 실제 누락 미상'}[row.recovery_result];
-        detail.textContent = [reason, recovery, recoveryText(row)].filter(Boolean).join(' · ');
+        const copy = {waiting: row.copy_error === 'space' ? '공간 부족 · 대기' : '변환 대기',
+            running: '변환 중', completed: '생성', review: row.copy_done ? '일부 실패' : '확인 필요'}[row.copy_state];
+        const result = copy ? `개별 MP4 ${row.copy_done}/${row.copy_total} ${copy} · 원본 보존` : recovery;
+        detail.textContent = [reason, result, row.copy_error, recoveryText(row)].filter(Boolean).join(' · ');
         item.append(name, state, time, detail);
+        if (row.retryable && /^[a-f0-9]{32}$/.test(row.recording_id)) {
+            const retry = document.createElement('button');
+            retry.type = 'button';
+            retry.dataset.copyRun = row.recording_id;
+            retry.className = 'btn';
+            retry.textContent = '변환 재시도';
+            retry.onclick = async () => {
+                if (retry.disabled) return;
+                retry.disabled = true;
+                try {
+                    const res = await apiFetch(`${CONFIG.API_BASE}/remux/preserved/${row.recording_id}/retry`, {method:'POST'});
+                    if (!res.ok) throw new Error();
+                    showToast('재시도를 요청했습니다.', 'info');
+                    await fetchActiveJobs();
+                } catch {
+                    showToast('재시도 접수를 확인하지 못했습니다.', 'error');
+                } finally { retry.disabled = false; }
+            };
+            item.append(retry);
+        }
         return item;
     });
     if (!items.length) {
@@ -289,6 +313,7 @@ function renderHistory(rows, seconds) {
         items.push(empty);
     }
     list.replaceChildren(...items);
+    if (focusedRun) list.querySelector(`[data-copy-run="${focusedRun}"]`)?.focus({preventScroll:true});
 }
 
 function elapsedTime(start) {

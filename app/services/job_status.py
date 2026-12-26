@@ -14,7 +14,7 @@ import threading
 import time
 from collections.abc import Callable
 
-from app.core.logger import logger
+from app.core.logger import logger, redact
 
 RUNNING_TTL_SECONDS = 60
 TERMINAL_TTL_SECONDS = 600
@@ -57,7 +57,7 @@ def report_job(
         "path": path,
         "state": state,
         "percent": percent,
-        "detail": detail,
+        "detail": redact(detail),
         "updated_at": time.time(),
     }
     if phase:

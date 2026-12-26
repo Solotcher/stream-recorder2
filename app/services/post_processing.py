@@ -21,6 +21,35 @@ from app.utils.telegram_bot import send_error_alert, send_telegram_message
 from scripts import media_integrity as integrity
 
 
+async def resume_preserved():
+    """작업자가 미수신한 인계와 중단된 작업을 회수한다."""
+    import time
+
+    from scripts import preserved
+
+    while True:
+        try:
+            paths = await asyncio.to_thread(lambda: list(preserved.pending(settings.OUTPUT_DIR)))
+            for path in paths:
+                if time.time() - path.stat().st_mtime >= 300:
+                    await asyncio.to_thread(preserved.run, settings.OUTPUT_DIR, path.stem)
+        except integrity.ERRORS as exc:
+            logger.warning("보호 작업 재검사 실패: %s", type(exc).__name__)
+        await asyncio.sleep(30)
+
+
+async def dispatch_preserved(rid):
+    """컨테이너 비활성 시 동일한 회차 티켓을 Celery 또는 로컬에서 처리한다."""
+    from app.worker.tasks import preserved_copy
+    from scripts import preserved
+
+    try:
+        await asyncio.to_thread(preserved_copy.apply_async, args=[rid], expires=300)
+    except Exception as exc:
+        logger.warning("회차=%s 작업자 미접수: %s", rid, type(exc).__name__)
+        await asyncio.to_thread(preserved.run, settings.OUTPUT_DIR, rid)
+
+
 class PostProcessingHandler(ABC):
     """후처리 핸들러 추상 인터페이스"""
 

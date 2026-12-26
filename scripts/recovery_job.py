@@ -63,6 +63,18 @@ def save_handoff(root, rid, parts, reason, ended, identities):
     return ticket
 
 
+def _publish_reset(ticket, rid, entries, reason, ended, expected, parts):
+    data = dict(recording_id=rid, parts=entries, end_reason=reason, ended_at=ended)
+    if expected is not None:
+        first = Path(parts[0])
+        target = first.with_suffix(".mp4")
+        if target.exists() or target.with_suffix(".segments.json").exists():
+            target = first.with_name(f"{first.stem}_{rid[:12]}.mp4")
+        data["output"] = target.name
+    _publish(ticket, data)
+    return ticket
+
+
 def enqueue_recovery(root, rid, parts, reason, ended, expected=None):
     if not re.fullmatch("[0-9a-f]{32}", rid) or len(parts) < 2:
         raise ValueError("회차 정보 오류")
@@ -86,13 +98,19 @@ def enqueue_recovery(root, rid, parts, reason, ended, expected=None):
                 part_count=len(parts),
             )
             entries.append(dict(source=rel, identity=identity))
-    _publish(ticket, dict(recording_id=rid, parts=entries, end_reason=reason, ended_at=ended))
-    return ticket
+    return _publish_reset(ticket, rid, entries, reason, ended, expected, parts)
 
 
 def _target(root, ticket, data):
     first = root / data["parts"][0]["source"]
     mi._record(root, first)
+    if "output" in data:
+        if data["output"] not in (
+            first.with_suffix(".mp4").name,
+            f"{first.stem}_{ticket.stem[:12]}.mp4",
+        ):
+            raise ValueError("잘못된 결과명")
+        return first.with_name(data["output"])
     return first.with_name(f"{first.stem}-recovered-{ticket.stem}.mp4")
 
 

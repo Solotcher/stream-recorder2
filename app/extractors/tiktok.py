@@ -374,6 +374,9 @@ class TikTokExtractor(BaseExtractor):
                 return self._flv_urls_from_html(page_html) if page_html else []
 
             room_data = info.get("data") or {}
+            returned = room_data.get("id_str") or room_data.get("id")
+            if returned and str(returned) != str(room_id):
+                return []
             if str(room_data.get("status", "2")) != "2":
                 return []
             urls = self._parse_flv_candidates(room_data.get("stream_url") or {})
