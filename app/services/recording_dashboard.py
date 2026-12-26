@@ -10,7 +10,7 @@ from threading import Lock
 
 from app.core.config import settings
 from scripts import media_integrity as integrity
-from scripts import recovery_job
+from scripts import preserved, recovery_job
 
 _history = deque(maxlen=10)
 _refresh = Lock()
@@ -192,7 +192,14 @@ def restore_recovery(root, active=()):
     for ticket in store.glob("*.*"):
         if ticket.stem in active:
             continue
-        if ticket.suffix not in (".recover", ".handoff", ".retry") or ticket.is_symlink():
+        if (
+            ticket.suffix not in (".recover", ".handoff", ".retry", ".preserve")
+            or ticket.is_symlink()
+        ):
+            continue
+        if ticket.suffix == ".preserve" and ticket.with_suffix(".recover").exists():
+            continue
+        if ticket.suffix in (".handoff", ".retry") and ticket.with_suffix(".preserve").exists():
             continue
         if ticket.suffix == ".retry" and any(
             ticket.with_suffix(ext).exists() for ext in (".handoff", ".recover")
@@ -210,8 +217,8 @@ def restore_recovery(root, active=()):
                     name="복구 작업",
                     state="partial",
                     ended_at=ended,
-                    end_reason=data.get("end_reason"),
-                    _ticket=ticket,
+                    end_reason=data.get("end_reason", data.get("reason")),
+                    _ticket=ticket if ticket.suffix != ".preserve" else None,
                     _rid=ticket.stem,
                 )
             )
@@ -250,10 +257,14 @@ def _snapshot():
                 if s in states
             )
         public = row.copy()
-        public.pop("_rid", None)
+        rid = public.pop("_rid", None)
         ticket = public.pop("_ticket", None)
         if ticket:
             public["recovery_result"] = recovery_job.result(ticket)
             public["missing_seconds"] = public["remaining_seconds"] = None
+        copy = preserved.summary(settings.OUTPUT_DIR, rid)
+        if copy:
+            public.pop("recovery_result", None)
+            public.update(copy)
         rows.append(public)
     return rows

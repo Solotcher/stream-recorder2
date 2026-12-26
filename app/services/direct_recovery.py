@@ -16,10 +16,15 @@ from app.utils.recovery_parts import merge_recovery_parts, youtube_clock_evidenc
 from app.utils.telegram_bot import send_error_alert
 from app.utils.youtube_retry import YOUTUBE_STALL
 from scripts import media_integrity as integrity
-from scripts import recovery_job
+from scripts import preserved, recovery_job
 
 DELAYS = (1, 2, 4)
-_PERMANENT = re.compile(rb"\b(?:401|403)\b|Permission denied|No space left|Error writing", re.I)
+_HTTP = rb"\bHTTP(?:/\d+(?:\.\d+)?)?[ \t]+(?:error[ \t]+)?"
+_DENIED = _HTTP + rb"403\b|(?<![\w/=])403[ \t]+Forbidden\b"
+_IO_ERROR = rb"Permission denied|No space left|Error writing|Write error"
+_PERMANENT = re.compile(
+    b"|".join((_DENIED, _HTTP + rb"401\b", rb"(?<![\w/=])401[ \t]+Unauthorized\b", _IO_ERROR)), re.I
+)
 
 
 def broadcast_key(meta):
@@ -45,6 +50,12 @@ def direct_playlist(cmd):
     return url if hls_gap.media_url(url) else None
 
 
+def retry_path(path, index, rid):
+    if Path(path).suffix.lower() != ".ts":
+        return sibling(path, "retry")
+    return str(preserved.named(Path(path), f"_retry{index:02}.ts", rid))
+
+
 def sibling(path, label):
     source = Path(path)
     return str(source.with_name(f"{label}-{uuid4().hex}{source.suffix}"))
@@ -63,6 +74,33 @@ class DirectRecovery:
         self.unresolved_stall = False
         self.identities = {}
         self.empty_retry = False
+        self.refresh_urls = None
+
+    async def fresh_command(self, cmd, key):
+        """동일 방의 갱신된 미디어 URL만 FFmpeg 입력으로 교체한다."""
+        if not self.refresh_urls or key != self.key or self.stop.is_set() or self.expired():
+            return None
+        try:
+            urls = await asyncio.wait_for(self.refresh_urls(), timeout=12)
+            direct = next(
+                (
+                    u
+                    for u in urls
+                    if isinstance(u, str)
+                    and re.fullmatch(
+                        r"https?://[^/\s@]+/[^?#\s]+\.(?:flv|m3u8)(?:\?[^\s]*)?", u, re.I
+                    )
+                ),
+                None,
+            )
+        except Exception as exc:
+            logger.warning("재접속 후보 조회 실패: %s", type(exc).__name__)
+            return None
+        if not direct or self.stop.is_set() or self.expired():
+            return None
+        retry = cmd.copy()
+        retry[retry.index("-i") + 1] = direct
+        return retry
 
     def expired(self):
         return self.deadline is not None and time.monotonic() >= self.deadline
@@ -108,8 +146,10 @@ class DirectRecovery:
         for attempt, delay in enumerate(DELAYS, start=1):
             if self.stop.is_set() or self.expired():
                 return "stopped"
-            query_only = getattr(manager, "session_platform", None) == "tiktok" and re.search(
-                rb"\b403\b", error
+            query_only = (
+                getattr(manager, "session_platform", None) == "tiktok"
+                and re.search(_DENIED, error, re.I)
+                and not re.search(_IO_ERROR, error, re.I)
             )
             if not self.key or (_PERMANENT.search(error) and not query_only) or parts[0] not in cmd:
                 return "partial"
@@ -129,8 +169,16 @@ class DirectRecovery:
                 return "partial"
             if not StorageManager.check_disk_before_recording(channel_name=name):
                 return "partial"
-            path = sibling(parts[0], "retry")
-            retry = self.retry_command(cmd, parts[0], path)
+            path = retry_path(parts[0], self.reconnects + 1, manager.recording_id)
+            current = cmd
+            if self.refresh_urls and "-i" in cmd:
+                current = await self.fresh_command(cmd, broadcast_key(meta))
+                if self.stop.is_set() or self.expired() or not manager.is_recording:
+                    return "stopped"
+                if current is None:
+                    self.end_reason = "refresh_failed"
+                    return "partial"
+            retry = self.retry_command(current, parts[0], path)
             if retry is None:
                 return "stopped"
             manager.output_path = path
@@ -158,6 +206,8 @@ class DirectRecovery:
                     self.unresolved_stall = error.startswith(YOUTUBE_STALL)
                 else:
                     self.empty_retry = True
+                    if os.path.isfile(path):
+                        self.identities[path] = integrity._identity(path)
                     self._protect_partial(path)
                     if error.startswith(YOUTUBE_STALL):
                         self.unresolved_stall = True
@@ -215,14 +265,11 @@ class DirectRecovery:
                 self.end_reason = "confirmed_end"
             elif not self.end_reason:
                 self.end_reason = "reconnect_failed"
-            if self.unresolved_stall or self.empty_retry or not self._unchanged():
+            forced = code != 0 and getattr(manager, "stop_failed", False) is True
+            if forced or self.unresolved_stall or self.empty_retry or not self._unchanged():
                 self.status = "partial"
             manager.output_path = parts[0]
-            if (
-                len(parts) > 1
-                and self.status != "partial"
-                and getattr(manager, "recovery", None) is self
-            ):
+            if len(parts) > 1 and getattr(manager, "recovery", None) is self:
                 ended = time.time()
                 self.ticket = await asyncio.to_thread(
                     recovery_job.save_handoff,
@@ -251,15 +298,62 @@ class DirectRecovery:
                     self.retry_marker.unlink(missing_ok=True)
                 except OSError:
                     logger.warning("재접속 표식 정리 실패")
-        except (Exception, asyncio.CancelledError):
+        except (Exception, asyncio.CancelledError) as exc:
+            self.end_reason = (
+                "cancelled" if isinstance(exc, asyncio.CancelledError) else "handoff_error"
+            )
             self.status = "partial"
             manager.blocked_broadcast = self.key
+            current = manager.output_path
+            if current and current not in self.identities and os.path.isfile(current):
+                try:
+                    identity = integrity._identity(current)
+                    if preserved.closed(
+                        settings.OUTPUT_DIR,
+                        getattr(manager, "recording_id", None),
+                        current,
+                        identity,
+                    ):
+                        self.identities[current] = identity
+                except integrity.ERRORS:
+                    logger.warning("중단 파트 종료 근거 미확인")
             for path in dict.fromkeys([*parts, manager.output_path]):
                 if path and os.path.isfile(path):
                     self._protect_partial(path)
             hls_gap.finalize(self.gaps, False)
             raise
         finally:
+            rid = getattr(manager, "recording_id", None)
+            logger.info(
+                "회차=%s 종료=%s 상태=%s 코드=%s 파트=%d",
+                rid,
+                self.end_reason,
+                self.status,
+                code,
+                len(parts),
+            )
+            if self.status == "partial" and rid and self.identities:
+                try:
+                    job = preserved.record(
+                        settings.OUTPUT_DIR,
+                        rid,
+                        self.identities,
+                        self.end_reason,
+                        code,
+                        "deferred" if getattr(self, "ticket", None) else "not_joined",
+                        self.gaps,
+                    )
+                    if (
+                        job
+                        and not settings.REMUXER_ENABLED
+                        and preserved.read(job)["state"] == "waiting"
+                    ):
+                        from app.services.post_processing import dispatch_preserved
+                        from app.utils.async_tasks import spawn_background_task
+
+                        spawn_background_task(dispatch_preserved(rid), name=f"preserve-{rid}")
+                except integrity.ERRORS as exc:
+                    logger.warning("회차=%s 인계 실패: %s", rid, type(exc).__name__)
             if hasattr(manager, "capture_ended_at"):
                 recording_dashboard.finish_processing(manager, name)
         if self.gaps and self.status == "partial":

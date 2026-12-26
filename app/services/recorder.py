@@ -21,6 +21,7 @@ from app.utils.recovery_parts import youtube_tracks_aligned
 from app.utils.telegram_bot import send_error_alert, send_telegram_message
 from app.utils.youtube_retry import YOUTUBE_STALL
 from scripts import media_integrity as integrity
+from scripts import preserved
 
 FLV_MIN_VALID_BYTES = 4096
 YOUTUBE_START_SECONDS = 150  # 방송 준비 대기 최대 1회(120초)와 초기 수신 여유
@@ -47,6 +48,42 @@ def _discard_failed_output(output_path: str) -> None:
     with contextlib.suppress(OSError):
         if os.path.exists(output_path):
             os.remove(output_path)
+
+
+def _writer_identity(pid, created, output):
+    proc = psutil.Process(pid)
+    if created is None or proc.create_time() != created or os.path.islink(output):
+        return None
+    before = integrity._identity(output)[:2]
+    for handle in proc.open_files():
+        if os.path.normcase(handle.path) != os.path.normcase(os.path.abspath(output)):
+            continue
+        if (
+            handle.fd < 0
+            or not os.path.isdir("/proc/self/fd")
+            or getattr(handle, "mode", None) not in ("w", "a", "r+", "w+", "a+")
+            or integrity._identity(f"/proc/{pid}/fd/{handle.fd}")[:2] != before
+        ):
+            continue
+        if proc.is_running() and integrity._identity(output)[:2] == before:
+            return before
+    return None
+
+
+async def _observe_writer(child, output, created):
+    """자식이 살아 있을 때 첫 파일의 장치와 inode를 고정한다."""
+    if not os.path.isdir("/proc/self/fd"):
+        return None
+    while child.returncode is None:
+        try:
+            if os.path.isfile(output):
+                identity = await asyncio.to_thread(_writer_identity, child.pid, created, output)
+                if identity:
+                    return identity
+            await asyncio.sleep(0.1)
+        except (OSError, psutil.Error):
+            return None
+    return None
 
 
 class RecorderManager:
@@ -97,9 +134,12 @@ class RecorderManager:
                 manager.process_created = info.get("created")
                 manager.recording_id = meta.get("recording_id") or manager.recording_id
                 manager.session_broadcast_id = meta.get("broadcast_id")
-                manager.restored_retry = bool(meta.get("retry")) or os.path.basename(
-                    meta.get("output_path") or ""
-                ).startswith("retry-")
+                filename = os.path.basename(meta.get("output_path") or "")
+                manager.restored_retry = (
+                    bool(meta.get("retry"))
+                    or filename.startswith("retry-")
+                    or preserved.retry_name(filename)
+                )
                 manager.session_platform = meta.get("platform", "unknown")
                 manager.session_channel_name = meta.get("name", ch_id)
                 manager.session_title = meta.get("title", "")
@@ -431,12 +471,14 @@ class RecorderManager:
             settings.OUTPUT_DIR, self.output_path, "recording"
         ):
             raise RuntimeError("녹화 경로 보호 실패")
+        owner, rid, output = self.session_owner, self.recording_id, self.output_path
         self.process = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
 
+        child = self.process
         self.process_created = None
         with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
             self.process_created = psutil.Process(self.process.pid).create_time()
@@ -457,6 +499,11 @@ class RecorderManager:
         if self._stop_requested and self.process.returncode is None:
             await self._stop_current(channel_name)
 
+        observe = (
+            asyncio.create_task(_observe_writer(child, output, self.process_created))
+            if output and str(output).lower().endswith(".ts") and output in cmd
+            else None
+        )
         try:
             if self.session_platform == "youtube" and self.output_path:
                 stderr_bytes = await self._youtube_output(channel_name)
@@ -467,7 +514,48 @@ class RecorderManager:
                 await self._kill_process_tree(channel_name)
                 await self.process.wait()
             raise
-        returncode = self.process.returncode
+        finally:
+            observed = None
+            if observe:
+                if not observe.done():
+                    observe.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    observed = await observe
+            if (
+                self.process is child
+                and self.session_owner is owner
+                and rid == self.recording_id
+                and output
+                and observe
+                and output in cmd
+                and os.path.isfile(output)
+            ):
+                try:
+                    if not observed:
+                        # 기존 정상 완료 경로는 유지하되 핸들 검증 없는 보호 복사 증명은 발급하지 않는다.
+                        from app.utils.process_state import _recording_command
+
+                        if not _recording_command(cmd, output) or (
+                            os.path.isdir("/proc/self/fd") and child.returncode != 0
+                        ):
+                            raise ValueError("writer_changed")
+                        logger.warning("회차=%s 쓰기 핸들 검증 불가: 보호 복사 보류", rid)
+                    else:
+                        preserved.close_writer(
+                            settings.OUTPUT_DIR,
+                            rid,
+                            output,
+                            child.pid,
+                            self.process_created,
+                            child.returncode,
+                            observed=observed,
+                        )
+                except ValueError:
+                    integrity.protect(settings.OUTPUT_DIR, output, "partial")
+                    raise
+                except integrity.ERRORS as exc:
+                    logger.warning("회차=%s 종료 근거 저장 실패: %s", rid, type(exc).__name__)
+        returncode = child.returncode
         logger.info(f"[{channel_name}] 프로세스 종료. Return Code: {returncode}")
         return returncode, stderr_bytes
 
@@ -506,19 +594,24 @@ class RecorderManager:
         로그에 남기기 전에 값 부분을 ***로 치환한다. 실측: 마스킹 전
         data/app.log*에서 Cookie= 포함 14건 유출 확인.
         """
-        import re
+        from app.core.logger import redact
 
-        sensitive_patterns = re.compile(
-            r"(Cookie=.*|Authorization=.*|po_token=\S+.*|visitor_data=\S+.*"
-            r"|base_url=\S+.*)"
-        )
-        masked: list[str] = []
+        masked = []
+        hide = False
         for arg in cmd:
-            if sensitive_patterns.search(arg):
-                # 값 부분(= 다음)을 ***로 치환
-                masked.append(re.sub(r"=(.*)$", "=***", arg))
-            else:
-                masked.append(arg)
+            masked.append("***" if hide else redact(arg))
+            hide = arg.lower() in {
+                "--proxy",
+                "-http_proxy",
+                "--cookies",
+                "--cookie",
+                "--username",
+                "--password",
+                "--api-key",
+                "--token",
+                "-headers",
+                "--add-header",
+            }
         return masked
 
     async def _handle_completion(

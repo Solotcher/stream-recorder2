@@ -23,6 +23,13 @@ from app.worker.celery_app import celery_app  # noqa: F401
 # --- 동기 유틸리티 (Celery Worker 컨텍스트용) ---
 
 
+@shared_task(ignore_result=True)
+def preserved_copy(recording_id: str):
+    from scripts import preserved
+
+    preserved.run(settings.OUTPUT_DIR, recording_id)
+
+
 def _run_async(coro: Any) -> Any:
     """Celery sync worker 컨텍스트에서 async 함수를 안전하게 실행 (event loop 격리)"""
     try:

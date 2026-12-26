@@ -3,7 +3,7 @@ import re
 import aiohttp
 
 from app.core.config import settings
-from app.core.logger import logger
+from app.core.logger import logger, redact
 
 
 def escape_html(text: str) -> str:
@@ -13,7 +13,7 @@ def escape_html(text: str) -> str:
 
 async def send_error_alert(channel_name: str, context: str, error_msg: str) -> None:
     """시스템 주요 에러 발생 시 지정 포맷으로 알림 전송"""
-    safe_err = escape_html(str(error_msg))
+    safe_err = escape_html(redact(str(error_msg)))
     msg = f"🚨 <b>시스템 에러 알림</b> 🚨\n\n채널명: <b>{channel_name}</b>\n발생위치: {context}\n오류내용:\n<code>{safe_err}</code>"
     await send_telegram_message(msg)
 
@@ -45,6 +45,7 @@ async def send_telegram_message(message: str) -> bool:
     (BotFather에서 획득한 토큰 및 Chat ID 사용)
     DISCORD_WEBHOOK_URL 설정 시 Discord에도 동시 발송합니다.
     """
+    message = redact(message)
     await _post_discord(message)
 
     token = (settings.TELEGRAM_BOT_TOKEN or "").strip()

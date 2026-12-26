@@ -35,7 +35,7 @@ jobs:
         run: ruff format --check
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Playwright 1.57의 Chromium 의존성 설치 환경
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -56,6 +56,17 @@ jobs:
         run: |
           node tests/frontend_youtube_url.mjs
           node tests/ws_reconnect.mjs
+
+      - name: Browser regression and media tools
+        env:
+          SR2_CHROMIUM: "1"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          npm install --no-save --no-package-lock playwright@1.57.0
+          npx playwright install --with-deps chromium
+          node tests/frontend_dashboard.mjs
+          node tests/frontend_focus.cjs
 
       - name: Run tests
         run: python -m pytest tests/ -v --tb=short --cov=app --cov-report=term-missing

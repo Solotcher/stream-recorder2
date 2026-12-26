@@ -60,9 +60,11 @@ async def _lifespan_startup(app: FastAPI):
 
     await schedule_background_updates_async()
 
+    from app.services.post_processing import resume_preserved
     from app.services.recorder import RecorderManager
     from app.services.recording_dashboard import restore_recovery
     from app.utils.async_tasks import spawn_background_task
+    from scripts import preserved
     from scripts.recovery_job import resume_pending
 
     try:
@@ -71,7 +73,9 @@ async def _lifespan_startup(app: FastAPI):
             m.recording_id for m in RecorderManager.get_all_instances().values() if m.is_recording
         }
         await asyncio.to_thread(restore_recovery, settings.OUTPUT_DIR, active)
+        await asyncio.to_thread(preserved.restore, settings.OUTPUT_DIR, active)
         if not settings.REMUXER_ENABLED:
+            spawn_background_task(resume_preserved(), name="resume-preserved")
             spawn_background_task(
                 asyncio.to_thread(resume_pending, settings.OUTPUT_DIR), name="resume-recovery"
             )

@@ -216,6 +216,32 @@ async def get_remux_status() -> dict[str, Any]:
     }
 
 
+@router.get("/remux/preserved/preview")
+def preview_preserved():
+    from app.core.config import settings
+    from scripts import preserved
+
+    return list(preserved.preview(settings.OUTPUT_DIR))
+
+
+@router.post("/remux/preserved/{recording_id}/retry")
+async def retry_preserved(recording_id: str):
+    import asyncio
+
+    from app.core.config import settings
+    from app.services.post_processing import dispatch_preserved
+    from app.utils.async_tasks import spawn_background_task
+    from scripts import preserved
+
+    try:
+        await asyncio.to_thread(preserved.retry, settings.OUTPUT_DIR, recording_id)
+    except (ValueError, OSError, KeyError, TypeError):
+        raise HTTPException(409, "회차 또는 처리 상태를 확인하세요.") from None
+    if not settings.REMUXER_ENABLED:
+        spawn_background_task(dispatch_preserved(recording_id), name=f"retry-{recording_id}")
+    return {"status": "queued"}
+
+
 @router.post("/remux/retry")
 async def retry_remux(req: RemuxRetryRequest) -> dict[str, str]:
     """파일 재시도 접수 — .ts는 리먹서 명령 큐, .webm은 변환 태스크로 분기한다."""

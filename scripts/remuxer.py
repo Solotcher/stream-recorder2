@@ -24,7 +24,7 @@ if not __package__:
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers.polling import PollingObserver as Observer
 
-from scripts import recovery_job
+from scripts import preserved, recovery_job
 
 # Redis 보고/명령 프로토콜 키 (Task 8 대시보드가 읽고 쓴다)
 STATUS_KEY = "remuxer:status"  # STRING: JSON 배열 [{file, state, percent}], TTL 60초 하트비트
@@ -339,7 +339,7 @@ class RemuxWorker:
         base = os.path.basename(filepath)
         if not base.endswith(".ts"):
             return False
-        if "_part" in base:
+        if "_part" in base or preserved.retry_name(base):
             return False
         return "fixed_" not in base
 
@@ -539,6 +539,9 @@ class RemuxWorker:
     def process(self, ts_path: str):
         changed = False
         try:
+            if self.running and ts_path.endswith(".preserve"):
+                preserved.run(self.config.WATCH_DIR, Path(ts_path).stem)
+                return
             if self.running and ts_path.endswith(".recover"):
                 with self.lock:
                     self._status[ts_path].update(state="running", phase="recovering")
@@ -571,6 +574,7 @@ class RemuxWorker:
     def _dispatch_ready(self, now):
         """재시도 루프 한 곳에서만 후보를 정렬하고 빈 자리만 배정한다."""
         tickets = list(recovery_job.pending(self.config.WATCH_DIR))
+        tickets.extend(preserved.pending(self.config.WATCH_DIR))
         with self.lock:
             for ticket in tickets:
                 if str(ticket) not in self.processing_files:
@@ -579,7 +583,7 @@ class RemuxWorker:
         ready = []
         for path, previous in candidates:
             try:
-                if path.endswith(".recover"):
+                if path.endswith((".recover", ".preserve")):
                     data = json.loads(Path(path).read_text(encoding="ascii"))
                     ended = float(data["ended_at"])
                     with self.lock:

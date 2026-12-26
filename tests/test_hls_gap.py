@@ -226,6 +226,7 @@ async def test_dashboard_gap_requires_verified_merge(tmp_path, monkeypatch, vali
     monkeypatch.setattr(dr, "merge_recovery_parts", merge)
     monkeypatch.setattr(gap, "recover_gap", recover)
     manager = SimpleNamespace(
+        recording_id="c" * 32,
         output_path=str(first),
         is_recording=True,
         _execute_subprocess=execute,
