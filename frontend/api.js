@@ -1239,6 +1239,7 @@ const _REMUX_KIND_LABELS = {
 };
 
 const phases = new Map([
+    ['unconfirmed','진행 정보 확인 불가'],
     ['probe','원본 분석'],['copy','MP4 무손실 변환'],['verify','결과 분석'],['publish','결과 확정'],
     ['recovering', '복구 확인 중'],
     ['basic_check', '기본 검사 중'],

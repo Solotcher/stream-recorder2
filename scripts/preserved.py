@@ -237,7 +237,7 @@ def _snapshot(path, data):
     sample = json.loads(marker.read_text("ascii"))
     if not isinstance(sample, dict) or sample.get("attempt") != data.get("attempt", 0):
         return {}
-    if not number(sample.get("updated_at")) or time.time() - sample["updated_at"] > 60:
+    if not number(sample.get("updated_at")) or not 0 <= time.time() - sample["updated_at"] <= 60:
         return {}
     return sample
 
@@ -279,7 +279,7 @@ def status(root, rid):
         ):
             return None
         sample = _snapshot(path, data)
-        index = sample.get("part_index", 1)
+        index = sample.get("part_index", data.get("part_index", 1))
         if not isinstance(index, int) or not 1 <= index <= len(data["parts"]):
             return None
         part = data["parts"][index - 1]
@@ -291,8 +291,16 @@ def status(root, rid):
 
 
 def _status_fields(data, sample, index, part):
-    phase = sample.get("phase", "waiting")
-    if phase not in ("probe", "copy", "verify", "checking_output", "publish", "waiting"):
+    phase = sample.get("phase", "waiting" if data["state"] == "waiting" else "unconfirmed")
+    if phase not in (
+        "probe",
+        "copy",
+        "verify",
+        "checking_output",
+        "publish",
+        "waiting",
+        "unconfirmed",
+    ):
         return None
     fields = {
         k: sample[k]
@@ -305,7 +313,7 @@ def _status_fields(data, sample, index, part):
         kind="preserved",
         recording_id=data["recording_id"],
         path=Path(part["source"]).name,
-        state="running" if sample else "queued",
+        state="running" if data["state"] == "running" else "queued",
         phase=phase,
         part_index=index,
         copy_total=len(data["parts"]),

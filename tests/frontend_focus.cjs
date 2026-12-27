@@ -241,6 +241,21 @@ async function dashboard(browser) {
     await page.locator('#return-to-list').click();
     assert.equal(await page.evaluate(()=>document.activeElement.textContent),'작업 셋');
     if(process.env.SR2_SHOT) await page.locator('.result-grid').screenshot({path:process.env.SR2_SHOT});
+    await page.evaluate(async()=>{
+        const {apiFetch}=await import('/static/api.js');
+        let release;
+        window.prompt=()=>null;
+        window.fetch=async url=>url.includes('/records/history') ?
+            {ok:true,json:()=>new Promise(resolve=>{release=resolve;})} : {ok:false,status:401};
+        document.getElementById('open-history').click();
+        await new Promise(resolve=>setTimeout(resolve,0));
+        await apiFetch('/api/records/active');
+        release({data:[{name:'이전 응답',state:'ok',ended_at:1}],total:1,limit:20});
+    });
+    assert.equal(await page.locator('#history-dialog').isVisible(),false);
+    for(const id of ['history-results','work-details','recentRecordings','work-jobs-list','activeJobsTbody']) {
+        assert.equal(await page.locator(`#${id}`).textContent(),'');
+    }
     assert.deepEqual(errors,[]);
     await page.close();
 }

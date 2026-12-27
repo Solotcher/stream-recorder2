@@ -414,7 +414,12 @@ def test_previous_attempt_sample_ignored(clip, tmp_path):
     data.update(state="running", attempt=2)
     jobs.save(ticket, data)
     jobs.save(ticket.with_suffix(".progress"), dict(attempt=1, phase="copy", part_index=1))
-    assert jobs.status(tmp_path, ticket.stem)["phase"] == "waiting"
+    assert jobs.status(tmp_path, ticket.stem)["phase"] == "unconfirmed"
+    jobs.save(
+        ticket.with_suffix(".progress"), dict(attempt=2, phase="copy", part_index=1, updated_at=1)
+    )
+    status = jobs.status(tmp_path, ticket.stem)
+    assert status["state"] != "queued" and status["phase"] == "unconfirmed"
 
 
 def test_observation_video_only():

@@ -94,7 +94,7 @@ export function liveHtml(job, label, meter, now, formatSeconds) {
     if (job.part_index) html += line('개별 MP4',`${job.part_index}/${job.copy_total}`);
     html += line('현재 단계',label) + meter;
     if (job.started_at) html += line('처리 경과',formatSeconds(now-job.started_at));
-    else if (job.queued_at) html += line('대기 시간',formatSeconds(now-job.queued_at));
+    else if (job.queued_at && job.state==='queued') html += line('대기 시간',formatSeconds(now-job.queued_at));
     if (job.next_at>now) html += line('다음 시도',stamp(job.next_at));
     if (job.name) html += `<p>${escapeHtml(name)}</p>`;
     return html + timeline(job.timings);
