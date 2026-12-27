@@ -93,7 +93,7 @@ async def _scan_remuxer_status() -> list[dict] | None:
                 "progress_known": entry.get("progress_known"),
                 **{
                     key: entry[key]
-                    for key in (*PROGRESS_FIELDS, "started_at", "timings")
+                    for key in (*PROGRESS_FIELDS, "started_at", "timings", "source_identity")
                     if key in entry
                 },
             }
@@ -243,6 +243,9 @@ async def retry_preserved(recording_id: str):
         await asyncio.to_thread(preserved.retry, settings.OUTPUT_DIR, recording_id)
     except (ValueError, OSError, KeyError, TypeError):
         raise HTTPException(409, "회차 또는 처리 상태를 확인하세요.") from None
+    from app.services import recording_history
+
+    await asyncio.to_thread(recording_history.retry, recording_id)
     if not settings.REMUXER_ENABLED:
         spawn_background_task(dispatch_preserved(recording_id), name=f"retry-{recording_id}")
     return {"status": "queued"}

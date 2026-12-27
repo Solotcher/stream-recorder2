@@ -6,14 +6,15 @@ GET /records/active, POST /records/manual/start, POST /channel/{id}/start|stop �
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 
 from app.api import vod, youtube_links
 from app.api.schemas import ManualRecordRequest, VodDownloadRequest
 from app.core.logger import logger
 from app.services import recording_dashboard as dashboard
+from app.services import recording_history as history
 from app.services.recorder import RecorderManager
 from app.services.session_manager import SessionManager
 from app.services.storage_manager import StorageManager
@@ -23,6 +24,28 @@ from app.utils.event_bus import broadcast_event
 from app.utils.safe_id import external_channel_id, validate_channel_id, validate_channel_key
 
 router = APIRouter()
+
+
+@router.get("/records/history")
+def get_history(
+    channel: str = Query("", max_length=240),
+    start: int | None = Query(None, ge=0, le=253402300799),
+    end: int | None = Query(None, ge=0, le=253402300799),
+    state: Literal[
+        "unknown", "checking", "pending", "partial", "basic_ok", "ok", "damaged", "failed"
+    ]
+    | None = None,
+    page: int = Query(1, ge=1, le=100000000),
+    limit: int = Query(20, ge=1, le=50),
+):
+    """종료 시각 기준 UTC 초 [start,end), 회차별 최신순."""
+    if start is not None and end is not None and start >= end:
+        raise HTTPException(422, "종료일을 확인하세요.")
+    try:
+        return history.search(channel.strip(), start, end, state, page, limit)
+    except history.ERRORS as exc:
+        logger.warning("녹화 이력 조회 실패: %s", type(exc).__name__)
+        raise HTTPException(503, "녹화 이력을 불러올 수 없습니다.") from None
 
 
 @router.get("/records/active")

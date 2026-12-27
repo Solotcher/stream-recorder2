@@ -222,6 +222,7 @@ class RemuxWorker:
             entries = [
                 {
                     "file": path,
+                    "source_identity": self.processing_files.get(path),
                     "state": entry["state"],
                     "percent": entry["percent"],
                     "phase": entry["phase"],

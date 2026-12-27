@@ -225,6 +225,7 @@ async def trigger_recording(
         record_type=record_type,
     )
     recorder.session_started_at = session.started_at
+    recorder.requested_resolution = resolution
     recorder.session_part = session.part
     recorder.session_platform = session.platform
     recorder.session_broadcast_id = key

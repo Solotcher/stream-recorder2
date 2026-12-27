@@ -1,5 +1,6 @@
 """녹화 제어와 독립적인 세션별 저장 속도와 최근 검사 결과."""
 
+import asyncio
 import json
 import math
 import re
@@ -9,6 +10,8 @@ from pathlib import Path
 from threading import Lock
 
 from app.core.config import settings
+from app.core.logger import logger
+from app.services import recording_history as history
 from scripts import media_integrity as integrity
 from scripts import preserved, recovery_job
 
@@ -36,10 +39,20 @@ def attach_recordings(jobs):
     """보호 작업은 실제 티켓으로 식별하고, 확인한 회차만 이름을 붙인다."""
     with _refresh:
         names = {row["_rid"]: row["name"] for row, _ in _history if "_rid" in row}
+        sources = [(row["_rid"], p) for row, _ in _history for p in row.get("_sources", ())]
     ids = set(names)
     output = []
     for job in jobs:
         path = Path(str(job.get("path", "")))
+        identity = job.pop("source_identity", None)
+        if identity and job.get("state") in ("running", "queued", "remuxing"):
+            matches = [
+                rid
+                for rid, p in sources
+                if p["_id"] == identity and Path(settings.OUTPUT_DIR) / p["_path"] == path
+            ]
+            if len(matches) == 1:
+                job.update(recording_id=matches[0], name=names[matches[0]])
         if path.suffix in (".preserve", ".recover") and re.fullmatch("[a-f0-9]{32}", path.stem):
             if path.suffix == ".preserve":
                 ids.add(path.stem)
@@ -127,8 +140,12 @@ def active(recorder):
     if not isinstance(sampler, Sampler):
         sampler = recorder.dashboard_sampler = Sampler()
     size, rate = sampler.sample(recorder.output_path, time.monotonic())
+    resolution = getattr(recorder, "requested_resolution", None)
     return dict(
         metrics(recorder.recovery),
+        requested_resolution=resolution
+        if isinstance(resolution, str) and re.fullmatch(r"[\w.+-]{1,32}", resolution)
+        else None,
         size_bytes=size,
         bytes_per_second=rate,
         storage_delayed=sampler.delayed,
@@ -141,17 +158,26 @@ def remember(recorder, name):
     recovery = recorder.recovery
     state = "partial" if recovery and recovery.status == "partial" else "unknown"
     paths = getattr(recorder, "dashboard_parts", None) or [recorder.output_path]
+    if state != "partial" and recorder.output_path and recorder.output_path not in paths:
+        paths = [recorder.output_path]
     recorder.dashboard_parts = None
     files = []
     for path in paths:
         if path:
             try:
-                files.append((path, integrity._identity(path)))
+                captured = getattr(recorder, "dashboard_source", None)
+                identity = (
+                    captured[1]
+                    if isinstance(captured, tuple) and captured[0] == path
+                    else integrity._identity(path)
+                )
+                files.append((path, identity))
             except integrity.ERRORS:
                 files.append((path, None))
+    recorder.dashboard_source = None
     row = dict(
         metrics(recovery),
-        name=name,
+        name=history.label(name),
         ended_at=getattr(recorder, "capture_ended_at", time.time()),
         state=state,
     )
@@ -161,6 +187,8 @@ def remember(recorder, name):
     if getattr(recorder, "restored_retry", False) is True:
         row["state"] = "partial"
         row["missing_seconds"] = row["remaining_seconds"] = None
+    if isinstance(rid, str) and re.fullmatch("[a-f0-9]{32}", rid):
+        _archive(row, files, recorder, rid)
     with _refresh:
         if rid:
             for entry in list(_history):
@@ -168,6 +196,53 @@ def remember(recorder, name):
                     _history.remove(entry)
             row["_rid"] = rid
         _history.appendleft((row, files))
+
+
+def _archive(row, files, recorder, rid):
+    try:
+        sources = list(history.sources(files))
+        row.update(recording_id=rid, _sources=sources, parts=sources)
+        started = getattr(recorder, "session_started_at", None)
+        if hasattr(started, "timestamp") and preserved.number(value := started.timestamp()):
+            row["started_at"] = value
+        platform = getattr(recorder, "session_platform", None)
+        if isinstance(platform, str) and re.fullmatch("[a-z0-9_-]{1,30}", platform):
+            row["platform"] = platform
+        if row.get("end_reason") and not re.fullmatch("[a-z_]{1,40}", row["end_reason"]):
+            row.pop("end_reason")
+        status = getattr(recorder.recovery, "status", None)
+        if status in ("ended", "partial", "stopped"):
+            row["capture_result"] = status
+        if row.get("_ticket"):
+            row["recovery_result"] = recovery_job.result(row["_ticket"])
+            row["missing_seconds"] = row["remaining_seconds"] = None
+        if not history.save({k: v for k, v in row.items() if k != "_ticket"}):
+            row["_unsaved"] = True
+    except history.ERRORS as exc:
+        logger.warning("녹화 이력 보관 실패: %s", type(exc).__name__)
+
+
+def refresh_history():
+    try:
+        with _refresh:
+            missed = [row.copy() for row, _ in _history if row.get("_unsaved")]
+        for row in missed:
+            if history.save(
+                {k: v for k, v in row.items() if k not in ("_ticket", "_unsaved", "_rid")}
+            ):
+                with _refresh:
+                    for item, _ in _history:
+                        if item.get("_rid") == row["_rid"]:
+                            item.pop("_unsaved", None)
+        history.refresh(_state)
+    except history.ERRORS as exc:
+        logger.warning("녹화 이력 갱신 실패: %s", type(exc).__name__)
+
+
+async def maintain_history():
+    while True:
+        await asyncio.to_thread(refresh_history)
+        await asyncio.sleep(10)
 
 
 def _state(path, identity):
@@ -189,6 +264,8 @@ def _state(path, identity):
             ):
                 return "ok"
             return "unknown"
+        if phase == "held" and data.get("state") == "basic_ok" and data.get("identity") == identity:
+            return "basic_ok"
         if integrity._identity(path) != identity:
             return "unknown"
         if phase in ("pending", "checking", "partial"):
@@ -245,10 +322,18 @@ def restore_recovery(root, active=()):
             )
         except integrity.ERRORS:
             continue
+    try:
+        saved = history.latest()
+    except history.ERRORS:
+        saved = []
     with _refresh:
         seen = {row.get("_rid") for row, _ in _history}
-        for row in sorted(rows, key=lambda r: r["ended_at"]):
-            if row["_rid"] not in seen:
+        combined = {row["_rid"]: row for row in rows}
+        for row in saved:
+            row["_rid"] = row["recording_id"]
+            combined[row["_rid"]] = row
+        for row in sorted(combined.values(), key=lambda r: (r["ended_at"], r["_rid"])):
+            if row["_rid"] not in seen and row["_rid"] not in active:
                 _history.appendleft((row, []))
 
 
@@ -261,6 +346,16 @@ def recent():
 def _snapshot():
     rows = []
     for row, files in list(_history):
+        if "_sources" in row:
+            try:
+                history.observe(row, _state)
+            except history.ERRORS as exc:
+                logger.debug("이력 상태 확인 보류: %s", type(exc).__name__)
+            public = history.public(row)
+            if row.get("_unsaved"):
+                public["history_unavailable"] = True
+            rows.append(public)
+            continue
         if files and row["state"] in ("unknown", "checking", "pending"):
             states = {_state(*file) for file in files}
             row["state"] = next(

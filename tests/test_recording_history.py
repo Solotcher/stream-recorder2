@@ -1,0 +1,138 @@
+import json
+from collections import deque
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.services import recording_dashboard as dash
+from app.services import recording_history as history
+from scripts import media_integrity as mi
+from scripts import preserved
+
+
+@pytest.fixture
+def rec(monkeypatch, tmp_path):
+    monkeypatch.setattr(history, "DB_PATH", tmp_path / "history.db")
+    monkeypatch.setattr(dash.settings, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(dash.settings, "API_KEY", "")
+    monkeypatch.setattr(dash, "_history", deque(maxlen=10))
+    history.initialize()
+    path = tmp_path / "clip.ts"
+    path.write_bytes(b"sample")
+    return SimpleNamespace(
+        recording_id="a" * 32, output_path=path, capture_ended_at=100, recovery=None
+    )
+
+
+def test_restart_partial(rec, tmp_path):
+    rec.recovery = SimpleNamespace(status="partial", reconnects=0, gaps=[])
+    path = rec.output_path
+    mi.protect(tmp_path, path, "partial")
+    ticket = preserved.record(
+        tmp_path, rec.recording_id, {path: mi._identity(path)}, "end_unknown", 1, "not_joined"
+    )
+    dash.remember(rec, "첫 채널")
+    target = path.with_suffix(".mp4")
+    target.write_bytes(b"result")
+    mi.protect(tmp_path, target, "partial")
+    data = preserved.read(ticket)
+    data.update(state="completed")
+    data["parts"][0].update(
+        result="ok",
+        target=target.name,
+        media=mi._identity(target),
+        timings={"video": 2},
+        quality={"height": 1080, "secret": "private"},
+    )
+    preserved.save(ticket, data)
+    dash._history.clear()
+    dash.refresh_history()
+    dash.restore_recovery(tmp_path)
+    (row,) = dash.recent()
+    assert row["name"] == "첫 채널" and row["state"] == "partial" and row["copy_done"] == 1
+    assert row["parts"][0]["quality"] == {"height": 1080}
+    assert row["parts"][0]["timings"] == {"video": 2}
+    assert "private" not in json.dumps(row)
+    target.unlink()
+    (row,) = history.search()["data"]
+    assert row["parts"][0]["availability"] == "missing" and row["copy_done"] == 1
+    target.write_bytes(b"another")
+    assert history.search()["data"][0]["parts"][0]["availability"] == "different"
+
+
+def test_history_filters(rec):
+    for i, name in enumerate(("이전", "채널 A", "채널 B", "이후")):
+        rec.capture_ended_at = [99, 100, 100, 101][i]
+        rec.recording_id = str(i) * 32
+        dash.remember(rec, name)
+        dash.remember(rec, name)
+    client = TestClient(app)
+    url = "/api/records/history"
+    data = client.get(url, params=dict(start=100, end=101, limit=1, page=2, state="unknown")).json()
+    assert data["total"] == 2 and data["data"][0]["name"] == "채널 A"
+    assert client.get(url, params=dict(channel="채널 B")).json()["total"] == 1
+    assert client.get(url + "?limit=51").status_code == 422
+    assert client.get(url + "?start=12&end=10").status_code == 422
+    assert client.get(url + "?state=bogus").status_code == 422
+
+
+def test_match_running_reports_by_identity(rec):
+    path = rec.output_path
+    dash.remember(rec, "첫 채널")
+    sample = dict(state="running", path=str(path), source_identity=mi._identity(path))
+    first, second = dash.attach_recordings([sample, dict(sample, source_identity=[1, 2, 3, 4])])
+    assert first["recording_id"] == rec.recording_id and first["name"] == "첫 채널"
+    assert "recording_id" not in second and "source_identity" not in first
+
+
+def test_partial_source_mismatch(rec, tmp_path):
+    path = rec.output_path
+    rec.recovery = SimpleNamespace(status="partial", reconnects=0, gaps=[])
+    ticket = preserved.record(
+        tmp_path, rec.recording_id, {path: [1, 2, 3, 4]}, "end_unknown", 1, "not_joined"
+    )
+    assert ticket
+    dash.remember(rec, "원본")
+    assert "copy_state" not in dash.recent()[0]
+
+
+def test_basic_output_survives_source_removal(rec, tmp_path, monkeypatch):
+    path = rec.output_path
+    target = path.with_suffix(".mp4")
+    target.write_bytes(b"copy")
+    mi.protect(tmp_path, path)
+    monkeypatch.setattr(mi, "_has_video", lambda p: True)
+    dash.remember(rec, "기본")
+    assert mi.basic_generated(tmp_path, path, mi.basic_source(tmp_path, path), target)
+    path.unlink()
+    dash.refresh_history()
+    (row,) = history.search()["data"]
+    assert row["state"] == "basic_ok" and row["parts"][0]["filename"] == target.name
+
+
+def test_delayed_result_outside_recent(rec, tmp_path, valid_media):
+    path = rec.output_path
+    assert mi.protect(tmp_path, path)
+    dash.remember(rec, "처음")
+    for i in range(11):
+        rec.recording_id = f"{i:032x}"
+        rec.capture_ended_at += 1
+        rec.output_path = tmp_path / f"{i}.ts"
+        dash.remember(rec, "다음")
+    assert mi.finish(tmp_path, [], path)
+    dash.refresh_history()
+    assert history.search(channel="처음")["data"][0]["state"] == "ok"
+
+
+def test_no_external_paths_and_failure_fallback(rec, tmp_path, monkeypatch):
+    rec.output_path = tmp_path.parent / "secret.mp4"
+    dash.remember(rec, "https://example.invalid/private")
+    text = json.dumps(history.search())
+    assert "private" not in text and "secret" not in text
+    monkeypatch.setattr(history, "DB_PATH", tmp_path)
+    rec.recording_id = "b" * 32
+    dash.remember(rec, "안전")
+    assert dash.recent()[0]["name"] == "안전"
+    assert TestClient(app).get("/api/records/history").status_code == 503

@@ -62,6 +62,13 @@ def report_job(
     }
     if phase:
         payload.update(phase=phase, progress_known=False)
+    if state == "running" and kind in ("remux", "integrity"):
+        from scripts import media_integrity
+
+        try:
+            payload["source_identity"] = media_integrity._identity(path)
+        except media_integrity.ERRORS as exc:
+            logger.debug("작업 파일 식별 실패: %s", type(exc).__name__)
     if sample and kind in ("integrity", "remux") and state == "running":
         from scripts.media_integrity import PROGRESS_FIELDS
 
