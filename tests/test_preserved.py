@@ -339,6 +339,20 @@ def clip(tmp_path):
     return path
 
 
+def test_inspection_uses_four_video_threads_and_one_audio_thread(clip, monkeypatch):
+    decode = mi._decode_track
+    threads = []
+
+    def observe(cmd, timeout, track, *args):
+        options = cmd[: cmd.index("-i")]
+        threads.append((track, options[options.index("-threads") + 1]))
+        return decode(cmd, timeout, track, *args)
+
+    monkeypatch.setattr(mi, "_decode_track", observe)
+    assert mi._inspect(clip)["state"] == "ok"
+    assert threads == [("video", "4"), ("audio", "1")]
+
+
 def register(root, paths, rid="a" * 32):
     for p in paths:
         mi.protect(root, p, "partial")
