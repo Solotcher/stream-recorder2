@@ -182,7 +182,7 @@ def _has_video(path):
     return result.returncode == 0 and b"video" in result.stdout.splitlines()
 
 
-def basic_finish(root, target, source=None, expected=None):
+def basic_finish(root, target, source=None, expected=None, *, copy_seconds=None):
     """기본 검사 성공은 정밀 검사 캐시나 해제 마커를 만들지 않는다."""
     paths = [source, target] if source else [target]
     try:
@@ -207,17 +207,18 @@ def basic_finish(root, target, source=None, expected=None):
                     output=_record(root, target)[1],
                     output_identity=identity,
                 )
-            _write(root, target, phase="held", state="basic_ok", identity=identity)
+            timings = {"copy": copy_seconds} if copy_seconds is not None else {}
+            _write(root, target, phase="held", state="basic_ok", identity=identity, timings=timings)
             return True
     except ERRORS as exc:
         logger.warning("기본 검사 보류: %s", type(exc).__name__)
         return False
 
 
-def basic_generated(root, source, expected, target):
+def basic_generated(root, source, expected, target, *, copy_seconds=None):
     """이번에 생성한 결과만 실패 시 보관 이름으로 옮긴다."""
     identity = _identity(target)
-    if basic_finish(root, target, source, expected):
+    if basic_finish(root, target, source, expected, copy_seconds=copy_seconds):
         return True
     hold_generated(root, target, identity)
     return False
@@ -622,6 +623,7 @@ def finish(
     on_phase=None,
     on_progress=None,
     expected=None,
+    copy_seconds=None,
 ):
     """모든 입력과 결과가 동일한 상태로 검사를 통과해야 해제한다."""
     paths = list(dict.fromkeys(Path(p) for p in [*sources, target]))
@@ -680,6 +682,8 @@ def finish(
                 if p != target:
                     data["output"] = _record(root, target)[1]
                     data["output_identity"] = _identity(target)
+                elif copy_seconds is not None:
+                    data.setdefault("timings", {})["copy"] = copy_seconds
                 data["phase"] = "released"
                 data["group"] = group
                 _write(root, p, **{k: v for k, v in data.items() if k != "path"})

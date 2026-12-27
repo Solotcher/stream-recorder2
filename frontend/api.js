@@ -258,7 +258,6 @@ const detailsFor = (row,live=false) => detailHtml(row,labelFor(row),recoveryText
 const recentKey = row => row.recording_id || JSON.stringify([row.name,row.ended_at]);
 const liveKey = job => job.recording_id || JSON.stringify([job.kind,job.path]);
 const activeJob = job => ['running','remuxing','queued'].includes(job.state);
-bindHistory(readList,labelFor,detailsFor);
 
 function resetBoard() {
     clearDashboard();
@@ -314,7 +313,7 @@ function updateSelection() {
     }
 }
 
-document.getElementById('work-jobs-section')?.addEventListener('click',e=>{
+function selectWork(e) {
     const button=e.target.closest('button');
     if (!button) return;
     const {filter,liveIndex,recentIndex}=button.dataset;
@@ -326,10 +325,15 @@ document.getElementById('work-jobs-section')?.addEventListener('click',e=>{
     else return;
     updateSelection();
     if (!filter && matchMedia('(max-width: 900px)').matches) document.getElementById('work-details').focus();
-});
-document.getElementById('work-details')?.addEventListener('click',e=>{
-    if (e.target.id==='return-to-list') document.querySelector('.work-select[aria-pressed="true"]:not([hidden] *)')?.focus();
-});
+}
+
+export function bindDashboard() {
+    bindHistory(readList,labelFor,detailsFor);
+    document.getElementById('work-jobs-section')?.addEventListener('click',selectWork);
+    document.getElementById('work-details')?.addEventListener('click',e=>{
+        if (e.target.id==='return-to-list') document.querySelector('.work-select[aria-pressed="true"]:not([hidden] *)')?.focus();
+    });
+}
 
 function renderHistory(rows, seconds) {
     let estimate = '—';

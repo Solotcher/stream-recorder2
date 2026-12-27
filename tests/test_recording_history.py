@@ -1,4 +1,6 @@
 import json
+import shutil
+import subprocess
 from collections import deque
 from types import SimpleNamespace
 
@@ -78,6 +80,61 @@ def test_history_filters(rec):
     assert client.get(url + "?state=bogus").status_code == 422
 
 
+@pytest.mark.skipif(
+    not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="미디어 도구 없음"
+)
+def test_authenticated_full_copy_history(rec, tmp_path, monkeypatch):
+    path = rec.output_path
+    path.unlink()
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=96x64:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=r=48000",
+            "-t",
+            "1",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-c:a",
+            "aac",
+            path,
+        ],
+        check=True,
+    )
+    rec.recovery = SimpleNamespace(status="partial", reconnects=0, gaps=[])
+    identity = mi._identity(path)
+    assert mi.protect(tmp_path, path, "partial")
+    preserved.close_writer(tmp_path, rec.recording_id, path, 111, 100.0, 1, observed=identity[:2])
+    preserved.record(tmp_path, rec.recording_id, {path: identity}, "end_unknown", 1, "not_joined")
+    dash.remember(rec, "검증 채널")
+    assert preserved.run(tmp_path, rec.recording_id)["completed"] == 1
+    monkeypatch.setattr(mi, "_inspect", lambda *a, **kw: pytest.fail("재검사"))
+    dash.refresh_history()
+    dash._history.clear()
+    dash.restore_recovery(tmp_path)
+    client = TestClient(app)
+    monkeypatch.setattr(dash.settings, "API_KEY", "test-history")
+    url = "/api/records/history?state=partial"
+    assert client.get(url).status_code == 401
+    headers = {"X-API-Key": "test-history"}
+    (entry,) = client.get(url, headers=headers).json()["data"]
+    assert entry == client.get("/api/records/active", headers=headers).json()["recent"][0]
+    (part,) = entry["parts"]
+    assert part["quality"]["height"] == 64 and part["quality"]["video_packets"] == 25
+    assert part["result"] == "ok" and part["availability"] == "present"
+    assert entry["copy_done"] == 1 and mi._identity(path) == identity
+
+
 def test_match_running_reports_by_identity(rec):
     path = rec.output_path
     dash.remember(rec, "첫 채널")
@@ -105,11 +162,26 @@ def test_basic_output_survives_source_removal(rec, tmp_path, monkeypatch):
     mi.protect(tmp_path, path)
     monkeypatch.setattr(mi, "_has_video", lambda p: True)
     dash.remember(rec, "기본")
-    assert mi.basic_generated(tmp_path, path, mi.basic_source(tmp_path, path), target)
+    assert mi.basic_generated(
+        tmp_path, path, mi.basic_source(tmp_path, path), target, copy_seconds=1.25
+    )
     path.unlink()
     dash.refresh_history()
     (row,) = history.search()["data"]
     assert row["state"] == "basic_ok" and row["parts"][0]["filename"] == target.name
+    assert row["parts"][0]["timings"] == {"copy": 1.25}
+
+
+def test_full_copy_time(rec, tmp_path, valid_media):
+    path = rec.output_path
+    target = path.with_suffix(".mp4")
+    target.write_bytes(b"target")
+    assert mi.protect(tmp_path, path)
+    dash.remember(rec, "일반")
+    assert mi.finish_generated(tmp_path, [path], target, copy_seconds=2.25)
+    dash.refresh_history()
+    (row,) = history.search()["data"]
+    assert row["parts"][0]["timings"]["copy"] == 2.25
 
 
 def test_delayed_result_outside_recent(rec, tmp_path, valid_media):

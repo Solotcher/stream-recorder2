@@ -462,9 +462,11 @@ class RemuxWorker:
         ]
 
         try:
+            started = time.monotonic()
             proc = subprocess.run(
                 cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout
             )
+            copy_seconds = round(time.monotonic() - started, 4)
             if proc.returncode == 0:
                 mp4_size = os.path.getsize(mp4_path) if os.path.exists(mp4_path) else 0
                 if mp4_size >= self.config.MIN_SIZE:
@@ -473,7 +475,9 @@ class RemuxWorker:
                     self._remove_partial(mp4_path)
                     if basic:
                         report_phase("basic_check")
-                        valid = integrity.basic_generated(root, ts_path, expected, final)
+                        valid = integrity.basic_generated(
+                            root, ts_path, expected, final, copy_seconds=copy_seconds
+                        )
                     else:
                         valid = integrity.finish_generated(
                             root,
@@ -481,6 +485,7 @@ class RemuxWorker:
                             final,
                             on_phase=report_phase,
                             on_progress=report_progress,
+                            copy_seconds=copy_seconds,
                         )
                     if not valid:
                         self._record_failure(ts_path, integrity.describe(root, ts_path, final))

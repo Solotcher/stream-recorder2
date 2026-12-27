@@ -2,6 +2,7 @@ import asyncio
 import os
 import shutil
 import subprocess
+import time
 
 from app.core.config import settings
 from app.core.logger import logger
@@ -66,7 +67,13 @@ async def _wait_ffmpeg_proc(proc: subprocess.Popen, timeout: int) -> tuple[int, 
 
 
 async def _verify_output_or_revert(
-    channel_name: str, output_path: str, source_paths: list, task_name: str, telegram_title: str
+    channel_name: str,
+    output_path: str,
+    source_paths: list,
+    task_name: str,
+    telegram_title: str,
+    *,
+    copy_seconds=None,
 ) -> int:
     """결과물의 크기를 검증하고, 성공 시 원본 삭제, 실패 시 결과물 삭제 및 알림을 전송하는 공통 헬퍼"""
     output_size = os.path.getsize(output_path) if os.path.exists(output_path) else 0
@@ -106,6 +113,7 @@ async def _verify_output_or_revert(
         output_path,
         on_phase=report,
         on_progress=progress,
+        copy_seconds=copy_seconds,
     ):
         await send_error_alert(
             channel_name,
@@ -180,7 +188,9 @@ async def process_remuxing(input_path: str, channel_name: str) -> None:
     ]
 
     try:
+        started = time.monotonic()
         rc, err = await _run_ffmpeg_async(cmd, timeout=_ffmpeg_timeout(input_path))
+        copy_seconds = round(time.monotonic() - started, 4)
         if rc != 0:
             # 터미널 기록 전 하트비트 정지 — running 키 되살림 경합 제거 (Task 2 패턴)
             stop_heartbeat()
@@ -192,7 +202,12 @@ async def process_remuxing(input_path: str, channel_name: str) -> None:
         if basic:
             report_job("remux", input_path, "running", phase="basic_check")
             ok = await asyncio.to_thread(
-                integrity.basic_generated, settings.OUTPUT_DIR, input_path, expected, mp4_path
+                integrity.basic_generated,
+                settings.OUTPUT_DIR,
+                input_path,
+                expected,
+                mp4_path,
+                copy_seconds=copy_seconds,
             )
             stop_heartbeat()
             if not ok:
@@ -206,7 +221,12 @@ async def process_remuxing(input_path: str, channel_name: str) -> None:
             return
         if (
             await _verify_output_or_revert(
-                channel_name, mp4_path, [input_path], "Remuxing", "FFmpeg Remuxing 무결성 실패"
+                channel_name,
+                mp4_path,
+                [input_path],
+                "Remuxing",
+                "FFmpeg Remuxing 무결성 실패",
+                copy_seconds=copy_seconds,
             )
             < 0
         ):

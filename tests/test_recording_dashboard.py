@@ -45,6 +45,8 @@ def test_estimate():
 
 @pytest.fixture
 def history(tmp_path, monkeypatch):
+    monkeypatch.setattr(dash.history, "DB_PATH", tmp_path / "dashboard.db")
+    dash.history.initialize()
     monkeypatch.setattr(dash, "_history", deque(maxlen=10))
     monkeypatch.setattr(dash.settings, "OUTPUT_DIR", str(tmp_path))
     return SimpleNamespace(output_path=tmp_path / "test.ts", recovery=None)
