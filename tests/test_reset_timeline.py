@@ -162,6 +162,8 @@ def test_recovery_publish_once(clips, tmp_path):
     assert jobs.run_recovery(tmp_path, ticket) == "joined_partial"
     target = next(tmp_path.glob("*.mp4"))
     report = json.loads(target.with_suffix(".segments.json").read_text())
+    assert report["timings"]["merge"] > 0
+    assert report["timings"]["analysis"] >= 0
     assert report["segments"][1]["remaining_seconds"] is None
     assert report["segments"][1]["evidence"] == "start_jump"
     assert all(not mi.can_release(tmp_path, p) for p in [*clips, target])

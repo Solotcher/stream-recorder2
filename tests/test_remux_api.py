@@ -43,6 +43,17 @@ class TestRemuxStatusApi:
         assert [f["path"] for f in data["remuxer_failures"]] == ["valid.ts"]
         assert data["sources_ok"]["failures"] is False
 
+    def test_merge_ticket_display(self, client):
+        redis = AsyncMock()
+        redis.scan.return_value = (0, [])
+        redis.get.return_value = json.dumps([dict(file="a" * 32 + ".recover", state="running")])
+        redis.hgetall.return_value = {}
+        with patch("app.api.remux._get_redis", return_value=redis):
+            job = client.get("/api/remux/status").json()["jobs"][0]
+        assert job["kind"] == "merge"
+        assert job["recording_id"] == "a" * 32
+        assert ".recover" not in job["path"]
+
     def test_dismiss_keeps_retry_budget(self, client):
         from app.api import remux
 

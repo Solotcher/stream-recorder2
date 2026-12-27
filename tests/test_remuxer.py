@@ -274,6 +274,7 @@ def test_status_publish_shape_and_ttl(fake_redis):
     assert remuxing["state"] == "remuxing" and remuxing["percent"] == 0
     assert remuxing["phase"] == "remuxing" and not remuxing["progress_known"]
     assert remuxing["updated_at"] > 0
+    assert 0 < remuxing["started_at"] <= remuxing["updated_at"]
     assert ttl == 60
 
     worker._remove_status("/app/output/b.ts")
@@ -295,6 +296,7 @@ def test_track_switch(fake_redis):
     worker._set_status(path, "remuxing", phase="finalizing")
     worker._report_progress(path, video)
     assert "track" not in json.loads(fake_redis.strings[STATUS_KEY][0])[0]
+    assert "checking_source" in json.loads(fake_redis.strings[STATUS_KEY][0])[0]["timings"]
     worker._remove_status(path)
     worker._report_progress(path, video)
     assert not json.loads(fake_redis.strings[STATUS_KEY][0])

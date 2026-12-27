@@ -373,6 +373,42 @@ def test_names(clip, tmp_path):
     assert len(list(tmp_path.glob("*.mp4"))) == 2
 
 
+def test_preserved_observations(clip, tmp_path, monkeypatch):
+    ticket = register(tmp_path, [clip])
+    original = jobs.tracks
+    stages = []
+
+    def observe(path):
+        stages.append(jobs.status(tmp_path, ticket.stem)["phase"])
+        return original(path)
+
+    monkeypatch.setattr(jobs, "tracks", observe)
+    part = jobs.run(tmp_path, ticket.stem)["parts"][0]
+    assert part["result"] == "ok"
+    assert stages == ["probe", "verify"]
+    assert part["timings"]["copy"] >= 0
+    assert part["timings"]["video"] > 0 and part["timings"]["audio"] > 0
+    assert part["quality"]["video_codec"] == "h264"
+    assert part["quality"]["audio_codec"] == "aac"
+    assert part["quality"]["video_packets"] == 25
+    assert part["quality"]["duration_delta_ms"] >= 0
+    assert jobs.status(tmp_path, ticket.stem) is None
+
+
+def test_previous_attempt_sample_ignored(clip, tmp_path):
+    ticket = register(tmp_path, [clip])
+    data = jobs.read(ticket)
+    data.update(state="running", attempt=2)
+    jobs.save(ticket, data)
+    jobs.save(ticket.with_suffix(".progress"), dict(attempt=1, phase="copy", part_index=1))
+    assert jobs.status(tmp_path, ticket.stem)["phase"] == "waiting"
+
+
+def test_observation_video_only():
+    quality = mi.track_quality([{"codec_type": "video", "codec_name": "h264", "duration": 2}])
+    assert quality == {"video_codec": "h264", "video_seconds": 2}
+
+
 def test_copy_once(clip, tmp_path):
     before = hashlib.sha256(clip.read_bytes()).digest()
     ticket = register(tmp_path, [clip])

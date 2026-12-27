@@ -8,6 +8,7 @@ POST /remux/retry  — .ts는 리먹서 명령 큐(LPUSH), .webm은 변환 Celer
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -90,7 +91,11 @@ async def _scan_remuxer_status() -> list[dict] | None:
                 "updated_at": entry.get("updated_at"),
                 "phase": entry.get("phase"),
                 "progress_known": entry.get("progress_known"),
-                **{key: entry[key] for key in PROGRESS_FIELDS if key in entry},
+                **{
+                    key: entry[key]
+                    for key in (*PROGRESS_FIELDS, "started_at", "timings")
+                    if key in entry
+                },
             }
             for entry in entries
             if isinstance(entry, dict) and entry.get("file")
@@ -197,9 +202,10 @@ async def get_remux_status() -> dict[str, Any]:
     """리먹싱 현황 통합 조회 — Redis 장애 시에도 200 + 빈 배열."""
     app_jobs = await _scan_app_jobs()
     remuxer = await _scan_remuxer_status()
-    from app.services.recording_dashboard import processing_jobs
+    from app.services.recording_dashboard import attach_recordings, processing_jobs
 
     jobs = (app_jobs or []) + (remuxer or []) + processing_jobs()
+    jobs = await asyncio.to_thread(attach_recordings, jobs)
     # remuxer 항목은 updated_at=None → 0 취급 — 최신 앱 잡 뒤에 정렬
     jobs.sort(key=lambda job: job.get("updated_at") or 0, reverse=True)
     failures, failures_complete = await _scan_remuxer_failures()

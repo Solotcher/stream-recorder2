@@ -89,8 +89,23 @@ async def _verify_output_or_revert(
             integrity.describe(settings.OUTPUT_DIR, *inputs, output_path),
         )
         return -1
+    phase = "waiting_check"
+
+    def report(value):
+        nonlocal phase
+        phase = value
+        report_job("remux", inputs[0], "running", phase=value)
+
+    def progress(sample):
+        report_job("remux", inputs[0], "running", phase=phase, sample=sample)
+
     if not await asyncio.to_thread(
-        integrity.finish_generated, settings.OUTPUT_DIR, inputs, output_path
+        integrity.finish_generated,
+        settings.OUTPUT_DIR,
+        inputs,
+        output_path,
+        on_phase=report,
+        on_progress=progress,
     ):
         await send_error_alert(
             channel_name,

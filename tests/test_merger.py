@@ -95,7 +95,8 @@ class TestVerifyOutputOrRevert:
         tmpdir = tempfile.mkdtemp()
         monkeypatch.setattr("app.core.config.settings.OUTPUT_DIR", tmpdir)
         monkeypatch.setattr(
-            "scripts.media_integrity._inspect", lambda p: {"state": "ok", "audio": True}
+            "scripts.media_integrity._inspect",
+            lambda p, *, on_progress: {"state": "ok", "audio": True},
         )
         try:
             output = os.path.join(tmpdir, "out.mp4")
@@ -125,7 +126,8 @@ class TestVerifyOutputOrRevert:
         tmpdir = tempfile.mkdtemp()
         monkeypatch.setattr("app.core.config.settings.OUTPUT_DIR", tmpdir)
         monkeypatch.setattr(
-            "scripts.media_integrity._inspect", lambda p: {"state": "ok", "audio": True}
+            "scripts.media_integrity._inspect",
+            lambda p, *, on_progress: {"state": "ok", "audio": True},
         )
         try:
             output = os.path.join(tmpdir, "out.mp4")

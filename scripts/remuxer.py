@@ -176,7 +176,15 @@ class RemuxWorker:
     def _set_status(self, ts_path: str, state: str, size: int = 0, *, phase=None, output=None):
         """파일 상태를 갱신하고 즉시 발행 (queued 진입 / 변환 시작 시 호출)."""
         with self.lock:
+            old = self._status.get(ts_path, {})
+            now = time.monotonic()
+            timings = old.get("timings", {}).copy()
+            if "since" in old:
+                timings[old["phase"]] = round(now - old["since"], 4)
             self._status[ts_path] = {
+                "timings": timings,
+                "since": now,
+                "started_at": old.get("started_at") or (time.time() if state != "queued" else None),
                 "state": state,
                 "phase": phase or ("waiting" if state == "queued" else state),
                 "size": size,
@@ -218,6 +226,8 @@ class RemuxWorker:
                     "percent": entry["percent"],
                     "phase": entry["phase"],
                     "progress_known": entry["progress_known"],
+                    "started_at": entry.get("started_at"),
+                    "timings": entry.get("timings", {}),
                     "updated_at": time.time(),
                     **entry.get("sample", {}),
                 }
@@ -544,7 +554,9 @@ class RemuxWorker:
                 return
             if self.running and ts_path.endswith(".recover"):
                 with self.lock:
-                    self._status[ts_path].update(state="running", phase="recovering")
+                    self._status[ts_path].update(
+                        state="running", phase="recovering", started_at=time.time()
+                    )
                 self._publish_status()
                 recovery_job.run_recovery(self.config.WATCH_DIR, ts_path)
                 return

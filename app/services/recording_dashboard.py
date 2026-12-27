@@ -32,6 +32,27 @@ def processing_jobs():
     return list(_processing.values())
 
 
+def attach_recordings(jobs):
+    """보호 작업은 실제 티켓으로 식별하고, 확인한 회차만 이름을 붙인다."""
+    with _refresh:
+        names = {row["_rid"]: row["name"] for row, _ in _history if "_rid" in row}
+    ids = set(names)
+    output = []
+    for job in jobs:
+        path = Path(str(job.get("path", "")))
+        if path.suffix in (".preserve", ".recover") and re.fullmatch("[a-f0-9]{32}", path.stem):
+            if path.suffix == ".preserve":
+                ids.add(path.stem)
+                continue
+            job.update(recording_id=path.stem, path=names.get(path.stem, "병합 복구"), kind="merge")
+        output.append(job)
+    for rid in ids:
+        if status := preserved.status(settings.OUTPUT_DIR, rid):
+            status["name"] = names.get(rid)
+            output.append(status)
+    return output
+
+
 def finish_processing(result, name):
     _processing.pop(result.recording_id, None)
     remember(result, name)

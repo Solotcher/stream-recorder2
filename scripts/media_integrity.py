@@ -198,7 +198,15 @@ def basic_finish(root, target, source=None, expected=None):
             if source:
                 if _basic_identity(root, source) != expected:
                     return False
-                _write(root, source, phase="held", state="basic_ok", identity=expected)
+                _write(
+                    root,
+                    source,
+                    phase="held",
+                    state="basic_ok",
+                    identity=expected,
+                    output=_record(root, target)[1],
+                    output_identity=identity,
+                )
             _write(root, target, phase="held", state="basic_ok", identity=identity)
             return True
     except ERRORS as exc:
@@ -364,6 +372,26 @@ def _decode_track(cmd, timeout, track, count, duration, on_progress):
     return None
 
 
+def track_quality(streams):
+    """확인 가능한 단일 트랙의 속성과 길이만 표시한다."""
+    quality = {}
+    for kind in ("video", "audio"):
+        group = [s for s in streams if s.get("codec_type") == kind]
+        if len(group) != 1:
+            continue
+        stream = group[0]
+        if re.fullmatch(r"[\w.-]{1,32}", str(stream.get("codec_name", ""))):
+            quality[kind + "_codec"] = stream["codec_name"]
+        if duration := _duration_us(group):
+            quality[kind + "_seconds"] = duration / 1e6
+        if kind == "video" and stream.get("height"):
+            quality["height"] = stream["height"]
+    if "video_seconds" in quality and "audio_seconds" in quality:
+        delta = quality["video_seconds"] - quality["audio_seconds"]
+        quality["duration_delta_ms"] = round(abs(delta) * 1000, 2)
+    return quality
+
+
 def _inspect(path, *, on_progress=None):
     probe = subprocess.run(
         [
@@ -371,7 +399,7 @@ def _inspect(path, *, on_progress=None):
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,duration",
+            "stream=codec_type,codec_name,height,duration",
             "-of",
             "json",
             path,
@@ -385,6 +413,7 @@ def _inspect(path, *, on_progress=None):
     kinds = {s["codec_type"] for s in streams}
     if "video" not in kinds:
         return {"state": "damaged", "track": "video"}
+    timings = {}
     for track in ("video", "audio"):
         if track not in kinds:
             continue
@@ -410,6 +439,7 @@ def _inspect(path, *, on_progress=None):
             "-",
         ]
         duration = _duration_us([s for s in streams if s["codec_type"] == track])
+        started = time.monotonic()
         error = _decode_track(
             cmd,
             max(600, path.stat().st_size // 100000),
@@ -418,9 +448,10 @@ def _inspect(path, *, on_progress=None):
             duration,
             on_progress,
         )
+        timings[track] = round(time.monotonic() - started, 4)
         if error:
-            return error
-    return {"state": "ok", "audio": "audio" in kinds}
+            return dict(error, timings=timings, quality=track_quality(streams))
+    return dict(state="ok", audio="audio" in kinds, timings=timings, quality=track_quality(streams))
 
 
 def _verify_locked(
@@ -432,7 +463,8 @@ def _verify_locked(
         return FAILED.copy()
     identity = _identity(path)
     if old.get("identity") == identity and old.get("state") in ("ok", "damaged"):
-        result = {k: old[k] for k in ("state", "audio", "track", "position", "source") if k in old}
+        keys = ("state", "audio", "track", "position", "source", "quality", "timings")
+        result = {k: old[k] for k in keys if k in old}
     else:
         _write(root, path, phase="checking", identity=identity)
         try:
@@ -645,6 +677,9 @@ def finish(
             group = uuid4().hex
             for p in paths:
                 data = _read(root, p)
+                if p != target:
+                    data["output"] = _record(root, target)[1]
+                    data["output_identity"] = _identity(target)
                 data["phase"] = "released"
                 data["group"] = group
                 _write(root, p, **{k: v for k, v in data.items() if k != "path"})

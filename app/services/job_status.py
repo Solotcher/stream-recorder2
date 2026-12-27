@@ -62,7 +62,7 @@ def report_job(
     }
     if phase:
         payload.update(phase=phase, progress_known=False)
-    if sample and kind == "integrity" and state == "running":
+    if sample and kind in ("integrity", "remux") and state == "running":
         from scripts.media_integrity import PROGRESS_FIELDS
 
         payload.update({k: sample[k] for k in PROGRESS_FIELDS if k in sample})
@@ -93,7 +93,7 @@ def _touch_running(kind: str, path: str) -> None:
         payload = json.loads(raw)
         if payload.get("state") in ("completed", "failed"):
             return
-        if kind == "integrity":
+        if kind in ("integrity", "remux"):
             # 검사 단계가 바뀌어도 이전 스냅샷으로 덮어쓰지 않는다.
             client.expire(key, RUNNING_TTL_SECONDS)
             return
