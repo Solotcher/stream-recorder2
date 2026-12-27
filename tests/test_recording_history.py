@@ -155,6 +155,22 @@ def test_partial_source_mismatch(rec, tmp_path):
     assert "copy_state" not in dash.recent()[0]
 
 
+def test_failed_merge_shows_fallback_retry(rec, tmp_path):
+    rec.recovery = SimpleNamespace(status="partial", reconnects=1, gaps=[])
+    path = rec.output_path
+    ticket = preserved.record(
+        tmp_path, rec.recording_id, {path: mi._identity(path)}, "end_unknown", 1, "deferred"
+    )
+    ticket.with_suffix(".recover").write_bytes(ticket.read_bytes())
+    ticket.with_suffix(".started").touch()
+    assert not preserved.recovering(ticket)
+    dash.remember(rec, "복구")
+    dash.refresh_history()
+    (row,) = history.search()["data"]
+    assert row["state"] == "partial" and row["retryable"] is True
+    assert dash.recent()[0]["copy_state"] == "review"
+
+
 def test_basic_output_survives_source_removal(rec, tmp_path, monkeypatch):
     path = rec.output_path
     target = path.with_suffix(".mp4")

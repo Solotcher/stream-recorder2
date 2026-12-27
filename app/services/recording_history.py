@@ -211,11 +211,11 @@ def observe(row, state):
     if not row.get("_sources"):
         return
     ticket = preserved.ticket(settings.OUTPUT_DIR, row["recording_id"])
-    if ticket.with_suffix(".recover").exists():
-        _merge(row, ticket.with_suffix(".recover"))
-    elif ticket.exists():
+    if ticket.exists() and not preserved.recovering(ticket):
         _copy(row, ticket)
         row.pop("recovery_result", None)
+    elif ticket.with_suffix(".recover").exists():
+        _merge(row, ticket.with_suffix(".recover"))
     elif row["state"] in PENDING:
         sources = row["_sources"]
         states = {state(_path(p["_path"]), p["_id"]) for p in sources}
