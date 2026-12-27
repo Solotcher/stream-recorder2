@@ -3,7 +3,9 @@
 import asyncio
 import json
 import math
+import os
 import re
+import subprocess
 import time
 from collections import deque
 from pathlib import Path
@@ -12,6 +14,7 @@ from threading import Lock
 from app.core.config import settings
 from app.core.logger import logger
 from app.services import recording_history as history
+from app.utils.async_tasks import spawn_background_task
 from scripts import media_integrity as integrity
 from scripts import preserved, recovery_job
 
@@ -76,6 +79,13 @@ class Sampler:
         self.samples = deque()
         self.key = self.rate = None
         self.delayed = False
+        self.probed = None
+        self.quality = {}
+
+    async def probe(self, key):
+        values = await asyncio.to_thread(header_quality, settings.OUTPUT_DIR, key)
+        if self.key == self.probed == key:
+            self.quality = values
 
     def sample(self, path, now):
         """현재 파일 크기와 초당 저장 바이트를 반환한다. 중복 조회는 표본을 유지한다."""
@@ -135,14 +145,56 @@ def metrics(recovery):
     return result
 
 
+def header_quality(root, key):
+    """한 파일에서 최대 512 KiB만 파이프로 전달한다. 원격 입력과 전체 검사는 금지한다."""
+    path = Path(key[0])
+    try:
+        path.resolve().relative_to(Path(root).resolve())
+        if path.is_symlink() or not path.is_file() or path.suffix.lower() not in (".mp4", ".ts"):
+            return {}
+        with path.open("rb") as file:
+            stat = os.fstat(file.fileno())
+            if (stat.st_dev, stat.st_ino) != key[1:]:
+                return {}
+            header = file.read(512 * 1024)
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "pipe",
+                "-format_whitelist",
+                "mpegts,mov",
+                "-show_entries",
+                "stream=codec_type,codec_name,height",
+                "-of",
+                "json",
+                "pipe:0",
+            ],
+            input=header,
+            capture_output=True,
+            timeout=3,
+            check=True,
+        )
+        return integrity.track_quality(json.loads(result.stdout)["streams"])
+    except (*history.ERRORS, subprocess.SubprocessError):
+        return {}
+
+
 def active(recorder):
     sampler = getattr(recorder, "dashboard_sampler", None)
     if not isinstance(sampler, Sampler):
         sampler = recorder.dashboard_sampler = Sampler()
     size, rate = sampler.sample(recorder.output_path, time.monotonic())
+    if size and size >= 512 * 1024 and sampler.probed != sampler.key:
+        sampler.probed = sampler.key
+        sampler.quality = {}
+        spawn_background_task(sampler.probe(sampler.key), name="capture-header")
     resolution = getattr(recorder, "requested_resolution", None)
     return dict(
         metrics(recorder.recovery),
+        quality=sampler.quality if size and sampler.key == sampler.probed else {},
         requested_resolution=resolution
         if isinstance(resolution, str) and re.fullmatch(r"[\w.+-]{1,32}", resolution)
         else None,

@@ -395,6 +395,19 @@ def test_preserved_observations(clip, tmp_path, monkeypatch):
     assert jobs.status(tmp_path, ticket.stem) is None
 
 
+def test_capture_header_only(clip, tmp_path):
+    from app.services import recording_dashboard as dashboard
+
+    key = (clip, *mi._identity(clip)[:2])
+    assert dashboard.header_quality(tmp_path, key) == {
+        "video_codec": "h264",
+        "height": 64,
+        "audio_codec": "aac",
+    }
+    assert dashboard.header_quality(tmp_path, (clip, 0, 0)) == {}
+    assert dashboard.header_quality(tmp_path / "other", key) == {}
+
+
 def test_previous_attempt_sample_ignored(clip, tmp_path):
     ticket = register(tmp_path, [clip])
     data = jobs.read(ticket)
