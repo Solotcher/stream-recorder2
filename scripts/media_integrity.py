@@ -400,7 +400,7 @@ def _inspect(path, *, on_progress=None):
             "-progress",
             "pipe:1",
             "-threads",
-            "1",
+            "4" if track == "video" else "1",
             "-i",
             str(path),
             "-map",
