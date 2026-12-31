@@ -174,9 +174,9 @@ def test_failed_merge_shows_fallback_retry(rec, tmp_path):
 def test_basic_output_survives_source_removal(rec, tmp_path, monkeypatch):
     path = rec.output_path
     target = path.with_suffix(".mp4")
-    target.write_bytes(b"copy")
+    target.write_bytes(b"\0\0\0\x0cmdatcopy")
     mi.protect(tmp_path, path)
-    monkeypatch.setattr(mi, "_has_video", lambda p: True)
+    monkeypatch.setattr(mi, "_has_video_packet", lambda p: True)
     dash.remember(rec, "기본")
     assert mi.basic_generated(
         tmp_path, path, mi.basic_source(tmp_path, path), target, copy_seconds=1.25

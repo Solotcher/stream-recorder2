@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -6,6 +7,73 @@ from threading import Event
 import pytest
 
 from scripts import media_integrity as mi
+
+
+@pytest.mark.parametrize(
+    "boxes,size,expected",
+    [
+        (b"\0\0\0\x0cmdatdata", 12, "fits"),
+        (b"\0\0\0\x0dmdatdata", 12, "truncated"),
+        (b"\0\0\0\x01mdat" + (2**33).to_bytes(8, "big"), 2**33, "fits"),
+        (b"\0\0\0\x01mdat" + (2**33).to_bytes(8, "big"), 2**33 - 1, "truncated"),
+        (b"\0\0\0\x01mdat", 8, "unknown"),
+        (b"\0\0\0\x07mdat", 8, "unknown"),
+        (b"\0\0\0\0mdatdata", 12, "unknown"),
+        (b"\0\0\0\x08moof\0\0\0\x0cmdatdata", 20, "unknown"),
+        (b"\0\0\0\x08free" * 32 + b"\0\0\0\x0cmdatdata", 268, "unknown"),
+    ],
+    ids=[
+        "fits",
+        "cut",
+        "large",
+        "large-cut",
+        "short-header",
+        "bad-length",
+        "zero",
+        "fragment",
+        "limit",
+    ],
+)
+def test_generated_mp4_extent(tmp_path, boxes, size, expected):
+    prefix = b"\0\0\0\x0cftypisom\0\0\0\x08moov"
+    target = tmp_path / "copy.mp4"
+    target.write_bytes(prefix + boxes)
+    assert mi._mp4_extent(target, len(prefix) + size) == expected
+
+
+@pytest.mark.parametrize(
+    "packets,valid",
+    [
+        ([{"size": "12", "flags": "K_"}], True),
+        ([{"size": "12", "flags": "_C"}, {"size": "1", "flags": "__"}], True),
+        ([{"size": "0"}, {"size": "12", "flags": "_C"}], False),
+        ([], False),
+        ([{"size": "?"}], False),
+    ],
+)
+def test_short_video_packet_sample(monkeypatch, packets, valid):
+    def probe(cmd, **kwargs):
+        assert cmd[0] == "ffprobe"
+        assert cmd[cmd.index("-read_intervals") + 1] == "%+#32"
+        assert cmd[cmd.index("-select_streams") + 1] == "V:0"
+        body = {"streams": [{"codec_type": "video"}], "packets": packets}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(body).encode())
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    assert mi._has_video_packet("video.mp4") is valid
+
+
+@pytest.mark.parametrize(
+    "response", [None, b"{", b"[]", b'{"streams": [], "packets": [{"size":"2","flags":"__"}]}']
+)
+def test_invalid_packet_probe_is_held(monkeypatch, response):
+    def probe(cmd, **kwargs):
+        if response is None:
+            raise subprocess.TimeoutExpired(cmd, 30)
+        return subprocess.CompletedProcess(cmd, 0, response)
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    assert not mi._has_video_packet("video.mp4")
 
 
 def test_track_percent():

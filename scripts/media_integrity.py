@@ -19,6 +19,8 @@ logger = logging.getLogger("integrity")
 FAILED = {"state": "failed"}
 ERRORS = (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError)
 PROGRESS_INTERVAL = 3
+MP4_BOX_LIMIT = 32
+VIDEO_PACKET_LIMIT = 32
 PROGRESS_FIELDS = (
     "track",
     "track_index",
@@ -144,6 +146,7 @@ def _basic_identity(root, path):
     if (
         record.get("phase") == "held"
         and record.get("state") in ("basic_ok", "basic_pending")
+        and not record.get("review_reason")
         and record.get("identity") == identity
     ):
         return identity
@@ -160,6 +163,33 @@ def basic_source(root, path):
         except ERRORS as exc:
             logger.warning("기본 검사 입력 보류: %s", type(exc).__name__)
     return None
+
+
+def allow_basic_retry(root, path):
+    """수동 명령에만 동일한 TS의 변환 보류를 해제한다."""
+    with claim(root, path) as held:
+        try:
+            if (
+                not held
+                or not Path(path).is_file()
+                or os.path.lexists(Path(path).with_suffix(".mp4"))
+            ):
+                return False
+            record = _read(root, path)
+            if not record.get("review_reason"):
+                return True
+            identity = _identity(path)
+            if (
+                record.get("phase") != "held"
+                or record.get("state") != "basic_pending"
+                or record.get("identity") != identity
+            ):
+                return False
+            _write(root, path, phase="held", state="basic_pending", identity=identity)
+            return True
+        except ERRORS as exc:
+            logger.warning("변환 재시도 보류: %s", type(exc).__name__)
+            return False
 
 
 def _has_video(path):
@@ -182,7 +212,117 @@ def _has_video(path):
     return result.returncode == 0 and b"video" in result.stdout.splitlines()
 
 
-def basic_finish(root, target, source=None, expected=None, *, copy_seconds=None):
+def _mp4_extent(path, size):
+    """일반 MP4의 첫 mdat 선언 범위만 확인한다. 본문과 중간 손상은 검사하지 않는다."""
+    offset = 0
+    with open(path, "rb", buffering=0) as media:
+        for _ in range(MP4_BOX_LIMIT):
+            media.seek(offset)
+            header = media.read(8)
+            if len(header) != 8 or header[4:] == b"moof":
+                break
+            length = int.from_bytes(header[:4], "big")
+            if length == 1:
+                extended = media.read(8)
+                if len(extended) != 8:
+                    break
+                length = int.from_bytes(extended, "big")
+                header += extended
+            if length < len(header):
+                break
+            offset += length
+            if header[4:8] == b"mdat":
+                return "truncated" if offset > size else "fits"
+            if offset >= size:
+                break
+    return "unknown"
+
+
+def _usable_packet(packet):
+    """ffprobe가 보고한 손상 표시 없는 양수 크기의 영상 패킷인지 확인한다."""
+    if not isinstance(packet, dict) or not isinstance(packet.get("flags"), str):
+        return False
+    size = str(packet.get("size"))
+    return size.isdecimal() and int(size) > 0 and "C" not in packet["flags"]
+
+
+def _valid_sample(data):
+    """영상 정보와 같은 조회에서 얻은 패킷 중 하나 이상이 유효해야 한다."""
+    streams, packets = data["streams"], data["packets"]
+    return (
+        isinstance(streams, list)
+        and len(streams) == 1
+        and streams[0]["codec_type"] == "video"
+        and isinstance(packets, list)
+        and any(map(_usable_packet, packets[:VIDEO_PACKET_LIMIT]))
+    )
+
+
+def _has_video_packet(path):
+    """표지 이미지를 제외한 첫 영상 스트림과 소량의 패킷을 한 번에 조회한다."""
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "V:0",
+        "-read_intervals",
+        f"%+#{VIDEO_PACKET_LIMIT}",
+        "-show_entries",
+        "stream=codec_type:packet=size,flags",
+        "-of",
+        "json",
+        path,
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, timeout=30)
+        return result.returncode == 0 and _valid_sample(json.loads(result.stdout))
+    except ERRORS as exc:
+        logger.warning("영상 패킷 확인 보류: %s", type(exc).__name__)
+        return False
+
+
+def _generated_issue(target, size):
+    """일반 변환본의 보류 사유를 반환한다. 범위를 확인하지 못하면 추가 조회하지 않는다."""
+    try:
+        extent = _mp4_extent(target, size)
+    except OSError:
+        return "unknown"
+    if extent != "fits":
+        return extent
+    return None if _has_video_packet(target) else "packet"
+
+
+def _check_generated(root, source, expected, target, identity):
+    """변환 결과의 판정만 TS에 연결한다. 교체된 입력·출력에는 판정을 쓰지 않는다."""
+    reason = _generated_issue(target, identity[2])
+    if _identity(target) != identity or _basic_identity(root, source) != expected:
+        return False
+    if reason:
+        _write(
+            root,
+            source,
+            phase="held",
+            state="basic_pending",
+            identity=expected,
+            review_reason=reason,
+        )
+        return False
+    _write(
+        root,
+        source,
+        phase="held",
+        state="basic_ok",
+        identity=expected,
+        output=_record(root, target)[1],
+        output_identity=identity,
+    )
+    return True
+
+
+def basic_finish(
+    root, target, source=None, expected=None, *, copy_seconds=None, output_identity=None
+):
     """기본 검사 성공은 정밀 검사 캐시나 해제 마커를 만들지 않는다."""
     paths = [source, target] if source else [target]
     try:
@@ -192,21 +332,14 @@ def basic_finish(root, target, source=None, expected=None, *, copy_seconds=None)
             identity = _basic_identity(root, target)
             if not identity or (source and not expected):
                 return False
-            _write(root, target, phase="held", state="basic_pending", identity=identity)
-            if not _has_video(target) or _identity(target) != identity:
+            if output_identity is not None and identity != output_identity:
                 return False
+            _write(root, target, phase="held", state="basic_pending", identity=identity)
             if source:
-                if _basic_identity(root, source) != expected:
+                if not _check_generated(root, source, expected, target, identity):
                     return False
-                _write(
-                    root,
-                    source,
-                    phase="held",
-                    state="basic_ok",
-                    identity=expected,
-                    output=_record(root, target)[1],
-                    output_identity=identity,
-                )
+            elif not _has_video(target) or _identity(target) != identity:
+                return False
             timings = {"copy": copy_seconds} if copy_seconds is not None else {}
             _write(root, target, phase="held", state="basic_ok", identity=identity, timings=timings)
             return True
@@ -215,10 +348,12 @@ def basic_finish(root, target, source=None, expected=None, *, copy_seconds=None)
         return False
 
 
-def basic_generated(root, source, expected, target, *, copy_seconds=None):
+def basic_generated(root, source, expected, target, *, copy_seconds=None, output_identity=None):
     """이번에 생성한 결과만 실패 시 보관 이름으로 옮긴다."""
-    identity = _identity(target)
-    if basic_finish(root, target, source, expected, copy_seconds=copy_seconds):
+    identity = output_identity or _identity(target)
+    if basic_finish(
+        root, target, source, expected, copy_seconds=copy_seconds, output_identity=identity
+    ):
         return True
     hold_generated(root, target, identity)
     return False
@@ -520,6 +655,11 @@ def describe(root, *paths):
     for path in paths:
         try:
             data = _read(root, path)
+            if data.get("review_reason"):
+                reason = {"truncated": "선언 길이 초과", "packet": "영상 패킷 확인 실패"}.get(
+                    data["review_reason"], "파일 구조 확인 불가"
+                )
+                return f"MP4 검사 보류({reason}): 원본 보존 · 수동 재시도 필요"
             if data.get("state") == "damaged":
                 return f"손상: {Path(path).name} {data.get('track', '미상')} {data.get('position') or '위치 미상'}"
         except ERRORS:

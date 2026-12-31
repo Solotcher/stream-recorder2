@@ -330,14 +330,20 @@ class RemuxWorker:
         except (ValueError, TypeError):
             logger.warning(f"malformed 명령 폐기: {str(raw)[:200]}")
             return
-        if message.get("action") != "retry" or not message.get("path"):
-            logger.warning(f"알 수 없는 명령 폐기: {str(raw)[:200]}")
+        if not isinstance(message, dict) or message.get("action") != "retry":
+            logger.warning("알 수 없는 명령 폐기")
             return
-        path = message["path"]
+        path = message.get("path")
+        if not isinstance(path, str) or "\0" in path or not self.is_valid_target(path):
+            return
         # 신뢰 경계: 명령 큐는 공유 Redis라 임의 컨테이너가 적재 가능 — 감시 디렉터리 밖 경로 폐기
         watch_root = os.path.realpath(self.config.WATCH_DIR)
         if not os.path.realpath(path).startswith(watch_root + os.sep):
             logger.warning(f"감시 디렉터리 밖 경로 명령 폐기: {str(path)[:200]}")
+            return
+        if integrity.basic_trial():
+            if integrity.allow_basic_retry(watch_root, path):
+                self.submit(path)
             return
         logger.info(f"재시도 명령 수신 — 큐 즉시 재등록: {path}")
         self.retry_queue.put((time.time(), path))
@@ -374,8 +380,10 @@ class RemuxWorker:
         phase = record.get("phase")
         if phase == "recording":
             return None
-        if phase == "partial" or (
-            integrity.basic_trial() and record.get("state") in ("damaged", "failed")
+        if (
+            phase == "partial"
+            or record.get("review_reason")
+            or (integrity.basic_trial() and record.get("state") in ("damaged", "failed"))
         ):
             self._discard_candidate(path)
             return None
@@ -471,12 +479,19 @@ class RemuxWorker:
                 mp4_size = os.path.getsize(mp4_path) if os.path.exists(mp4_path) else 0
                 if mp4_size >= self.config.MIN_SIZE:
                     report_phase("finalizing")
+                    if basic:
+                        output_identity = integrity._identity(mp4_path)
                     os.link(mp4_path, final)
                     self._remove_partial(mp4_path)
                     if basic:
                         report_phase("basic_check")
                         valid = integrity.basic_generated(
-                            root, ts_path, expected, final, copy_seconds=copy_seconds
+                            root,
+                            ts_path,
+                            expected,
+                            final,
+                            copy_seconds=copy_seconds,
+                            output_identity=output_identity,
                         )
                     else:
                         valid = integrity.finish_generated(
@@ -575,6 +590,13 @@ class RemuxWorker:
                 return
             if self.remux(ts_path) or not self.running:
                 return
+            if integrity.basic_trial():
+                try:
+                    if integrity._read(self.config.WATCH_DIR, ts_path).get("review_reason"):
+                        return
+                except integrity.ERRORS as exc:
+                    logger.warning("재시도 전 보호 기록 확인 보류: %s", type(exc).__name__)
+                    return
             if self._failure_retries(ts_path) >= self.config.MAX_RETRIES:
                 logger.warning("리먹싱 재시도 한도 초과")
             else:

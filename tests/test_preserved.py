@@ -339,6 +339,21 @@ def clip(tmp_path):
     return path
 
 
+def test_basic_probe_on_faststart_and_cuts(clip):
+    target = clip.with_suffix(".mp4")
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", clip, "-c", "copy", "-movflags", "+faststart", target],
+        check=True,
+        timeout=30,
+    )
+    size = target.stat().st_size
+    assert mi._generated_issue(target, size) is None
+    for percent in (90, 50):
+        with target.open("r+b") as media:
+            media.truncate(size * percent // 100)
+        assert mi._generated_issue(target, target.stat().st_size) == "truncated"
+
+
 def test_inspection_uses_four_video_threads_and_one_audio_thread(clip, monkeypatch):
     decode = mi._decode_track
     threads = []

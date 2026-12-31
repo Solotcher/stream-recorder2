@@ -95,23 +95,112 @@ def test_trial_retains_both_and_reports_once(tmp_path, fake_redis, monkeypatch):
     source = tmp_path / "live.ts"
     source.write_bytes(b"x" * 8192)
     assert integrity.protect(tmp_path, source)
+    calls = []
 
     def run(cmd, **kwargs):
+        calls.append(cmd[0])
         if cmd[0] == "ffprobe":
-            return SimpleNamespace(returncode=0, stdout=b"video\n")
+            data = {
+                "streams": [{"codec_type": "video"}],
+                "packets": [{"size": "20", "flags": "K_"}],
+            }
+            return SimpleNamespace(returncode=0, stdout=json.dumps(data).encode())
         assert "null" not in cmd
-        Path(cmd[-1]).write_bytes(source.read_bytes())
+        Path(cmd[-1]).write_bytes(b"\0\0\0\x0cftypisom\0\0\x20\x08mdat" + source.read_bytes())
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr("scripts.remuxer.subprocess.run", run)
     assert worker.remux(str(source))
     assert not worker.remux(str(source))
+    assert calls == ["ffmpeg", "ffprobe"]
     for p in (source, source.with_suffix(".mp4")):
         assert p.exists() and not integrity.can_release(tmp_path, p)
     completed = [
         json.loads(v) for k, (v, _) in fake_redis.strings.items() if k.startswith("remux_job:")
     ]
     assert len(completed) == 1 and completed[0]["phase"] == "basic_ok"
+
+
+def test_basic_replacement_after_link_is_not_held(tmp_path, fake_redis, monkeypatch):
+    from subprocess import CompletedProcess
+
+    worker = _make_worker(fake_redis)
+    monkeypatch.setenv("SR2_BASIC_TRIAL", "1")
+    monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
+    source = tmp_path / "live.ts"
+    target = source.with_suffix(".mp4")
+    source.write_bytes(b"t" * 8192)
+
+    def convert(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"\0\0\x20\x08mdat" + source.read_bytes())
+        return CompletedProcess(cmd, 0)
+
+    def replace_after_link(temp):
+        Path(temp).unlink()
+        other = tmp_path / "other"
+        other.write_bytes(b"unrelated")
+        other.replace(target)
+
+    monkeypatch.setattr("scripts.remuxer.subprocess.run", convert)
+    monkeypatch.setattr(worker, "_remove_partial", replace_after_link)
+    assert not worker.remux(str(source))
+    assert target.read_bytes() == b"unrelated" and not list(tmp_path.glob("*.held"))
+    assert source.exists() and not integrity.can_release(tmp_path, source)
+
+
+@pytest.mark.parametrize("reason", ["truncated", "unknown", "packet"])
+def test_basic_review_does_not_recopy(tmp_path, fake_redis, monkeypatch, reason):
+    from subprocess import CompletedProcess
+
+    monkeypatch.setenv("SR2_BASIC_TRIAL", "1")
+    monkeypatch.setattr(RemuxConfig, "WATCH_DIR", str(tmp_path))
+    source = tmp_path / "new.ts"
+    path = str(source)
+    data = b"x" * 8192
+    source.write_bytes(data)
+    assert integrity.protect(tmp_path, source)
+    conversions = []
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "ffprobe":
+            assert reason == "packet"
+            return CompletedProcess(cmd, 0, b'{"streams":[{"codec_type":"video"}],"packets":[]}')
+        assert cmd[0] == "ffmpeg" and "null" not in cmd
+        conversions.append(path)
+        length = {"truncated": 8201, "unknown": 0, "packet": 8200}[reason]
+        Path(cmd[-1]).write_bytes(length.to_bytes(4, "big") + b"mdat" + data)
+        return CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("scripts.remuxer.subprocess.run", run)
+    worker = _make_worker(fake_redis)
+    worker.process(path)
+    assert worker.retry_queue.empty()
+    assert integrity._read(tmp_path, source)["review_reason"] == reason
+    assert not integrity.basic_source(tmp_path, source)
+    assert source.read_bytes() == data and not integrity.can_release(tmp_path, source)
+    assert len(list(tmp_path.glob("*.held"))) == 1
+
+    restarted = _make_worker(fake_redis)
+    monkeypatch.setattr(restarted.executor, "submit", lambda func, arg: func(arg))
+    restarted.scan_existing()
+    restarted._dispatch_ready(0)
+    restarted._dispatch_ready(60)
+    assert not restarted._candidates and conversions == [path]
+    retry = json.dumps({"action": "retry", "path": path})
+    with integrity.claim(tmp_path, source) as locked:
+        assert locked
+        restarted._handle_command(retry)
+    assert integrity._read(tmp_path, source)["review_reason"] == reason
+    restarted._handle_command(retry)
+    restarted._handle_command(retry)
+    assert not integrity._read(tmp_path, source).get("review_reason")
+    restarted._dispatch_ready(120)
+    restarted._dispatch_ready(180)
+    assert conversions == [path, path] and restarted.retry_queue.empty()
+    source.write_bytes(b"replacement")
+    restarted._handle_command(retry)
+    assert integrity._read(tmp_path, source)["review_reason"] == reason
+    assert not restarted._candidates and restarted.retry_queue.empty()
 
 
 def test_trial_protected_inputs_never_enter_pool(tmp_path, fake_redis, monkeypatch):
