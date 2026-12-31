@@ -52,6 +52,7 @@ FLV_PLATFORMS = frozenset({"tiktok"})
 # 글로벌 스케줄러 인스턴스
 scheduler = AsyncIOScheduler()
 _shutdown_event = asyncio.Event()  # 종료 시그널 플래그
+_SWEEP_SECONDS = 60
 
 
 def init_scheduler() -> None:
@@ -59,6 +60,7 @@ def init_scheduler() -> None:
     _shutdown_event.clear()
 
     if not scheduler.running:
+        _next_scheduled_check.clear()
         scheduler.start()
         logger.info("APScheduler 백그라운드 모니터링 모듈이 시작되었습니다.")
 
@@ -73,7 +75,7 @@ def init_scheduler() -> None:
         # 앱 내 예약녹화: 60초 스윕이 채널별 주기에 맞춰 라이브 체크 후 수동 경로로 트리거
         scheduler.add_job(
             _scheduled_check_sweep,
-            trigger=IntervalTrigger(seconds=60),
+            trigger=IntervalTrigger(seconds=_SWEEP_SECONDS),
             id="scheduled_check_sweep",
             name="In-App Scheduled Recording Check",
             replace_existing=True,
@@ -380,7 +382,7 @@ async def _duration_watchdog(recorder: Any, channel_name: str, seconds: int, own
         await recorder.stop_record(channel_name, reason="deadline")
 
 
-_last_scheduled_check: dict[str, float] = {}
+_next_scheduled_check: dict[str, tuple[int, float]] = {}
 # 채널별 마지막 예약 체크 결과 — 대시보드 가시화용(C-7).
 # {"checked_at": ISO시각, "result": offline|live|recording|error, "detail": str}
 _scheduled_check_state: dict[str, dict] = {}
@@ -457,25 +459,34 @@ def _monitor_channels() -> list[dict]:
     ]
 
 
+def _check_due(channel_id: str, minutes: int, now: float) -> bool:
+    """가장 가까운 스윕 회차에 맞춰 지난 예약을 한 번으로 합친다."""
+    interval = minutes * 60
+    previous, due = _next_scheduled_check.get(channel_id, (minutes, now))
+    if previous != minutes:
+        due = now
+    elapsed = now + _SWEEP_SECONDS / 2 - due
+    if elapsed < 0:
+        return False
+    _next_scheduled_check[channel_id] = (minutes, due + (elapsed // interval + 1) * interval)
+    return True
+
+
 async def _scheduled_check_sweep() -> None:
     """60초 스윕: scheduled_check 채널 중 주기가 도래한 것만 라이브 체크한다."""
     if _shutdown_event.is_set():
         return
 
-    channels = _monitor_channels()
+    channels = {ch["id"]: ch for ch in _monitor_channels() if ch.get("scheduled_check")}
+    for inactive in _next_scheduled_check.keys() - channels.keys():
+        del _next_scheduled_check[inactive]
+        _scheduled_check_state.pop(inactive, None)
     now = time.monotonic()
-    due = []
-    for ch in channels:
-        if not ch.get("scheduled_check"):
-            continue
-        interval = (ch.get("check_interval_minutes") or 10) * 60
-        # 부재 키 기본값 0 금지 — monotonic 부팅 기준 시계 특성상 재시작 직후
-        # uptime < interval 동안 첫 예약 체크가 아예 생략되는 버그(2026-12-10
-        # CI Linux 신규 VM 실측). 부재 = 즉시 도래로 판정한다.
-        prev = _last_scheduled_check.get(ch["id"])
-        if prev is None or now - prev >= interval:
-            _last_scheduled_check[ch["id"]] = now
-            due.append(ch)
+    due = [
+        ch
+        for key, ch in channels.items()
+        if _check_due(key, ch.get("check_interval_minutes") or 10, now)
+    ]
     if due:
         await asyncio.gather(*[_run_scheduled_check(c) for c in due], return_exceptions=True)
 

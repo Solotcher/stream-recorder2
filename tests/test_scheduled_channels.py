@@ -212,10 +212,10 @@ def test_api_rejects_invalid_schedule_values(payload):
 def clean_sweep_state():
     from app.services import scheduler as sch
 
-    sch._last_scheduled_check.clear()
+    sch._next_scheduled_check.clear()
     sch._scheduled_check_state.clear()
     yield sch
-    sch._last_scheduled_check.clear()
+    sch._next_scheduled_check.clear()
     sch._scheduled_check_state.clear()
 
 
@@ -225,6 +225,58 @@ def _mock_extractor_map(live: bool):
     extractor.get_metadata = AsyncMock(return_value={"channel_name": "X", "title": "T"})
     extractor.get_streamlink_args.return_value = []
     return {"twitch": MagicMock(return_value=extractor)}
+
+
+@pytest.fixture
+def sweep_clock(clean_sweep_state, monkeypatch):
+    sch = clean_sweep_state
+    clock, checks = MagicMock(), AsyncMock()
+    channel = {"id": "demo", "scheduled_check": True, "check_interval_minutes": 1}
+    monkeypatch.setattr(sch, "time", clock)
+    monkeypatch.setattr(sch, "_monitor_channels", lambda: [channel])
+    monkeypatch.setattr(sch, "_run_scheduled_check", checks)
+
+    async def sweep(*times):
+        for now in times:
+            clock.monotonic.return_value = now
+            await sch._scheduled_check_sweep()
+
+    return channel, sweep, checks
+
+
+@pytest.mark.parametrize("minutes", [1, 5, 1440])
+async def test_sweep_jitter_keeps_slots(sweep_clock, minutes):
+    channel, sweep, checks = sweep_clock
+    channel["check_interval_minutes"] = minutes
+    interval = minutes * 60
+    await sweep(1000.01, 1000 + interval, 1000 + 2 * interval)
+    assert checks.await_count == 3
+
+
+async def test_sweep_coalesces_after_pause(sweep_clock):
+    channel, sweep, checks = sweep_clock
+    channel["check_interval_minutes"] = 5
+    await sweep(1, 61, 241, 1021, 1021.01)
+    assert checks.await_count == 2
+    await sweep(1201)
+    assert checks.await_count == 3
+
+
+async def test_sweep_restarts_on_change_and_reactivation(sweep_clock, clean_sweep_state):
+    channel, sweep, checks = sweep_clock
+    await sweep(1)
+    channel["check_interval_minutes"] = 10
+    await sweep(61)
+    assert checks.await_count == 2
+    channel["scheduled_check"] = False
+    await sweep(121)
+    channel["scheduled_check"] = True
+    await sweep(181)
+    assert checks.await_count == 3
+    with patch.object(clean_sweep_state, "_shutdown_event") as stopping:
+        stopping.is_set.return_value = True
+        await sweep(781)
+    assert checks.await_count == 3
 
 
 @pytest.mark.asyncio
