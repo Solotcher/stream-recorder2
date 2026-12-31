@@ -72,6 +72,34 @@ async def test_basic_local_remux_retains_source(trial, monkeypatch):
         assert not mi.recoverable(path.parent, path)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before_publish", [True, False])
+async def test_basic_local_remux_does_not_claim_another_output(trial, monkeypatch, before_publish):
+    from pathlib import Path
+
+    final = trial.with_suffix(".mp4")
+    foreign = trial.with_suffix(".other")
+    foreign.write_bytes(b"unrelated")
+
+    async def convert(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"\0\0\0\x0cmdatdata")
+        if before_publish:
+            foreign.replace(final)
+        return 0, ""
+
+    def report(*args, **kwargs):
+        if not before_publish and kwargs.get("phase") == "basic_check":
+            foreign.replace(final)
+
+    monkeypatch.setattr(merger, "_run_ffmpeg_async", convert)
+    monkeypatch.setattr(merger, "report_job", report)
+    monkeypatch.setattr(merger, "send_error_alert", AsyncMock())
+    await merger.process_remuxing(str(trial), "demo")
+    assert final.exists() and final.read_bytes() == b"unrelated"
+    assert not mi._read(trial.parent, final) and not list(trial.parent.glob("*.held"))
+    assert trial.exists() and not mi.can_release(trial.parent, trial)
+
+
 @pytest.mark.parametrize("phase", ["recording", "partial", "damaged", "failed"])
 def test_basic_preserves_protection(trial, phase):
     root = trial.parent

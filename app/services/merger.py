@@ -3,6 +3,8 @@ import os
 import shutil
 import subprocess
 import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from app.core.config import settings
 from app.core.logger import logger
@@ -146,12 +148,41 @@ async def _handle_ffmpeg_error(
     await send_error_alert(channel_name, telegram_title, f"Return Code: {returncode}")
 
 
-async def process_remuxing(input_path: str, channel_name: str) -> None:
+async def _run_basic_remux(cmd, timeout, source, retry_identity):
+    """최종 경로를 덮지 않고, 게시 전에 고정한 이번 출력의 식별값을 반환한다."""
+    target = Path(cmd[-1])
+    if os.path.lexists(target):
+        return -1, "대상 파일이 이미 존재함", None
+    with TemporaryDirectory(dir=target.parent, prefix=".remux-") as temp:
+        output = Path(temp) / "part.tmp.mp4"
+        rc, err = await _run_ffmpeg_async([*cmd[:-1], str(output)], timeout=timeout)
+        if rc:
+            return rc, err, None
+        identity = integrity._identity(output)
+        if retry_identity is None:
+            os.link(output, target)
+        elif not await asyncio.to_thread(
+            integrity.allow_basic_retry,
+            settings.OUTPUT_DIR,
+            source,
+            expected=retry_identity,
+            output=output,
+        ):
+            return -1, "재시도 원본 변경 또는 게시 실패", None
+        return rc, err, identity
+
+
+async def process_remuxing(
+    input_path: str, channel_name: str, *, retry_identity: list[int] | None = None
+) -> None:
     if not os.path.exists(input_path):
         logger.error(f"Remuxing 파일 누락: {input_path}")
         return
     basic = integrity.basic_trial()
-    if basic:
+    if retry_identity is not None:
+        expected = await asyncio.to_thread(integrity.retry_source, settings.OUTPUT_DIR, input_path)
+        valid = basic and expected == retry_identity
+    elif basic:
         expected = await asyncio.to_thread(integrity.basic_source, settings.OUTPUT_DIR, input_path)
         valid = bool(expected)
     else:
@@ -189,7 +220,13 @@ async def process_remuxing(input_path: str, channel_name: str) -> None:
 
     try:
         started = time.monotonic()
-        rc, err = await _run_ffmpeg_async(cmd, timeout=_ffmpeg_timeout(input_path))
+        timeout = _ffmpeg_timeout(input_path)
+        if basic:
+            rc, err, output_identity = await _run_basic_remux(
+                cmd, timeout, input_path, retry_identity
+            )
+        else:
+            rc, err = await _run_ffmpeg_async(cmd, timeout=timeout)
         copy_seconds = round(time.monotonic() - started, 4)
         if rc != 0:
             # 터미널 기록 전 하트비트 정지 — running 키 되살림 경합 제거 (Task 2 패턴)
@@ -208,6 +245,7 @@ async def process_remuxing(input_path: str, channel_name: str) -> None:
                 expected,
                 mp4_path,
                 copy_seconds=copy_seconds,
+                output_identity=output_identity,
             )
             stop_heartbeat()
             if not ok:

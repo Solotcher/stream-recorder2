@@ -165,25 +165,41 @@ def basic_source(root, path):
     return None
 
 
-def allow_basic_retry(root, path):
-    """수동 명령에만 동일한 TS의 변환 보류를 해제한다."""
+def _retry_identity(root, path):
+    """점유한 TS가 수동 확인을 기다리는 동일 원본인지 검증한다."""
+    if not Path(path).is_file() or os.path.lexists(Path(path).with_suffix(".mp4")):
+        return None
+    record = _read(root, path)
+    identity = _identity(path)
+    if (
+        record.get("review_reason")
+        and record.get("phase") == "held"
+        and record.get("state") == "basic_pending"
+        and record.get("identity") == identity
+    ):
+        return identity
+    return None
+
+
+def retry_source(root, path):
+    """앱은 변환에 실패해도 재시도할 수 있도록 접수만으로 보류를 해제하지 않는다."""
     with claim(root, path) as held:
         try:
-            if (
-                not held
-                or not Path(path).is_file()
-                or os.path.lexists(Path(path).with_suffix(".mp4"))
-            ):
+            return _retry_identity(root, path) if held else None
+        except ERRORS as exc:
+            logger.warning("재시도 입력 확인 보류: %s", type(exc).__name__)
+            return None
+
+
+def allow_basic_retry(root, path, *, expected=None, output=None):
+    """외부 워커는 재배정 시, 앱은 새 결과를 배타적으로 게시한 뒤 보류를 해제한다."""
+    with claim(root, path) as held:
+        try:
+            identity = _retry_identity(root, path) if held else None
+            if not identity or (output is not None and identity != expected):
                 return False
-            record = _read(root, path)
-            identity = _identity(path)
-            if (
-                not record.get("review_reason")
-                or record.get("phase") != "held"
-                or record.get("state") != "basic_pending"
-                or record.get("identity") != identity
-            ):
-                return False
+            if output is not None:
+                os.link(output, Path(path).with_suffix(".mp4"))
             _write(root, path, phase="held", state="basic_pending", identity=identity)
             return True
         except ERRORS as exc:

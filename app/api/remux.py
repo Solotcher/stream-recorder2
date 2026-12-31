@@ -3,7 +3,7 @@
 
 GET  /remux/status — 앱 내부 작업(remux_job:*) + 외부 리먹서 현재 작업(remuxer:status)
                      + 실패 이력(remuxer:failures) 통합 조회
-POST /remux/retry  — .ts는 리먹서 명령 큐(LPUSH), .webm은 변환 Celery 태스크로 재시도 위임
+POST /remux/retry  — .ts는 리먹서 또는 앱 기본 검사 재시도, .webm은 변환 Celery 태스크로 위임
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ _REMUX_JOB_PREFIX = "remux_job:"
 REMUXER_STATUS_KEY = "remuxer:status"
 REMUXER_FAILURES_KEY = "remuxer:failures"
 REMUXER_COMMANDS_KEY = "remuxer:commands"
+_local_retries: set[str] = set()
 
 
 def _get_redis():
@@ -251,14 +252,46 @@ async def retry_preserved(recording_id: str):
     return {"status": "queued"}
 
 
+async def _retry_local_ts(root: str, path: str) -> dict[str, str]:
+    """중복 요청의 잠금 획득이 먼저 접수한 작업의 입력 검사를 막지 않게 한다."""
+    from app.services.merger import process_remuxing
+    from app.utils.async_tasks import spawn_background_task
+    from scripts import media_integrity as integrity
+
+    if not integrity.basic_trial():
+        raise HTTPException(409, "TS 재시도에 외부 리먹서가 필요합니다.")
+    if path in _local_retries:
+        raise HTTPException(409, "이미 재시도 중입니다.")
+    _local_retries.add(path)
+    try:
+        identity = await asyncio.to_thread(integrity.retry_source, root, path)
+        if not identity:
+            raise HTTPException(409, "기본 검사 보류 원본 또는 처리 상태를 확인하세요.")
+        task = spawn_background_task(
+            process_remuxing(path, "수동 재시도", retry_identity=identity), name="retry-remux"
+        )
+    except BaseException:
+        _local_retries.discard(path)
+        raise
+    task.add_done_callback(lambda _: _local_retries.discard(path))
+    return {"status": "queued", "target": "local"}
+
+
 @router.post("/remux/retry")
 async def retry_remux(req: RemuxRetryRequest) -> dict[str, str]:
-    """파일 재시도 접수 — .ts는 리먹서 명령 큐, .webm은 변환 태스크로 분기한다."""
+    """파일 재시도 접수 — 외부 리먹서가 없으면 보류한 동일 TS만 앱에서 재시도한다."""
+    from app.core.config import settings
+
     resolved = _resolve_inside_output_dir(req.path)
     if resolved is None:
         raise HTTPException(status_code=400, detail="OUTPUT_DIR 내부 경로만 재시도할 수 있습니다")
 
     ext = os.path.splitext(resolved)[1].lower()
+    if ext == ".ts" and not settings.REMUXER_ENABLED:
+        if os.path.islink(req.path):
+            raise HTTPException(409, "링크는 재시도할 수 없습니다.")
+        return await _retry_local_ts(settings.OUTPUT_DIR, resolved)
+
     if ext == ".ts":
         try:
             client = _get_redis()
