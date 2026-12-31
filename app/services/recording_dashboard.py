@@ -252,6 +252,9 @@ def remember(recorder, name):
 
 def _archive(row, files, recorder, rid):
     try:
+        identities = getattr(recorder.recovery, "identities", None)
+        if row["state"] == "partial" and isinstance(identities, dict):
+            files = preserved.ts_sources(identities) or files
         sources = list(history.sources(files))
         row.update(recording_id=rid, _sources=sources, parts=sources)
         started = getattr(recorder, "session_started_at", None)

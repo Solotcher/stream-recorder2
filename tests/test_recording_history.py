@@ -144,6 +144,39 @@ def test_match_running_reports_by_identity(rec):
     assert "recording_id" not in second and "source_identity" not in first
 
 
+@pytest.mark.asyncio
+async def test_partial_history_keeps_zero_byte_retry(rec, tmp_path, monkeypatch):
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+
+    from app.services import direct_recovery as dr
+    from app.services.recorder import RecorderManager
+
+    monkeypatch.setattr(dash.settings, "REMUXER_ENABLED", True)
+    monkeypatch.setattr(dr.StorageManager, "check_disk_before_recording", lambda **kw: True)
+    monkeypatch.setattr(dr, "send_error_alert", AsyncMock())
+    manager = RecorderManager("empty")
+    assert manager.try_mark_recording()
+    manager.output_path = str(rec.output_path)
+    recovery = manager.recovery = dr.DirectRecovery("one", None, None)
+    recovery._check = AsyncMock(
+        side_effect=[{"status": "OPEN", "broadcast_id": "one"}, {"confirmed_end": True}]
+    )
+
+    async def disconnect(cmd, name):
+        Path(cmd[-1]).touch()
+        return 1, b""
+
+    monkeypatch.setattr(manager, "_execute_subprocess", disconnect)
+    await recovery.finish(manager, [manager.output_path], "demo", 0, b"")
+    dash.remember(manager, "demo")
+    dash.refresh_history()
+    (row,) = history.search()["data"]
+    assert row["state"] == "partial" and row.get("copy_total") == 2
+    assert [part["size_bytes"] for part in row["parts"]] == [6, 0]
+    assert row["copy_done"] == 0 and dash.recent()[0]["copy_state"] == row["copy_state"]
+
+
 def test_partial_source_mismatch(rec, tmp_path):
     path = rec.output_path
     rec.recovery = SimpleNamespace(status="partial", reconnects=0, gaps=[])

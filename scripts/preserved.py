@@ -83,13 +83,18 @@ def closed(root, rid, path, identity):
         return False
 
 
+def ts_sources(identities):
+    """보호 티켓과 회차 이력에 쓸 TS 식별자 쌍을 빈 재연결 파일까지 순서대로 반환한다."""
+    return [(p, i) for p, i in identities.items() if Path(p).suffix.lower() == ".ts"]
+
+
 def record(root, rid, identities, reason, code, merge, gaps=()):
     """회차별 최초 인계만 발행한다. 접수와 완료는 작업자가 별도로 기록한다."""
     path = ticket(root, rid)
+    sources = ts_sources(identities)
     parts = [
         dict(source=mi._record(root, p)[1], identity=i, phase=mi._read(root, p).get("phase"))
-        for p, i in identities.items()
-        if Path(p).suffix.lower() == ".ts"
+        for p, i in sources
     ]
     if not parts:
         return None
@@ -114,9 +119,7 @@ def record(root, rid, identities, reason, code, merge, gaps=()):
             for i, g in enumerate(gaps, 1)
         ],
     )
-    if any(
-        closed(root, rid, p, i) for p, i in identities.items() if Path(p).suffix.lower() == ".ts"
-    ):
+    if any(closed(root, rid, p, i) for p, i in sources):
         data["state"] = "waiting"
     with suppress(FileExistsError):
         recovery_job._publish(path, data)
