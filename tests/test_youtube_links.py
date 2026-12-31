@@ -27,9 +27,7 @@ def probe(monkeypatch):
     lookup = AsyncMock(return_value=data)
     monkeypatch.setattr(YouTubeExtractor, "_run_ytdlp_json", lookup)
     monkeypatch.setattr(recordings, "get_platform_cookies", lambda _: {})
-    monkeypatch.setattr(
-        recordings.RecorderManager, "get_instance", lambda _: Mock(is_recording=False)
-    )
+    monkeypatch.setattr(recordings.RecorderManager, "_instances", {})
     monkeypatch.setattr(recordings, "broadcast_event", AsyncMock())
     monkeypatch.setattr(channels, "broadcast_event", AsyncMock())
     monkeypatch.setattr("app.services.scheduler.trigger_recording", AsyncMock(return_value=True))

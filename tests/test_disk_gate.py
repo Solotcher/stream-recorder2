@@ -43,6 +43,8 @@ class FakeRecorder:
         self.is_recording = False
         self.mark_count = 0
         self.session_owner = None
+        self.start_generation = 0
+        self.pending_start = None
         self._stop_requested = False
 
     def try_mark_recording(self) -> bool:
@@ -207,10 +209,12 @@ async def test_manual_start_reports_failure_when_blocked():
 
     from app.api.recordings import _execute_recording
 
+    recorder = FakeRecorder()
     with _gate_patch(LOW_FREE_GB), pytest.raises(HTTPException) as ei:
         await _execute_recording(
-            "ch1", "twitch", "스트리머", "best", "manual", FakeExtractor(), FakeRecorder()
+            "ch1", "twitch", "스트리머", "best", "manual", FakeExtractor(), recorder
         )
+    assert recorder.pending_start is None and not recorder.is_recording
     assert ei.value.status_code == 400
     assert "디스크" in ei.value.detail
 

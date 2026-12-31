@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.services.recorder import RecorderManager
+
 
 @pytest.fixture(autouse=True)
 def no_legacy_rows(monkeypatch):
@@ -195,9 +197,7 @@ class TestRecordingsApi:
         """POST /api/records/manual/start가 올바른 파라미터로 수동 녹화 시작."""
         mock_validate.return_value = "valid_id"
         mock_cookies.return_value = {}
-        rec = MagicMock()
-        rec.is_recording = False
-        mock_get_rec.return_value = rec
+        mock_get_rec.return_value = RecorderManager("valid_id")
 
         with patch("app.services.scheduler.EXTRACTOR_MAP", {"twitch": MagicMock()}):
             ext_instance = MagicMock()
@@ -252,9 +252,7 @@ class TestRecordingsApi:
         }
         mock_validate.return_value = "v"
         mock_cookies.return_value = {}
-        rec = MagicMock()
-        rec.is_recording = False
-        mock_get_rec.return_value = rec
+        mock_get_rec.return_value = RecorderManager("kick_user")
 
         ext_instance = MagicMock()
         ext_instance.is_live = AsyncMock(return_value=True)
@@ -301,9 +299,7 @@ class TestRecordingsApi:
     ):
         """POST /api/channel/{id}/stop가 비녹화 상태에서도 방어 처리."""
         mock_sanitize.return_value = "valid_id"
-        rec = MagicMock()
-        rec.is_recording = False
-        mock_get_rec.return_value = rec
+        mock_get_rec.return_value = RecorderManager("valid_id")
 
         resp = client.post("/api/channel/my_channel/stop")
         assert resp.status_code == 200

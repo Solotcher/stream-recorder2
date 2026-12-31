@@ -148,6 +148,31 @@ def _prepare_recording_setup(channel_id: str, platform: str) -> tuple[str, Any]:
     return channel_id, extractor
 
 
+async def _start_metadata(extractor: Any, recorder: RecorderManager, meta: dict | None) -> dict:
+    """회차 선점 전의 방송 조회도 중지할 수 있게 요청별 소유권을 확인한다."""
+    if recorder.pending_start is not None:
+        raise HTTPException(409, "이미 녹화 시작을 준비 중입니다.")
+    recorder.start_generation += 1
+    owner = recorder.start_generation
+    recorder.pending_start = owner
+    try:
+        if meta is None and await extractor.is_live() and recorder.pending_start == owner:
+            meta = await extractor.get_metadata()
+    except Exception as exc:
+        if recorder.pending_start != owner:
+            raise HTTPException(409, "녹화 준비를 취소했습니다.") from exc
+        raise
+    finally:
+        owned = recorder.pending_start == owner
+        if owned:
+            recorder.pending_start = None
+    if not owned:
+        raise HTTPException(409, "녹화 준비를 취소했습니다.")
+    if meta is None:
+        raise HTTPException(400, "방송이 오프라인 상태이거나 정보를 가져올 수 없습니다.")
+    return meta
+
+
 async def _execute_recording(
     channel_id: str,
     platform: str,
@@ -161,12 +186,7 @@ async def _execute_recording(
 ) -> dict[str, str]:
     from app.services.scheduler import trigger_recording
 
-    if meta is None and not await extractor.is_live():
-        raise HTTPException(
-            status_code=400, detail="방송이 오프라인 상태이거나 정보를 가져올 수 없습니다."
-        )
-    if meta is None:
-        meta = await extractor.get_metadata()
+    meta = await _start_metadata(extractor, recorder, meta)
     if platform == "youtube" and RecorderManager.recording_youtube_video(meta.get("broadcast_id")):
         return {
             "status": "success",
@@ -272,6 +292,11 @@ async def stop_recording_manual(channel_id: str, recording_id: str | None = None
         raise HTTPException(status_code=400, detail=f"Invalid channel_id: {e}") from None
 
     recorder = RecorderManager.get_instance(channel_id)
+    if not recorder.is_recording and recorder.pending_start is not None:
+        if recording_id is not None:
+            raise HTTPException(409, "녹화 회차를 다시 확인하세요.")
+        recorder.pending_start = None
+        return {"status": "stop_requested", "detail": "녹화 시작 요청을 취소했습니다."}
     if recorder.is_recording:
         if not recording_id or recording_id != recorder.recording_id:
             raise HTTPException(status_code=409, detail="녹화 회차를 다시 확인하세요.")

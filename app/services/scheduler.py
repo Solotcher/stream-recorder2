@@ -422,6 +422,21 @@ async def _probe_channel(platform: str, ch_id: str, extractor: Any) -> tuple[boo
     return meta["status"] == "OPEN", meta
 
 
+async def _monitor_probe(platform: str, ch_id: str, extractor: Any, recorder: RecorderManager):
+    """사용자 명령과 겹친 감시 결과는 버리고 다음 주기에 새로 확인한다."""
+    if recorder.pending_start is not None:
+        return None
+    generation = recorder.start_generation
+    live, meta = await _probe_channel(platform, ch_id, extractor)
+    if generation != recorder.start_generation:
+        return None
+    if live and not recorder.is_recording and meta is None:
+        meta = await extractor.get_metadata()
+        if generation != recorder.start_generation:
+            return None
+    return live, meta
+
+
 async def _run_scheduled_check(ch: dict) -> None:
     """예약 채널 1건: 라이브면 duration 제한 녹화를 수동 트리거와 동일 경로로 시작한다."""
     from app.core.logger import reset_trace_id, set_trace_id
@@ -439,16 +454,17 @@ async def _run_scheduled_check(ch: dict) -> None:
         extractor = extractor_class(
             channel_id=external_channel_id(platform, ch_id), cookies=get_platform_cookies(platform)
         )
-        is_live, meta = await _probe_channel(platform, ch_id, extractor)
+        recorder = RecorderManager.get_instance(ch_id)
+        result = await _monitor_probe(platform, ch_id, extractor, recorder)
+        if result is None:
+            return
+        is_live, meta = result
         if not is_live:
             _record_scheduled_result(ch_id, "offline")
             return
-        recorder = RecorderManager.get_instance(ch_id)
         if recorder.is_recording:
             _record_scheduled_result(ch_id, "recording")
             return
-        if meta is None:
-            meta = await extractor.get_metadata()
         started = await trigger_recording(
             ch_id,
             platform,
@@ -551,9 +567,11 @@ async def _check_single(ch: dict) -> None:
         extractor = extractor_class(
             channel_id=external_channel_id(platform, ch_id), cookies=cookies
         )
-        is_live, meta = await _probe_channel(platform, ch_id, extractor)
         recorder = RecorderManager.get_instance(ch_id)
-
+        result = await _monitor_probe(platform, ch_id, extractor, recorder)
+        if result is None:
+            return
+        is_live, meta = result
         if is_live and not recorder.is_recording:
             await _handle_live_channel(ch_id, ch_name, platform, extractor, recorder, ch, meta)
         elif not is_live:
@@ -573,10 +591,8 @@ async def _handle_live_channel(
     extractor: Any,
     recorder: Any,
     ch: dict,
-    meta: dict | None,
+    meta: dict,
 ) -> None:
-    if meta is None:
-        meta = await extractor.get_metadata()
     resolution = ch.get("resolution", "best")
     real_name = meta.get("channel_name", ch_name)
     if real_name and real_name != ch_id:

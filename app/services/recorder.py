@@ -204,6 +204,8 @@ class RecorderManager:
         self.stop_reason = None
         self.recovery = None
         self.blocked_broadcast = None
+        self.start_generation = 0
+        self.pending_start: int | None = None
         self.session_owner = None
         self.is_recording = False
         self.output_path = ""
