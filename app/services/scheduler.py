@@ -20,6 +20,7 @@ from app.core.config import settings
 from app.core.logger import logger
 
 # Extractors
+from app.extractors.base_extractor import ProbeError
 from app.extractors.chzzk import ChzzkExtractor
 from app.extractors.kick import KickExtractor
 from app.extractors.tiktok import TikTokExtractor
@@ -61,6 +62,7 @@ def init_scheduler() -> None:
 
     if not scheduler.running:
         _next_scheduled_check.clear()
+        _probe_after.clear()
         scheduler.start()
         logger.info("APScheduler 백그라운드 모니터링 모듈이 시작되었습니다.")
 
@@ -383,6 +385,7 @@ async def _duration_watchdog(recorder: Any, channel_name: str, seconds: int, own
 
 
 _next_scheduled_check: dict[str, tuple[int, float]] = {}
+_probe_after: dict[str, float] = {}
 # 채널별 마지막 예약 체크 결과 — 대시보드 가시화용(C-7).
 # {"checked_at": ISO시각, "result": offline|live|recording|error, "detail": str}
 _scheduled_check_state: dict[str, dict] = {}
@@ -403,6 +406,22 @@ def _record_scheduled_result(ch_id: str, result: str, detail: str = "") -> None:
     }
 
 
+async def _probe_channel(platform: str, ch_id: str, extractor: Any) -> tuple[bool, dict | None]:
+    """치지직 배경 조회만 채널별로 제한하고 같은 응답을 기동에 재사용한다."""
+    if platform != "chzzk":
+        return await extractor.is_live(), None
+    if time.monotonic() < _probe_after.get(ch_id, 0):
+        raise ProbeError("요청 제한")
+    _probe_after.pop(ch_id, None)
+    try:
+        meta = await extractor.probe_live()
+    except ProbeError as exc:
+        if exc.retry_after:
+            _probe_after[ch_id] = time.monotonic() + exc.retry_after
+        raise
+    return meta["status"] == "OPEN", meta
+
+
 async def _run_scheduled_check(ch: dict) -> None:
     """예약 채널 1건: 라이브면 duration 제한 녹화를 수동 트리거와 동일 경로로 시작한다."""
     from app.core.logger import reset_trace_id, set_trace_id
@@ -420,7 +439,7 @@ async def _run_scheduled_check(ch: dict) -> None:
         extractor = extractor_class(
             channel_id=external_channel_id(platform, ch_id), cookies=get_platform_cookies(platform)
         )
-        is_live = await extractor.is_live()
+        is_live, meta = await _probe_channel(platform, ch_id, extractor)
         if not is_live:
             _record_scheduled_result(ch_id, "offline")
             return
@@ -428,7 +447,8 @@ async def _run_scheduled_check(ch: dict) -> None:
         if recorder.is_recording:
             _record_scheduled_result(ch_id, "recording")
             return
-        meta = await extractor.get_metadata()
+        if meta is None:
+            meta = await extractor.get_metadata()
         started = await trigger_recording(
             ch_id,
             platform,
@@ -444,9 +464,11 @@ async def _run_scheduled_check(ch: dict) -> None:
             _record_scheduled_result(ch_id, "live")
         else:
             _record_scheduled_result(ch_id, "error", "녹화 시작 실패 — 서버 로그 확인")
+    except ProbeError as exc:
+        _record_scheduled_result(ch_id, "error", str(exc))
     except Exception as e:
-        logger.error(f"[{ch_name}] 예약 체크 중 오류: {e}")
-        _record_scheduled_result(ch_id, "error", str(e))
+        logger.error(f"[{ch_name}] 예약 체크 중 오류: {type(e).__name__}")
+        _record_scheduled_result(ch_id, "error", "방송 정보 확인 실패")
     finally:
         reset_trace_id(token)
 
@@ -529,13 +551,15 @@ async def _check_single(ch: dict) -> None:
         extractor = extractor_class(
             channel_id=external_channel_id(platform, ch_id), cookies=cookies
         )
-        is_live = await extractor.is_live()
+        is_live, meta = await _probe_channel(platform, ch_id, extractor)
         recorder = RecorderManager.get_instance(ch_id)
 
         if is_live and not recorder.is_recording:
-            await _handle_live_channel(ch_id, ch_name, platform, extractor, recorder, ch)
+            await _handle_live_channel(ch_id, ch_name, platform, extractor, recorder, ch, meta)
         elif not is_live:
             await _handle_offline_channel(ch_id, ch_name, recorder)
+    except ProbeError as exc:
+        logger.warning(f"[{ch_name}] 방송 확인 보류: {exc}")
     except Exception as e:
         logger.error(f"[{ch_name}] 모니터링 중 오류 발생: {e}")
     finally:
@@ -543,9 +567,16 @@ async def _check_single(ch: dict) -> None:
 
 
 async def _handle_live_channel(
-    ch_id: str, ch_name: str, platform: str, extractor: Any, recorder: Any, ch: dict
+    ch_id: str,
+    ch_name: str,
+    platform: str,
+    extractor: Any,
+    recorder: Any,
+    ch: dict,
+    meta: dict | None,
 ) -> None:
-    meta = await extractor.get_metadata()
+    if meta is None:
+        meta = await extractor.get_metadata()
     resolution = ch.get("resolution", "best")
     real_name = meta.get("channel_name", ch_name)
     if real_name and real_name != ch_id:

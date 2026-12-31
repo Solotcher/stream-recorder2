@@ -175,6 +175,25 @@ async def test_fetch_json_non_200(extractor):
     assert result == {}
 
 
+@pytest.mark.parametrize(
+    "value,seconds",
+    [("60", 60), ("-2", 0), ("not-a-date", 0), (None, 0), ("Thu, 01 Jan 1970 00:02:00 GMT", 60)],
+)
+async def test_strict_rate_limit_has_safe_delay(extractor, value, seconds):
+    from app.extractors import base_extractor as base
+
+    response = Mock(status=429, headers={"Retry-After": value})
+    session = _mock_async_session(response)
+    with (
+        patch.object(base, "get_shared_session", AsyncMock(return_value=session)),
+        patch.object(base._time, "time", return_value=60),
+        pytest.raises(base.ProbeError) as exc,
+    ):
+        await extractor._fetch_json("https://example.invalid/private", strict=True)
+    assert exc.value.retry_after == seconds
+    assert str(exc.value) == "요청 제한"
+
+
 @pytest.mark.asyncio
 async def test_fetch_json_timeout(extractor):
     """Timeout returns empty dict."""
