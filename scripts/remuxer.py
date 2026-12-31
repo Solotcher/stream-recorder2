@@ -341,12 +341,25 @@ class RemuxWorker:
         if not os.path.realpath(path).startswith(watch_root + os.sep):
             logger.warning(f"감시 디렉터리 밖 경로 명령 폐기: {str(path)[:200]}")
             return
-        if integrity.basic_trial():
-            if integrity.allow_basic_retry(watch_root, path):
-                self.submit(path)
+        if integrity.basic_trial() and os.path.lexists(path) and self._handle_review_retry(path):
             return
         logger.info(f"재시도 명령 수신 — 큐 즉시 재등록: {path}")
         self.retry_queue.put((time.time(), path))
+
+    def _handle_review_retry(self, path: str) -> bool:
+        """보류 건은 한 번만 배정하고 일반 실패는 기존 재시도 큐에 맡긴다."""
+        root = self.config.WATCH_DIR
+        try:
+            review = integrity._read(root, path).get("review_reason")
+        except integrity.ERRORS as exc:
+            logger.warning("수동 재시도 확인 보류: %s", type(exc).__name__)
+            return True
+        if review and not integrity.allow_basic_retry(root, path):
+            return True
+        with self.lock:
+            if review:
+                self._candidates[path] = None
+            return path in self._candidates
 
     def is_remuxed(self, ts_path: str) -> bool:
         mp4_path = ts_path[:-3] + ".mp4"
@@ -385,7 +398,9 @@ class RemuxWorker:
             or record.get("review_reason")
             or (integrity.basic_trial() and record.get("state") in ("damaged", "failed"))
         ):
-            self._discard_candidate(path)
+            with self.lock:
+                if self._candidates.get(path) == previous:
+                    self._candidates.pop(path, None)
             return None
         return float(record["updated"]) if phase == "pending" else identity[3] / 1e9
 
@@ -567,6 +582,21 @@ class RemuxWorker:
         except OSError as e:
             logger.warning(f"부분 mp4 제거 실패 {mp4_path}: {e}")
 
+    def _retry_blocked(self, path: str) -> bool:
+        """기본 검사 보류나 이미 접수한 수동 재시도에는 자동 재시도를 추가하지 않는다."""
+        if not integrity.basic_trial():
+            return False
+        if self.is_remuxed(path):
+            return True
+        with self.lock:
+            if path in self._candidates:
+                return True
+        try:
+            return bool(integrity._read(self.config.WATCH_DIR, path).get("review_reason"))
+        except integrity.ERRORS as exc:
+            logger.warning("재시도 전 보호 기록 확인 보류: %s", type(exc).__name__)
+            return True
+
     def process(self, ts_path: str):
         changed = False
         try:
@@ -588,15 +618,8 @@ class RemuxWorker:
             if expected and expected != integrity._identity(ts_path):
                 changed = True
                 return
-            if self.remux(ts_path) or not self.running:
+            if self.remux(ts_path) or not self.running or self._retry_blocked(ts_path):
                 return
-            if integrity.basic_trial():
-                try:
-                    if integrity._read(self.config.WATCH_DIR, ts_path).get("review_reason"):
-                        return
-                except integrity.ERRORS as exc:
-                    logger.warning("재시도 전 보호 기록 확인 보류: %s", type(exc).__name__)
-                    return
             if self._failure_retries(ts_path) >= self.config.MAX_RETRIES:
                 logger.warning("리먹싱 재시도 한도 초과")
             else:
@@ -619,7 +642,11 @@ class RemuxWorker:
             for ticket in tickets:
                 if str(ticket) not in self.processing_files:
                     self._candidates.setdefault(str(ticket), None)
-            candidates = list(self._candidates.items())
+            candidates = [
+                (p, state)
+                for p, state in self._candidates.items()
+                if p not in self.processing_files
+            ]
         ready = []
         for path, previous in candidates:
             try:

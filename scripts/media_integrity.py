@@ -176,11 +176,10 @@ def allow_basic_retry(root, path):
             ):
                 return False
             record = _read(root, path)
-            if not record.get("review_reason"):
-                return True
             identity = _identity(path)
             if (
-                record.get("phase") != "held"
+                not record.get("review_reason")
+                or record.get("phase") != "held"
                 or record.get("state") != "basic_pending"
                 or record.get("identity") != identity
             ):
@@ -320,6 +319,19 @@ def _check_generated(root, source, expected, target, identity):
     return True
 
 
+def _check_basic_locked(root, target, identity, source, expected, copy_seconds):
+    """점유한 출력에 기본 판정만 기록한다. 직접 녹화 파일은 기존 조회를 유지한다."""
+    _write(root, target, phase="held", state="basic_pending", identity=identity)
+    if source:
+        if not _check_generated(root, source, expected, target, identity):
+            return False
+    elif not _has_video(target) or _identity(target) != identity:
+        return False
+    timings = {"copy": copy_seconds} if copy_seconds is not None else {}
+    _write(root, target, phase="held", state="basic_ok", identity=identity, timings=timings)
+    return True
+
+
 def basic_finish(
     root, target, source=None, expected=None, *, copy_seconds=None, output_identity=None
 ):
@@ -334,15 +346,12 @@ def basic_finish(
                 return False
             if output_identity is not None and identity != output_identity:
                 return False
-            _write(root, target, phase="held", state="basic_pending", identity=identity)
-            if source:
-                if not _check_generated(root, source, expected, target, identity):
-                    return False
-            elif not _has_video(target) or _identity(target) != identity:
-                return False
-            timings = {"copy": copy_seconds} if copy_seconds is not None else {}
-            _write(root, target, phase="held", state="basic_ok", identity=identity, timings=timings)
-            return True
+            if _check_basic_locked(root, target, identity, source, expected, copy_seconds):
+                return True
+        # 기록 쓰기 실패 시 최종 경로를 비우면 재시작 스캔이 같은 TS를 다시 변환한다.
+        if output_identity is not None:
+            hold_generated(root, target, output_identity)
+        return False
     except ERRORS as exc:
         logger.warning("기본 검사 보류: %s", type(exc).__name__)
         return False
@@ -350,13 +359,14 @@ def basic_finish(
 
 def basic_generated(root, source, expected, target, *, copy_seconds=None, output_identity=None):
     """이번에 생성한 결과만 실패 시 보관 이름으로 옮긴다."""
-    identity = output_identity or _identity(target)
-    if basic_finish(
-        root, target, source, expected, copy_seconds=copy_seconds, output_identity=identity
-    ):
-        return True
-    hold_generated(root, target, identity)
-    return False
+    return basic_finish(
+        root,
+        target,
+        source,
+        expected,
+        copy_seconds=copy_seconds,
+        output_identity=output_identity or _identity(target),
+    )
 
 
 def _duration_us(streams):

@@ -148,6 +148,81 @@ def test_basic_replacement_after_link_is_not_held(tmp_path, fake_redis, monkeypa
     assert source.exists() and not integrity.can_release(tmp_path, source)
 
 
+def test_retry_plain_ts_keeps_existing_queue(tmp_path, fake_redis, monkeypatch):
+    monkeypatch.setenv("SR2_BASIC_TRIAL", "1")
+    monkeypatch.setattr(RemuxConfig, "WATCH_DIR", str(tmp_path))
+    source = tmp_path / "ordinary.ts"
+    source.write_bytes(b"plain")
+    assert integrity.protect(tmp_path, source)
+    worker = _make_worker(fake_redis)
+    worker._handle_command(json.dumps({"action": "retry", "path": str(source)}))
+    assert worker.retry_queue.get_nowait()[1] == str(source)
+    assert not worker._candidates
+
+
+def test_review_retry_during_worker_cleanup_is_not_lost(tmp_path, fake_redis, monkeypatch):
+    monkeypatch.setenv("SR2_BASIC_TRIAL", "1")
+    monkeypatch.setattr(RemuxConfig, "WATCH_DIR", str(tmp_path))
+    worker = _make_worker(fake_redis)
+    source = tmp_path / "held.ts"
+    source.write_bytes(b"data")
+    path = str(source)
+    identity = integrity._identity(source)
+    worker.processing_files[path] = identity
+    integrity._write(
+        tmp_path,
+        path,
+        phase="held",
+        state="basic_pending",
+        identity=identity,
+        review_reason="packet",
+    )
+    calls = []
+    monkeypatch.setattr(worker.executor, "submit", lambda func, arg: calls.append(arg))
+    worker._handle_command(json.dumps({"action": "retry", "path": path}))
+    worker._dispatch_ready(0)
+    worker._dispatch_ready(60)
+    assert not calls
+    worker._remove_status(path)
+    worker._dispatch_ready(120)
+    worker._dispatch_ready(180)
+    assert calls == [path]
+
+
+def test_review_write_failure_cannot_start_repeated_copies(tmp_path, fake_redis, monkeypatch):
+    from subprocess import CompletedProcess
+
+    monkeypatch.setenv("SR2_BASIC_TRIAL", "1")
+    monkeypatch.setattr(RemuxConfig, "WATCH_DIR", str(tmp_path))
+    source = tmp_path / "held.ts"
+    source.write_bytes(b"data" * 1024)
+    worker = _make_worker(fake_redis)
+    write = integrity._write
+    calls = []
+
+    def fail_marker(root, path, **record):
+        if record.get("review_reason"):
+            raise OSError("보류 기록 쓰기 실패")
+        write(root, path, **record)
+
+    def convert(cmd, **kwargs):
+        calls.append(cmd[0])
+        Path(cmd[-1]).write_bytes(b"\0\0\x20\x08mdat" + source.read_bytes())
+        return CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(integrity, "_write", fail_marker)
+    monkeypatch.setattr("scripts.remuxer.subprocess.run", convert)
+    monkeypatch.setattr(worker.executor, "submit", lambda func, arg: func(arg))
+    worker.process(str(source))
+    worker.scan_existing()
+    worker._dispatch_ready(0)
+    worker._dispatch_ready(60)
+    assert calls == ["ffmpeg"] and worker.retry_queue.empty()
+    assert source.exists() and not integrity.can_release(tmp_path, source)
+    assert source.with_suffix(".mp4").exists()
+    assert not integrity.can_release(tmp_path, source.with_suffix(".mp4"))
+
+
 @pytest.mark.parametrize("reason", ["truncated", "unknown", "packet"])
 def test_basic_review_does_not_recopy(tmp_path, fake_redis, monkeypatch, reason):
     from subprocess import CompletedProcess
