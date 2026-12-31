@@ -50,6 +50,8 @@ def _backup_sqlite(src_path: str, dst_path: str) -> None:
 
 def run_backup(data_dir: str, backup_dir: str, keep: int = 20) -> str:
     """data_dir을 타임스탬프 zip으로 백업하고 keep 개수만 남긴다. zip 경로 반환."""
+    if type(keep) is not int or keep < 1:
+        raise ValueError("keep은 1 이상의 정수여야 합니다.")
     os.makedirs(backup_dir, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     archive_path = os.path.join(backup_dir, f"{ARCHIVE_PREFIX}{timestamp}.zip")
@@ -71,7 +73,7 @@ def run_backup(data_dir: str, backup_dir: str, keep: int = 20) -> str:
 
 def _apply_retention(backup_dir: str, keep: int) -> None:
     archives = sorted(glob.glob(os.path.join(backup_dir, f"{ARCHIVE_PREFIX}*.zip")))
-    for old in archives[:-keep] if keep > 0 else archives:
+    for old in archives[:-keep]:
         os.remove(old)
 
 
@@ -83,6 +85,8 @@ def main() -> None:
     )
     parser.add_argument("--keep", type=int, default=20)
     args = parser.parse_args()
+    if args.keep < 1:
+        parser.error("--keep은 1 이상이어야 합니다.")
 
     archive = run_backup(data_dir=args.data_dir, backup_dir=args.backup_dir, keep=args.keep)
     size_kb = os.path.getsize(archive) / 1024
