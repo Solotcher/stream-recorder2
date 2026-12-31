@@ -189,6 +189,40 @@ def test_review_retry_during_worker_cleanup_is_not_lost(tmp_path, fake_redis, mo
     assert calls == [path]
 
 
+def test_review_retry_resets_snapshot_before_assignment(tmp_path, fake_redis, monkeypatch):
+    monkeypatch.setenv("SR2_BASIC_TRIAL", "1")
+    monkeypatch.setattr(RemuxConfig, "WATCH_DIR", str(tmp_path))
+    worker = _make_worker(fake_redis)
+    source = tmp_path / "held.ts"
+    source.write_bytes(b"data")
+    path = str(source)
+    integrity._write(
+        tmp_path,
+        path,
+        phase="held",
+        state="basic_pending",
+        identity=integrity._identity(path),
+        review_reason="packet",
+    )
+    calls = []
+    monkeypatch.setattr(worker.executor, "submit", lambda func, arg: calls.append(arg))
+    worker.scan_existing()
+    worker._dispatch_ready(0)
+    ready_time = worker._ready_time
+
+    def retry_after_snapshot(*args):
+        worker._handle_command(json.dumps({"action": "retry", "path": path}))
+        return ready_time(*args)
+
+    with monkeypatch.context() as during:
+        during.setattr(worker, "_ready_time", retry_after_snapshot)
+        worker._dispatch_ready(60)
+    assert not calls and not worker.processing_files
+    worker._dispatch_ready(120)
+    worker._dispatch_ready(180)
+    assert calls == [path] and worker.processing_files[path] == integrity._identity(source)
+
+
 def test_review_write_failure_cannot_start_repeated_copies(tmp_path, fake_redis, monkeypatch):
     from subprocess import CompletedProcess
 

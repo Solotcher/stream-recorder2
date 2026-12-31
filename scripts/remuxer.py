@@ -653,8 +653,9 @@ class RemuxWorker:
                 if path.endswith((".recover", ".preserve")):
                     data = json.loads(Path(path).read_text(encoding="ascii"))
                     ended = float(data["ended_at"])
+                    previous = (None, now)
                     with self.lock:
-                        self._candidates[path] = (None, now)
+                        self._candidates[path] = previous
                 else:
                     ended = self._ready_time(path, previous, now)
             except FileNotFoundError:
@@ -663,11 +664,17 @@ class RemuxWorker:
                 logger.warning("리먹싱 후보 확인 보류: %s", type(exc).__name__)
             else:
                 if ended is not None:
-                    ready.append((ended, path))
-        self._assign_ready([path for _, path in sorted(ready)])
+                    ready.append((ended, path, previous))
+        self._assign_ready(sorted(ready))
 
-    def _assign_ready(self, paths):
+    def _assign_ready(self, ready):
         with self.lock:
+            # 수동 재시도가 관찰을 초기화했으면 새 안정화 시간을 기다린다.
+            paths = [
+                path
+                for _, path, snapshot in ready
+                if snapshot is not None and self._candidates.get(path) is snapshot
+            ]
             waiting = set(self._status) - self.processing_files.keys()
             for path in waiting.difference(paths):
                 del self._status[path]
