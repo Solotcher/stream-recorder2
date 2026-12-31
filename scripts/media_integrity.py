@@ -742,6 +742,14 @@ def intermediate(root, source, target):
         return False
 
 
+def generated_sibling(path, suffix):
+    """같은 폴더에서 UUID와 접미사를 보존하고 파일명만 255바이트에 맞춘다."""
+    path = Path(path)
+    tail = f".{uuid4().hex}{suffix}"
+    prefix = path.name.encode("utf-8")[: 255 - len(tail.encode("utf-8"))]
+    return path.with_name(prefix.decode("utf-8", errors="ignore") + tail)
+
+
 def hold_generated(root, path, identity=None):
     """이번 작업의 출력만 별도 이름으로 보존해 재시도 경로를 비운다."""
     path = Path(path)
@@ -751,7 +759,7 @@ def hold_generated(root, path, identity=None):
                 identity = _read(root, path).get("identity")
             if not held or _identity(path) != identity or can_release(root, path):
                 return False
-            backup = path.with_name(f"{path.name}.{uuid4().hex}.held")
+            backup = generated_sibling(path, ".held")
             os.link(path, backup)
             if _identity(path) != identity or not os.path.samefile(path, backup):
                 return False

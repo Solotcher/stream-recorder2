@@ -84,7 +84,12 @@ def _make_worker(fake_redis) -> RemuxWorker:
     return worker
 
 
-def test_trial_retains_both_and_reports_once(tmp_path, fake_redis, monkeypatch):
+@pytest.mark.parametrize(
+    ("name", "size"),
+    [("live", 8192), ("short", 20), ("녹" * 80, 8192)],
+    ids=["live", "short", "long"],
+)
+def test_trial_retains_both_and_reports_once(tmp_path, fake_redis, monkeypatch, name, size):
     from pathlib import Path
     from types import SimpleNamespace
 
@@ -92,7 +97,7 @@ def test_trial_retains_both_and_reports_once(tmp_path, fake_redis, monkeypatch):
     monkeypatch.setenv("SR2_BASIC_TRIAL", "1")
     monkeypatch.setattr(worker.config, "WATCH_DIR", str(tmp_path))
     monkeypatch.setattr("scripts.remuxer.send_telegram_notification", lambda msg: None)
-    source = tmp_path / "live.ts"
+    source = tmp_path / f"{name}.ts"
     source.write_bytes(b"x" * 8192)
     assert integrity.protect(tmp_path, source)
     calls = []
@@ -106,7 +111,8 @@ def test_trial_retains_both_and_reports_once(tmp_path, fake_redis, monkeypatch):
             }
             return SimpleNamespace(returncode=0, stdout=json.dumps(data).encode())
         assert "null" not in cmd
-        Path(cmd[-1]).write_bytes(b"\0\0\0\x0cftypisom\0\0\x20\x08mdat" + source.read_bytes())
+        header = b"\0\0\0\x0cftypisom" + (size + 8).to_bytes(4, "big") + b"mdat"
+        Path(cmd[-1]).write_bytes(header + source.read_bytes()[:size])
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr("scripts.remuxer.subprocess.run", run)
@@ -258,7 +264,8 @@ def test_review_write_failure_cannot_start_repeated_copies(tmp_path, fake_redis,
 
 
 @pytest.mark.parametrize("reason", ["truncated", "unknown", "packet"])
-def test_basic_review_does_not_recopy(tmp_path, fake_redis, monkeypatch, reason):
+@pytest.mark.parametrize("size", [8192, 20])
+def test_basic_review_does_not_recopy(tmp_path, fake_redis, monkeypatch, reason, size):
     from subprocess import CompletedProcess
 
     monkeypatch.setenv("SR2_BASIC_TRIAL", "1")
@@ -276,18 +283,19 @@ def test_basic_review_does_not_recopy(tmp_path, fake_redis, monkeypatch, reason)
             return CompletedProcess(cmd, 0, b'{"streams":[{"codec_type":"video"}],"packets":[]}')
         assert cmd[0] == "ffmpeg" and "null" not in cmd
         conversions.append(path)
-        length = {"truncated": 8201, "unknown": 0, "packet": 8200}[reason]
-        Path(cmd[-1]).write_bytes(length.to_bytes(4, "big") + b"mdat" + data)
+        length = {"truncated": size + 9, "unknown": 0, "packet": size + 8}[reason]
+        Path(cmd[-1]).write_bytes(length.to_bytes(4, "big") + b"mdat" + data[:size])
         return CompletedProcess(cmd, 0)
 
     monkeypatch.setattr("scripts.remuxer.subprocess.run", run)
-    worker = _make_worker(fake_redis)
+    worker = _make_worker(BrokenRedis() if size < 1024 else fake_redis)
     worker.process(path)
     assert worker.retry_queue.empty()
     assert integrity._read(tmp_path, source)["review_reason"] == reason
     assert not integrity.basic_source(tmp_path, source)
     assert source.read_bytes() == data and not integrity.can_release(tmp_path, source)
-    assert len(list(tmp_path.glob("*.held"))) == 1
+    (held,) = tmp_path.glob("*.held")
+    assert held.stat().st_size == size + 8
 
     restarted = _make_worker(fake_redis)
     monkeypatch.setattr(restarted.executor, "submit", lambda func, arg: func(arg))

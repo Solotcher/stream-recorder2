@@ -447,7 +447,7 @@ class RemuxWorker:
             detail = integrity.describe(root, ts_path)
             self._record_failure(ts_path, detail)
             return False
-        mp4_path = final + "." + uuid4().hex + ".tmp.mp4"
+        mp4_path = str(integrity.generated_sibling(final, ".tmp.mp4"))
         try:
             file_size = os.path.getsize(ts_path)
         except OSError:
@@ -492,7 +492,9 @@ class RemuxWorker:
             copy_seconds = round(time.monotonic() - started, 4)
             if proc.returncode == 0:
                 mp4_size = os.path.getsize(mp4_path) if os.path.exists(mp4_path) else 0
-                if mp4_size >= self.config.MIN_SIZE:
+                # 기본 모드는 짧은 결과도 크기 대신 구조와 실제 영상 패킷으로 판정한다.
+                min_output_size = 1 if basic else self.config.MIN_SIZE
+                if mp4_size >= min_output_size:
                     report_phase("finalizing")
                     if basic:
                         output_identity = integrity._identity(mp4_path)

@@ -232,7 +232,10 @@ class TestRemuxRetryApi:
         assert json.loads(args[1]) == {"action": "retry", "path": os.path.realpath(ts_path)}
 
     @pytest.mark.asyncio
-    async def test_held_ts_without_external_worker_retries_locally(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("name", ["sample", "녹" * 80], ids=["short", "long"])
+    async def test_held_ts_without_external_worker_retries_locally(
+        self, tmp_path, monkeypatch, name
+    ):
         from pathlib import Path
 
         from fastapi import HTTPException
@@ -247,11 +250,13 @@ class TestRemuxRetryApi:
         monkeypatch.setattr(settings, "REMUXER_ENABLED", False)
         monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
         monkeypatch.setattr(remux, "_get_redis", lambda: AsyncMock())
-        src = tmp_path / "sample.ts"
+        src = tmp_path / f"{name}.ts"
         src.write_bytes(b"source")
         target = src.with_suffix(".mp4")
         target.write_bytes(b"bad")
         assert not mi.basic_generated(tmp_path, src, mi.basic_source(tmp_path, src), target)
+        assert not target.exists()
+        assert len(next(tmp_path.glob("*.held")).name.encode()) <= 255
 
         async def convert(cmd, **kwargs):
             Path(cmd[-1]).write_bytes(b"\0\0\0\x0cmdatdata")
