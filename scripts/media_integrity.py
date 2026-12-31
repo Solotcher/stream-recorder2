@@ -19,6 +19,8 @@ logger = logging.getLogger("integrity")
 FAILED = {"state": "failed"}
 ERRORS = (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError)
 PROGRESS_INTERVAL = 3
+MP4_BOX_LIMIT = 32
+VIDEO_PACKET_LIMIT = 32
 PROGRESS_FIELDS = (
     "track",
     "track_index",
@@ -144,6 +146,7 @@ def _basic_identity(root, path):
     if (
         record.get("phase") == "held"
         and record.get("state") in ("basic_ok", "basic_pending")
+        and not record.get("review_reason")
         and record.get("identity") == identity
     ):
         return identity
@@ -160,6 +163,48 @@ def basic_source(root, path):
         except ERRORS as exc:
             logger.warning("기본 검사 입력 보류: %s", type(exc).__name__)
     return None
+
+
+def _retry_identity(root, path):
+    """점유한 TS가 수동 확인을 기다리는 동일 원본인지 검증한다."""
+    if not Path(path).is_file() or os.path.lexists(Path(path).with_suffix(".mp4")):
+        return None
+    record = _read(root, path)
+    identity = _identity(path)
+    if (
+        record.get("review_reason")
+        and record.get("phase") == "held"
+        and record.get("state") == "basic_pending"
+        and record.get("identity") == identity
+    ):
+        return identity
+    return None
+
+
+def retry_source(root, path):
+    """앱은 변환에 실패해도 재시도할 수 있도록 접수만으로 보류를 해제하지 않는다."""
+    with claim(root, path) as held:
+        try:
+            return _retry_identity(root, path) if held else None
+        except ERRORS as exc:
+            logger.warning("재시도 입력 확인 보류: %s", type(exc).__name__)
+            return None
+
+
+def allow_basic_retry(root, path, *, expected=None, output=None):
+    """외부 워커는 재배정 시, 앱은 새 결과를 배타적으로 게시한 뒤 보류를 해제한다."""
+    with claim(root, path) as held:
+        try:
+            identity = _retry_identity(root, path) if held else None
+            if not identity or (output is not None and identity != expected):
+                return False
+            if output is not None:
+                os.link(output, Path(path).with_suffix(".mp4"))
+            _write(root, path, phase="held", state="basic_pending", identity=identity)
+            return True
+        except ERRORS as exc:
+            logger.warning("변환 재시도 보류: %s", type(exc).__name__)
+            return False
 
 
 def _has_video(path):
@@ -182,7 +227,130 @@ def _has_video(path):
     return result.returncode == 0 and b"video" in result.stdout.splitlines()
 
 
-def basic_finish(root, target, source=None, expected=None):
+def _mp4_extent(path, size):
+    """일반 MP4의 첫 mdat 선언 범위만 확인한다. 본문과 중간 손상은 검사하지 않는다."""
+    offset = 0
+    with open(path, "rb", buffering=0) as media:
+        for _ in range(MP4_BOX_LIMIT):
+            media.seek(offset)
+            header = media.read(8)
+            if len(header) != 8 or header[4:] == b"moof":
+                break
+            length = int.from_bytes(header[:4], "big")
+            if length == 1:
+                extended = media.read(8)
+                if len(extended) != 8:
+                    break
+                length = int.from_bytes(extended, "big")
+                header += extended
+            if length < len(header):
+                break
+            offset += length
+            if header[4:8] == b"mdat":
+                return "truncated" if offset > size else "fits"
+            if offset >= size:
+                break
+    return "unknown"
+
+
+def _usable_packet(packet):
+    """ffprobe가 보고한 손상 표시 없는 양수 크기의 영상 패킷인지 확인한다."""
+    if not isinstance(packet, dict) or not isinstance(packet.get("flags"), str):
+        return False
+    size = str(packet.get("size"))
+    return size.isdecimal() and int(size) > 0 and "C" not in packet["flags"]
+
+
+def _valid_sample(data):
+    """영상 정보와 같은 조회에서 얻은 패킷 중 하나 이상이 유효해야 한다."""
+    streams, packets = data["streams"], data["packets"]
+    return (
+        isinstance(streams, list)
+        and len(streams) == 1
+        and streams[0]["codec_type"] == "video"
+        and isinstance(packets, list)
+        and any(map(_usable_packet, packets[:VIDEO_PACKET_LIMIT]))
+    )
+
+
+def _has_video_packet(path):
+    """표지 이미지를 제외한 첫 영상 스트림과 소량의 패킷을 한 번에 조회한다."""
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "V:0",
+        "-read_intervals",
+        f"%+#{VIDEO_PACKET_LIMIT}",
+        "-show_entries",
+        "stream=codec_type:packet=size,flags",
+        "-of",
+        "json",
+        path,
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, timeout=30)
+        return result.returncode == 0 and _valid_sample(json.loads(result.stdout))
+    except ERRORS as exc:
+        logger.warning("영상 패킷 확인 보류: %s", type(exc).__name__)
+        return False
+
+
+def _generated_issue(target, size):
+    """일반 변환본의 보류 사유를 반환한다. 범위를 확인하지 못하면 추가 조회하지 않는다."""
+    try:
+        extent = _mp4_extent(target, size)
+    except OSError:
+        return "unknown"
+    if extent != "fits":
+        return extent
+    return None if _has_video_packet(target) else "packet"
+
+
+def _check_generated(root, source, expected, target, identity):
+    """변환 결과의 판정만 TS에 연결한다. 교체된 입력·출력에는 판정을 쓰지 않는다."""
+    reason = _generated_issue(target, identity[2])
+    if _identity(target) != identity or _basic_identity(root, source) != expected:
+        return False
+    if reason:
+        _write(
+            root,
+            source,
+            phase="held",
+            state="basic_pending",
+            identity=expected,
+            review_reason=reason,
+        )
+        return False
+    _write(
+        root,
+        source,
+        phase="held",
+        state="basic_ok",
+        identity=expected,
+        output=_record(root, target)[1],
+        output_identity=identity,
+    )
+    return True
+
+
+def _check_basic_locked(root, target, identity, source, expected, copy_seconds):
+    """점유한 출력에 기본 판정만 기록한다. 직접 녹화 파일은 기존 조회를 유지한다."""
+    _write(root, target, phase="held", state="basic_pending", identity=identity)
+    if source:
+        if not _check_generated(root, source, expected, target, identity):
+            return False
+    elif not _has_video(target) or _identity(target) != identity:
+        return False
+    timings = {"copy": copy_seconds} if copy_seconds is not None else {}
+    _write(root, target, phase="held", state="basic_ok", identity=identity, timings=timings)
+    return True
+
+
+def basic_finish(
+    root, target, source=None, expected=None, *, copy_seconds=None, output_identity=None
+):
     """기본 검사 성공은 정밀 검사 캐시나 해제 마커를 만들지 않는다."""
     paths = [source, target] if source else [target]
     try:
@@ -192,27 +360,29 @@ def basic_finish(root, target, source=None, expected=None):
             identity = _basic_identity(root, target)
             if not identity or (source and not expected):
                 return False
-            _write(root, target, phase="held", state="basic_pending", identity=identity)
-            if not _has_video(target) or _identity(target) != identity:
+            if output_identity is not None and identity != output_identity:
                 return False
-            if source:
-                if _basic_identity(root, source) != expected:
-                    return False
-                _write(root, source, phase="held", state="basic_ok", identity=expected)
-            _write(root, target, phase="held", state="basic_ok", identity=identity)
-            return True
+            if _check_basic_locked(root, target, identity, source, expected, copy_seconds):
+                return True
+        # 기록 쓰기 실패 시 최종 경로를 비우면 재시작 스캔이 같은 TS를 다시 변환한다.
+        if output_identity is not None:
+            hold_generated(root, target, output_identity)
+        return False
     except ERRORS as exc:
         logger.warning("기본 검사 보류: %s", type(exc).__name__)
         return False
 
 
-def basic_generated(root, source, expected, target):
+def basic_generated(root, source, expected, target, *, copy_seconds=None, output_identity=None):
     """이번에 생성한 결과만 실패 시 보관 이름으로 옮긴다."""
-    identity = _identity(target)
-    if basic_finish(root, target, source, expected):
-        return True
-    hold_generated(root, target, identity)
-    return False
+    return basic_finish(
+        root,
+        target,
+        source,
+        expected,
+        copy_seconds=copy_seconds,
+        output_identity=output_identity or _identity(target),
+    )
 
 
 def _duration_us(streams):
@@ -364,6 +534,26 @@ def _decode_track(cmd, timeout, track, count, duration, on_progress):
     return None
 
 
+def track_quality(streams):
+    """확인 가능한 단일 트랙의 속성과 길이만 표시한다."""
+    quality = {}
+    for kind in ("video", "audio"):
+        group = [s for s in streams if s.get("codec_type") == kind]
+        if len(group) != 1:
+            continue
+        stream = group[0]
+        if re.fullmatch(r"[\w.-]{1,32}", str(stream.get("codec_name", ""))):
+            quality[kind + "_codec"] = stream["codec_name"]
+        if duration := _duration_us(group):
+            quality[kind + "_seconds"] = duration / 1e6
+        if kind == "video" and stream.get("height"):
+            quality["height"] = stream["height"]
+    if "video_seconds" in quality and "audio_seconds" in quality:
+        delta = quality["video_seconds"] - quality["audio_seconds"]
+        quality["duration_delta_ms"] = round(abs(delta) * 1000, 2)
+    return quality
+
+
 def _inspect(path, *, on_progress=None):
     probe = subprocess.run(
         [
@@ -371,7 +561,7 @@ def _inspect(path, *, on_progress=None):
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,duration",
+            "stream=codec_type,codec_name,height,duration",
             "-of",
             "json",
             path,
@@ -385,6 +575,7 @@ def _inspect(path, *, on_progress=None):
     kinds = {s["codec_type"] for s in streams}
     if "video" not in kinds:
         return {"state": "damaged", "track": "video"}
+    timings = {}
     for track in ("video", "audio"):
         if track not in kinds:
             continue
@@ -410,6 +601,7 @@ def _inspect(path, *, on_progress=None):
             "-",
         ]
         duration = _duration_us([s for s in streams if s["codec_type"] == track])
+        started = time.monotonic()
         error = _decode_track(
             cmd,
             max(600, path.stat().st_size // 100000),
@@ -418,9 +610,10 @@ def _inspect(path, *, on_progress=None):
             duration,
             on_progress,
         )
+        timings[track] = round(time.monotonic() - started, 4)
         if error:
-            return error
-    return {"state": "ok", "audio": "audio" in kinds}
+            return dict(error, timings=timings, quality=track_quality(streams))
+    return dict(state="ok", audio="audio" in kinds, timings=timings, quality=track_quality(streams))
 
 
 def _verify_locked(
@@ -432,7 +625,8 @@ def _verify_locked(
         return FAILED.copy()
     identity = _identity(path)
     if old.get("identity") == identity and old.get("state") in ("ok", "damaged"):
-        result = {k: old[k] for k in ("state", "audio", "track", "position", "source") if k in old}
+        keys = ("state", "audio", "track", "position", "source", "quality", "timings")
+        result = {k: old[k] for k in keys if k in old}
     else:
         _write(root, path, phase="checking", identity=identity)
         try:
@@ -487,6 +681,11 @@ def describe(root, *paths):
     for path in paths:
         try:
             data = _read(root, path)
+            if data.get("review_reason"):
+                reason = {"truncated": "선언 길이 초과", "packet": "영상 패킷 확인 실패"}.get(
+                    data["review_reason"], "파일 구조 확인 불가"
+                )
+                return f"MP4 검사 보류({reason}): 원본 보존 · 수동 재시도 필요"
             if data.get("state") == "damaged":
                 return f"손상: {Path(path).name} {data.get('track', '미상')} {data.get('position') or '위치 미상'}"
         except ERRORS:
@@ -543,6 +742,14 @@ def intermediate(root, source, target):
         return False
 
 
+def generated_sibling(path, suffix):
+    """같은 폴더에서 UUID와 접미사를 보존하고 파일명만 255바이트에 맞춘다."""
+    path = Path(path)
+    tail = f".{uuid4().hex}{suffix}"
+    prefix = path.name.encode("utf-8")[: 255 - len(tail.encode("utf-8"))]
+    return path.with_name(prefix.decode("utf-8", errors="ignore") + tail)
+
+
 def hold_generated(root, path, identity=None):
     """이번 작업의 출력만 별도 이름으로 보존해 재시도 경로를 비운다."""
     path = Path(path)
@@ -552,7 +759,7 @@ def hold_generated(root, path, identity=None):
                 identity = _read(root, path).get("identity")
             if not held or _identity(path) != identity or can_release(root, path):
                 return False
-            backup = path.with_name(f"{path.name}.{uuid4().hex}.held")
+            backup = generated_sibling(path, ".held")
             os.link(path, backup)
             if _identity(path) != identity or not os.path.samefile(path, backup):
                 return False
@@ -590,6 +797,7 @@ def finish(
     on_phase=None,
     on_progress=None,
     expected=None,
+    copy_seconds=None,
 ):
     """모든 입력과 결과가 동일한 상태로 검사를 통과해야 해제한다."""
     paths = list(dict.fromkeys(Path(p) for p in [*sources, target]))
@@ -645,6 +853,11 @@ def finish(
             group = uuid4().hex
             for p in paths:
                 data = _read(root, p)
+                if p != target:
+                    data["output"] = _record(root, target)[1]
+                    data["output_identity"] = _identity(target)
+                elif copy_seconds is not None:
+                    data.setdefault("timings", {})["copy"] = copy_seconds
                 data["phase"] = "released"
                 data["group"] = group
                 _write(root, p, **{k: v for k, v in data.items() if k != "path"})

@@ -59,6 +59,15 @@ async def test_is_live_returns_false_on_empty_response(extractor):
 # ─── get_metadata ────────────────────────────────────────────────────────────
 
 
+async def test_live_probe_keeps_open_when_profile_fails(extractor):
+    data = {"content": {"status": "OPEN", "liveId": "stream"}}
+    with patch.object(extractor, "_fetch_json", AsyncMock(side_effect=[data, TimeoutError()])):
+        meta = await extractor.probe_live()
+    assert meta["status"] == "OPEN"
+    assert meta["broadcast_id"] == "stream"
+    assert meta["channel_name"] == extractor.channel_id
+
+
 @pytest.mark.asyncio
 async def test_get_metadata_returns_title_and_channel_name(extractor):
     """get_metadata returns parsed metadata from API response."""

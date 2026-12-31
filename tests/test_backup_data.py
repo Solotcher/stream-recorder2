@@ -2,7 +2,10 @@
 
 import os
 import sqlite3
+import subprocess
+import sys
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -43,7 +46,7 @@ def _extract_db(zip_path: str, dest_dir) -> str:
 def test_backup_creates_zip_with_secrets_and_db(fake_data_dir, tmp_path):
     """백업 zip에 .key/.env/쿠키/DB가 들어가고, 런타임 쓰레기는 빠진다."""
     backup_dir = tmp_path / "backups"
-    archive = run_backup(data_dir=str(fake_data_dir), backup_dir=str(backup_dir), keep=20)
+    archive = run_backup(data_dir=str(fake_data_dir), backup_dir=str(backup_dir))
 
     assert os.path.exists(archive)
     with zipfile.ZipFile(archive) as zf:
@@ -72,28 +75,54 @@ def test_backed_up_db_is_queryable(fake_data_dir, tmp_path):
     assert rows == [("ch_backup_test", "백업테스트")]
 
 
-def test_retention_keeps_only_newest(fake_data_dir, tmp_path):
+@pytest.mark.parametrize("keep", [0, -1])
+def test_invalid_keep_preserves_archives(fake_data_dir, tmp_path, keep):
+    folder = tmp_path / "backups"
+    folder.mkdir()
+    before = {"data-20200101-000000.zip": b"old", "other.zip": b"other"}
+    for name, data in before.items():
+        (folder / name).write_bytes(data)
+    with pytest.raises(ValueError, match="keep"):
+        run_backup(str(fake_data_dir), str(folder), keep)
+    assert {f.name: f.read_bytes() for f in folder.iterdir()} == before
+
+
+@pytest.mark.parametrize("keep", ["0", "-1"])
+def test_cli_rejects_invalid_keep(fake_data_dir, tmp_path, keep):
+    script = Path(__file__).parents[1] / "scripts" / "backup_data.py"
+    folder = tmp_path / "new"
+    result = subprocess.run(
+        [
+            sys.executable,
+            script,
+            "--data-dir",
+            fake_data_dir,
+            "--backup-dir",
+            folder,
+            "--keep",
+            keep,
+        ],
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 2 and b"--keep" in result.stderr
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize("keep", [1, 3])
+def test_retention_keeps_only_newest(fake_data_dir, tmp_path, keep):
     """keep 개수만 남기고 오래된 백업을 삭제한다."""
     backup_dir = tmp_path / "backups"
     backup_dir.mkdir()
     for i in range(5):
         old = backup_dir / f"data-2020010{i}-000000.zip"
         old.write_bytes(b"old")
-    import time
-
-    time.sleep(0.05)
-    run_backup(data_dir=str(fake_data_dir), backup_dir=str(backup_dir), keep=3)
+    archive = run_backup(data_dir=str(fake_data_dir), backup_dir=str(backup_dir), keep=keep)
 
     remaining = sorted(os.listdir(backup_dir))
-    assert len(remaining) == 3
-    # 새 백업이 존재하고 가장 오래된 3개가 삭제됨
-    assert (
-        any(n.startswith("data-2026") or n.startswith("data-2025") for n in remaining)
-        or len(remaining) == 3
-    )
-    assert "data-20200100-000000.zip" not in remaining
-    assert "data-20200101-000000.zip" not in remaining
-    assert "data-20200102-000000.zip" not in remaining
+    assert len(remaining) == keep
+    assert remaining[-1] == os.path.basename(archive)
+    assert remaining[:-1] == [f"data-2020010{i}-000000.zip" for i in range(6 - keep, 5)]
 
 
 def test_backup_without_db_still_saves_secrets(fake_data_dir, tmp_path):

@@ -204,6 +204,8 @@ class RecorderManager:
         self.stop_reason = None
         self.recovery = None
         self.blocked_broadcast = None
+        self.start_generation = 0
+        self.pending_start: int | None = None
         self.session_owner = None
         self.is_recording = False
         self.output_path = ""
@@ -229,6 +231,8 @@ class RecorderManager:
         SessionManager.end_session(self.channel_id)
 
         unregister_process(self.channel_id)
+        self.requested_resolution = None
+        self.dashboard_source = None
         self.session_started_at = None
         self.session_part = 0
         self.session_title = ""
@@ -452,6 +456,7 @@ class RecorderManager:
             "recording_started",
             {
                 "id": self.channel_id,
+                "recording_id": self.recording_id,
                 "platform": self.session_platform,
                 "name": channel_name,
                 "record_type": record_type,
@@ -642,6 +647,10 @@ class RecorderManager:
         from app.services.post_processing import dispatch_post_processing
 
         if self.output_path and os.path.isfile(self.output_path):
+            try:
+                self.dashboard_source = (self.output_path, integrity._identity(self.output_path))
+            except integrity.ERRORS as exc:
+                logger.debug("녹화 파일 식별 실패: %s", type(exc).__name__)
             if not integrity.protect(settings.OUTPUT_DIR, self.output_path, "pending"):
                 logger.warning("보호 상태 유지: 자동 후처리 보류")
                 return

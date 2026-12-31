@@ -4,6 +4,7 @@ import asyncio
 import time as _time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
+from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -16,6 +17,26 @@ if TYPE_CHECKING:
 
 _global_session: aiohttp.ClientSession | None = None
 _session_lock = asyncio.Lock()
+
+
+class ProbeError(Exception):
+    """방송 미진행과 구분할 조회 오류. 주소·응답 원문은 포함하지 않는다."""
+
+    def __init__(self, message: str = "방송 정보 확인 실패", retry_after: float = 0):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _retry_seconds(value: str | None) -> float:
+    """Retry-After의 초 또는 HTTP 날짜를 남은 초로 변환한다."""
+    value = (value or "").strip()
+    if value.isascii() and value.isdecimal() and len(value) <= 10:
+        return int(value)
+    try:
+        when = parsedate_to_datetime(value)
+        return max(0, when.timestamp() - _time.time()) if when.tzinfo else 0
+    except (ValueError, OverflowError, OSError):
+        return 0
 
 
 async def get_shared_session() -> aiohttp.ClientSession:
@@ -135,6 +156,8 @@ class BaseExtractor(ABC):
         json_body=None,
         timeout: int = 10,
         proxy: str | None = None,
+        *,
+        strict: bool = False,
     ) -> dict:
         """
         공통 HTTP JSON 요청 유틸리티. 전역 세션을 재사용하여 오버헤드를 낮추고, Request Timeout을 제한합니다.
@@ -158,10 +181,22 @@ class BaseExtractor(ABC):
             async with session.request(method.upper(), url, **request_kwargs) as response:
                 if response.status == 200:
                     return await response.json(content_type=None)
+                if strict:
+                    if response.status == 429:
+                        raise ProbeError(
+                            "요청 제한", _retry_seconds(response.headers.get("Retry-After"))
+                        )
+                    raise ProbeError()
                 logger.warning(f"HTTP {response.status} from {url}")
+        except ProbeError:
+            raise
         except TimeoutError:
+            if strict:
+                raise ProbeError("응답 시간 초과") from None
             logger.warning(f"HTTP 통신 타임아웃 ({url}) - {timeout}초 초과, 폴백 적용")
         except Exception as e:
+            if strict:
+                raise ProbeError() from None
             logger.error(f"HTTP 통신 실패 ({url}): {e}")
         return {}
 

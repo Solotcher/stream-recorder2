@@ -1,7 +1,7 @@
 from typing import Any
 
 from app.core.logger import logger
-from app.extractors.base_extractor import BaseExtractor
+from app.extractors.base_extractor import BaseExtractor, ProbeError
 from app.utils.safe_id import validate_channel_id
 
 
@@ -16,6 +16,16 @@ class ChzzkExtractor(BaseExtractor):
         validated = validate_channel_id("chzzk", channel_id)
         super().__init__(validated, cookies)
         self.channel_id = validated
+
+    async def probe_live(self) -> dict[str, Any]:
+        """감시 한 회의 확인된 상태와 시작 정보를 함께 반환한다."""
+        data = await self._fetch_json(self.BASE_API_URL.format(self.channel_id), strict=True)
+        content = data.get("content") if isinstance(data, dict) else None
+        if not isinstance(content, dict) or content.get("status") not in ("OPEN", "CLOSE"):
+            raise ProbeError()
+        if content["status"] == "CLOSE":
+            return {"status": "CLOSE", "confirmed_end": True}
+        return await self._parse_live_status(data)
 
     async def get_metadata(self) -> dict[str, Any]:
         url = self.BASE_API_URL.format(self.channel_id)

@@ -176,7 +176,15 @@ class RemuxWorker:
     def _set_status(self, ts_path: str, state: str, size: int = 0, *, phase=None, output=None):
         """파일 상태를 갱신하고 즉시 발행 (queued 진입 / 변환 시작 시 호출)."""
         with self.lock:
+            old = self._status.get(ts_path, {})
+            now = time.monotonic()
+            timings = old.get("timings", {}).copy()
+            if "since" in old:
+                timings[old["phase"]] = round(now - old["since"], 4)
             self._status[ts_path] = {
+                "timings": timings,
+                "since": now,
+                "started_at": old.get("started_at") or (time.time() if state != "queued" else None),
                 "state": state,
                 "phase": phase or ("waiting" if state == "queued" else state),
                 "size": size,
@@ -214,10 +222,13 @@ class RemuxWorker:
             entries = [
                 {
                     "file": path,
+                    "source_identity": self.processing_files.get(path),
                     "state": entry["state"],
                     "percent": entry["percent"],
                     "phase": entry["phase"],
                     "progress_known": entry["progress_known"],
+                    "started_at": entry.get("started_at"),
+                    "timings": entry.get("timings", {}),
                     "updated_at": time.time(),
                     **entry.get("sample", {}),
                 }
@@ -319,17 +330,36 @@ class RemuxWorker:
         except (ValueError, TypeError):
             logger.warning(f"malformed 명령 폐기: {str(raw)[:200]}")
             return
-        if message.get("action") != "retry" or not message.get("path"):
-            logger.warning(f"알 수 없는 명령 폐기: {str(raw)[:200]}")
+        if not isinstance(message, dict) or message.get("action") != "retry":
+            logger.warning("알 수 없는 명령 폐기")
             return
-        path = message["path"]
+        path = message.get("path")
+        if not isinstance(path, str) or "\0" in path or not self.is_valid_target(path):
+            return
         # 신뢰 경계: 명령 큐는 공유 Redis라 임의 컨테이너가 적재 가능 — 감시 디렉터리 밖 경로 폐기
         watch_root = os.path.realpath(self.config.WATCH_DIR)
         if not os.path.realpath(path).startswith(watch_root + os.sep):
             logger.warning(f"감시 디렉터리 밖 경로 명령 폐기: {str(path)[:200]}")
             return
+        if integrity.basic_trial() and os.path.lexists(path) and self._handle_review_retry(path):
+            return
         logger.info(f"재시도 명령 수신 — 큐 즉시 재등록: {path}")
         self.retry_queue.put((time.time(), path))
+
+    def _handle_review_retry(self, path: str) -> bool:
+        """보류 건은 한 번만 배정하고 일반 실패는 기존 재시도 큐에 맡긴다."""
+        root = self.config.WATCH_DIR
+        try:
+            review = integrity._read(root, path).get("review_reason")
+        except integrity.ERRORS as exc:
+            logger.warning("수동 재시도 확인 보류: %s", type(exc).__name__)
+            return True
+        if review and not integrity.allow_basic_retry(root, path):
+            return True
+        with self.lock:
+            if review:
+                self._candidates[path] = None
+            return path in self._candidates
 
     def is_remuxed(self, ts_path: str) -> bool:
         mp4_path = ts_path[:-3] + ".mp4"
@@ -363,10 +393,14 @@ class RemuxWorker:
         phase = record.get("phase")
         if phase == "recording":
             return None
-        if phase == "partial" or (
-            integrity.basic_trial() and record.get("state") in ("damaged", "failed")
+        if (
+            phase == "partial"
+            or record.get("review_reason")
+            or (integrity.basic_trial() and record.get("state") in ("damaged", "failed"))
         ):
-            self._discard_candidate(path)
+            with self.lock:
+                if self._candidates.get(path) == previous:
+                    self._candidates.pop(path, None)
             return None
         return float(record["updated"]) if phase == "pending" else identity[3] / 1e9
 
@@ -413,7 +447,7 @@ class RemuxWorker:
             detail = integrity.describe(root, ts_path)
             self._record_failure(ts_path, detail)
             return False
-        mp4_path = final + "." + uuid4().hex + ".tmp.mp4"
+        mp4_path = str(integrity.generated_sibling(final, ".tmp.mp4"))
         try:
             file_size = os.path.getsize(ts_path)
         except OSError:
@@ -451,18 +485,31 @@ class RemuxWorker:
         ]
 
         try:
+            started = time.monotonic()
             proc = subprocess.run(
                 cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout
             )
+            copy_seconds = round(time.monotonic() - started, 4)
             if proc.returncode == 0:
                 mp4_size = os.path.getsize(mp4_path) if os.path.exists(mp4_path) else 0
-                if mp4_size >= self.config.MIN_SIZE:
+                # 기본 모드는 짧은 결과도 크기 대신 구조와 실제 영상 패킷으로 판정한다.
+                min_output_size = 1 if basic else self.config.MIN_SIZE
+                if mp4_size >= min_output_size:
                     report_phase("finalizing")
+                    if basic:
+                        output_identity = integrity._identity(mp4_path)
                     os.link(mp4_path, final)
                     self._remove_partial(mp4_path)
                     if basic:
                         report_phase("basic_check")
-                        valid = integrity.basic_generated(root, ts_path, expected, final)
+                        valid = integrity.basic_generated(
+                            root,
+                            ts_path,
+                            expected,
+                            final,
+                            copy_seconds=copy_seconds,
+                            output_identity=output_identity,
+                        )
                     else:
                         valid = integrity.finish_generated(
                             root,
@@ -470,6 +517,7 @@ class RemuxWorker:
                             final,
                             on_phase=report_phase,
                             on_progress=report_progress,
+                            copy_seconds=copy_seconds,
                         )
                     if not valid:
                         self._record_failure(ts_path, integrity.describe(root, ts_path, final))
@@ -536,6 +584,21 @@ class RemuxWorker:
         except OSError as e:
             logger.warning(f"부분 mp4 제거 실패 {mp4_path}: {e}")
 
+    def _retry_blocked(self, path: str) -> bool:
+        """기본 검사 보류나 이미 접수한 수동 재시도에는 자동 재시도를 추가하지 않는다."""
+        if not integrity.basic_trial():
+            return False
+        if self.is_remuxed(path):
+            return True
+        with self.lock:
+            if path in self._candidates:
+                return True
+        try:
+            return bool(integrity._read(self.config.WATCH_DIR, path).get("review_reason"))
+        except integrity.ERRORS as exc:
+            logger.warning("재시도 전 보호 기록 확인 보류: %s", type(exc).__name__)
+            return True
+
     def process(self, ts_path: str):
         changed = False
         try:
@@ -544,7 +607,9 @@ class RemuxWorker:
                 return
             if self.running and ts_path.endswith(".recover"):
                 with self.lock:
-                    self._status[ts_path].update(state="running", phase="recovering")
+                    self._status[ts_path].update(
+                        state="running", phase="recovering", started_at=time.time()
+                    )
                 self._publish_status()
                 recovery_job.run_recovery(self.config.WATCH_DIR, ts_path)
                 return
@@ -555,7 +620,7 @@ class RemuxWorker:
             if expected and expected != integrity._identity(ts_path):
                 changed = True
                 return
-            if self.remux(ts_path) or not self.running:
+            if self.remux(ts_path) or not self.running or self._retry_blocked(ts_path):
                 return
             if self._failure_retries(ts_path) >= self.config.MAX_RETRIES:
                 logger.warning("리먹싱 재시도 한도 초과")
@@ -579,15 +644,20 @@ class RemuxWorker:
             for ticket in tickets:
                 if str(ticket) not in self.processing_files:
                     self._candidates.setdefault(str(ticket), None)
-            candidates = list(self._candidates.items())
+            candidates = [
+                (p, state)
+                for p, state in self._candidates.items()
+                if p not in self.processing_files
+            ]
         ready = []
         for path, previous in candidates:
             try:
                 if path.endswith((".recover", ".preserve")):
                     data = json.loads(Path(path).read_text(encoding="ascii"))
                     ended = float(data["ended_at"])
+                    previous = (None, now)
                     with self.lock:
-                        self._candidates[path] = (None, now)
+                        self._candidates[path] = previous
                 else:
                     ended = self._ready_time(path, previous, now)
             except FileNotFoundError:
@@ -596,11 +666,17 @@ class RemuxWorker:
                 logger.warning("리먹싱 후보 확인 보류: %s", type(exc).__name__)
             else:
                 if ended is not None:
-                    ready.append((ended, path))
-        self._assign_ready([path for _, path in sorted(ready)])
+                    ready.append((ended, path, previous))
+        self._assign_ready(sorted(ready))
 
-    def _assign_ready(self, paths):
+    def _assign_ready(self, ready):
         with self.lock:
+            # 수동 재시도가 관찰을 초기화했으면 새 안정화 시간을 기다린다.
+            paths = [
+                path
+                for _, path, snapshot in ready
+                if snapshot is not None and self._candidates.get(path) is snapshot
+            ]
             waiting = set(self._status) - self.processing_files.keys()
             for path in waiting.difference(paths):
                 del self._status[path]

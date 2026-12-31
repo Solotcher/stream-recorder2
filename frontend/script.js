@@ -1,5 +1,6 @@
 import { switchView, openModal, closeModal, syncViewFromHash } from './ui.js';
 import {
+    bindDashboard,
     fetchChannels,
     fetchActiveJobs,
     submitManualRecord,
@@ -51,6 +52,7 @@ function syncThemeSegButtons() {
 
 // --- 동적 이벤트 리스너 등록 (신규 Event Delegation 방식) ---
 function bindEvents() {
+    bindDashboard();
     console.log('[App] 전역 이벤트 위임 리스너 바인딩 중...');
 
     document.addEventListener('click', (e) => {

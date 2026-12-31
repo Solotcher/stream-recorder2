@@ -118,7 +118,7 @@
                                 <th>플랫폼</th>
                                 <th>채널명</th>
                                 <th>방송제목</th>
-                                <th>카테고리</th>
+                                <th>분류 · 화질</th>
                                 <th>상태 · 경과 시간 · 용량</th>
                                 <th>작업</th>
                             </tr>
@@ -137,20 +137,55 @@
             <div class="result-grid">
             <section id="work-jobs-section" class="panel" aria-label="후처리 현황">
                 <div class="section-head">
-                    <h3 class="section-title">후처리 현황</h3>
+                    <h3 class="section-title">작업 목록 <small id="work-count"></small></h3>
+                    <button id="open-history" type="button" class="btn" aria-haspopup="dialog">전체 이력 보기</button>
+                </div>
+                <div id="work-filters" role="group" aria-label="작업 상태">
+                    <button type="button" data-filter="all" aria-pressed="true">전체</button>
+                    <button type="button" data-filter="active" aria-pressed="false">진행·대기</button>
+                    <button type="button" data-filter="partial" aria-pressed="false">부분 녹화</button>
+                    <button type="button" data-filter="done" aria-pressed="false">완료</button>
+                </div>
+                <div data-notice="remux" role="status" hidden></div>
+                <p id="recordingNotice" role="status"></p>
+                <div id="work-jobs-list">작업을 불러오는 중…</div>
+                <ol id="recentRecordings" aria-label="최근 녹화 결과"><li>검사 결과를 불러오는 중…</li></ol>
+                <p id="work-empty" hidden>조건에 맞는 작업이 없습니다.</p>
+                <div id="work-actions" hidden>
                     <button id="btn_retry_all_jobs" type="button" class="btn" disabled>실패 파일 전체 재시도</button>
                     <button id="dismiss-failures" type="button" class="btn" disabled>실패 기록 전체 정리</button>
                 </div>
-                <div data-notice="remux" role="status" hidden></div>
-                <div id="work-jobs-list">작업을 불러오는 중…</div>
+                <p class="history-note">후처리 현황과 최근 녹화 10건 · 기기 시간 기준</p>
             </section>
-            <section class="panel recording-history" aria-labelledby="recentTitle">
-                <h3 class="section-title" id="recentTitle">최근 녹화 결과</h3>
-                <p class="history-note">서버 시작 후 종료된 최근 10건 · 시간은 기기 기준</p>
-                <p id="recordingNotice" role="status"></p>
-                <ol id="recentRecordings"><li>검사 결과를 불러오는 중…</li></ol>
+            <section class="panel" id="work-details" aria-label="선택한 회차의 검사 상세" tabindex="-1">
+                작업을 선택하면 검사 결과를 볼 수 있습니다.
             </section>
             </div>
+            <dialog id="history-dialog" aria-labelledby="history-title">
+                <div class="section-head">
+                    <h1 id="history-title">전체 녹화 이력</h1>
+                    <form method="dialog"><button class="btn">닫기</button></form>
+                </div>
+                <form id="history-search">
+                    <label>채널명<input type="search" name="channel" maxlength="240" autofocus></label>
+                    <label>시작일<input type="date" name="start"></label>
+                    <label>종료일<input type="date" name="end"></label>
+                    <label>결과<select name="state">
+                        <option value="">전체</option><option value="partial">부분 녹화</option>
+                        <option value="ok">전체 검사 통과</option><option value="basic_ok">기본 검사 통과</option>
+                        <option value="pending">검사 대기</option><option value="checking">검사 중</option>
+                        <option value="damaged">손상</option><option value="failed">검사 실패</option>
+                        <option value="unknown">미확인</option>
+                    </select></label>
+                    <button class="btn">검색</button>
+                </form>
+                <p id="history-message" role="status"></p>
+                <div id="history-results"></div>
+                <div class="history-pages">
+                    <button type="button" class="btn" id="history-prev" disabled>이전</button>
+                    <button type="button" class="btn" id="history-next" disabled>다음</button>
+                </div>
+            </dialog>
 
             <div data-notice="vod" role="status" hidden></div>
             <div id="vod-downloads-section" class="panel vod-section" style="display:none;" aria-live="polite"

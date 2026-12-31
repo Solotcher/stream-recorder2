@@ -43,6 +43,17 @@ class TestRemuxStatusApi:
         assert [f["path"] for f in data["remuxer_failures"]] == ["valid.ts"]
         assert data["sources_ok"]["failures"] is False
 
+    def test_merge_ticket_display(self, client):
+        redis = AsyncMock()
+        redis.scan.return_value = (0, [])
+        redis.get.return_value = json.dumps([dict(file="a" * 32 + ".recover", state="running")])
+        redis.hgetall.return_value = {}
+        with patch("app.api.remux._get_redis", return_value=redis):
+            job = client.get("/api/remux/status").json()["jobs"][0]
+        assert job["kind"] == "merge"
+        assert job["recording_id"] == "a" * 32
+        assert ".recover" not in job["path"]
+
     def test_dismiss_keeps_retry_budget(self, client):
         from app.api import remux
 
@@ -208,6 +219,7 @@ class TestRemuxRetryApi:
         ts_path = str(tmp_path / "a.ts")
         with (
             patch("app.core.config.settings.OUTPUT_DIR", str(tmp_path)),
+            patch("app.core.config.settings.REMUXER_ENABLED", True),
             patch("app.api.remux._get_redis", return_value=redis),
         ):
             resp = client.post("/api/remux/retry", json={"path": ts_path})
@@ -218,6 +230,59 @@ class TestRemuxRetryApi:
         args = redis.lpush.await_args.args
         assert args[0] == "remuxer:commands"
         assert json.loads(args[1]) == {"action": "retry", "path": os.path.realpath(ts_path)}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["sample", "녹" * 80], ids=["short", "long"])
+    async def test_held_ts_without_external_worker_retries_locally(
+        self, tmp_path, monkeypatch, name
+    ):
+        from pathlib import Path
+
+        from fastapi import HTTPException
+
+        from app.api import remux
+        from app.core.config import settings
+        from app.services import merger
+        from app.utils.async_tasks import drain_background_tasks
+        from scripts import media_integrity as mi
+
+        monkeypatch.setenv("SR2_BASIC_TRIAL", "1")
+        monkeypatch.setattr(settings, "REMUXER_ENABLED", False)
+        monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(remux, "_get_redis", lambda: AsyncMock())
+        src = tmp_path / f"{name}.ts"
+        src.write_bytes(b"source")
+        target = src.with_suffix(".mp4")
+        target.write_bytes(b"bad")
+        assert not mi.basic_generated(tmp_path, src, mi.basic_source(tmp_path, src), target)
+        assert not target.exists()
+        assert len(next(tmp_path.glob("*.held")).name.encode()) <= 255
+
+        async def convert(cmd, **kwargs):
+            Path(cmd[-1]).write_bytes(b"\0\0\0\x0cmdatdata")
+            return 0, ""
+
+        monkeypatch.setattr(merger, "_run_ffmpeg_async", AsyncMock(return_value=(1, "failed")))
+        monkeypatch.setattr(merger, "send_error_alert", AsyncMock())
+        monkeypatch.setattr(merger, "send_telegram_message", AsyncMock())
+        monkeypatch.setattr(mi, "_has_video_packet", lambda _: True)
+        req = remux.RemuxRetryRequest(path=str(src))
+        with mi.claim(tmp_path, src) as held, pytest.raises(HTTPException) as busy:
+            assert held
+            await remux.retry_remux(req)
+        assert busy.value.status_code == 409 and mi._read(tmp_path, src)["review_reason"]
+        assert (await remux.retry_remux(req))["target"] == "local"
+        with pytest.raises(HTTPException) as duplicate:
+            await remux.retry_remux(req)
+        assert duplicate.value.status_code == 409
+        await drain_background_tasks()
+        assert mi._read(tmp_path, src).get("review_reason") and not target.exists()
+        monkeypatch.setattr(merger, "_run_ffmpeg_async", convert)
+        assert (await remux.retry_remux(req))["target"] == "local"
+        await drain_background_tasks()
+        assert mi._read(tmp_path, src)["state"] == "basic_ok" and target.exists()
+        assert src.read_bytes() == b"source" and not mi.can_release(tmp_path, src)
+        assert next(tmp_path.glob("*.held")).read_bytes() == b"bad"
 
     def test_retry_webm_dispatches_celery(self, client, tmp_path):
         """.webm은 Celery 변환 재시도 태스크로 디스패치."""

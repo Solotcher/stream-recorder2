@@ -44,6 +44,20 @@ for (const url of ['/api/channels','/api/records/active','/api/vod/downloads']) 
     assert.equal(calls.filter(path => path === url).length, 1, url);
 }
 const api = await import('../frontend/api.js');
+const { estimateStep, historyQuery } = await import('../frontend/dashboard.js');
+const sample = {phase:'checking_output', track:'video', attempt:1, part_index:1,
+    progress_known:true, sampled_at:10, processed_seconds:20, duration_seconds:120};
+const second = {...sample,sampled_at:12,processed_seconds:30};
+assert.equal(estimateStep(sample,second,13,9),18);
+for (const change of [{track:'audio'},{attempt:2},{phase:'checking_source'},{part_index:2},
+    {processed_seconds:20},{sampled_at:9},{progress_known:false}]) {
+    assert.equal(estimateStep(sample,{...second,...change},13,9),null);
+}
+assert.equal(estimateStep(sample,second,22,9),null);
+const query = historyQuery({channel:'채널 &',start:'2026-01-01',end:'2026-01-01',state:'partial'},2);
+assert.equal(query.get('channel'),'채널 &');
+assert.equal(+query.get('end'),new Date(2026,0,2).getTime()/1000);
+assert.equal(query.get('page'),'2');
 let stopUrl;
 globalThis.fetch = async url => {
     if (url.includes('/stop')) stopUrl=url;

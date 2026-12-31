@@ -1,5 +1,6 @@
 import { CONFIG } from './config.js';
 import { showToast, escapeHtml, closeModal, openModal } from './ui.js';
+import { bindHistory, clearDashboard, detailHtml, estimateStep, liveHtml, sampleRates, spark } from './dashboard.js';
 
 const RESOLUTIONS = ['best', '1080p60', '1080p', '720p60', '720p', '480p', 'worst'];
 
@@ -31,6 +32,7 @@ export async function apiFetch(path, { promptForKey = true, ...options } = {}) {
                 apiFetch(path, { ...options, promptForKey: false });
         }
         const retryVersion = ++authVersion;
+        resetBoard();
         const key = prompt('API Key를 입력하세요:');
         if (key !== null && key.trim()) {
             localStorage.setItem('sr2_api_key', key.trim());
@@ -51,6 +53,7 @@ export async function apiFetch(path, { promptForKey = true, ...options } = {}) {
 
 function showAuthRetry() {
     authErrorShown = true;
+    resetBoard();
     _lastFailedPaths = [];
     visibleFailures = [];
     previousWork.clear();
@@ -247,7 +250,91 @@ function recoveryText(job) {
     return `재연결 ${job.reconnects}회 · 누락 ${seconds(job.missing_seconds)} · 복구 ${seconds(job.recovered_seconds)} · 미복구 ${seconds(job.remaining_seconds)}`;
 }
 
-let historySnapshot;
+let historySnapshot, selectedKey;
+let recentRows = [], liveJobs = [], workFilter = 'all';
+const samples = new Map();
+const labelFor = row => row.state==='ok' ? '전체 검사 통과' : inspectionLabels.get(row.state) ?? '미확인';
+const detailsFor = (row,live=false) => detailHtml(row,labelFor(row),recoveryText(row),storageText,live);
+const recentKey = row => row.recording_id || JSON.stringify([row.name,row.ended_at]);
+const liveKey = job => job.recording_id || JSON.stringify([job.kind,job.path]);
+const activeJob = job => ['running','remuxing','queued'].includes(job.state);
+
+function resetBoard() {
+    clearDashboard();
+    samples.clear();
+    recentRows = [];
+    liveJobs = [];
+    selectedKey = historySnapshot = undefined;
+    for (const id of ['activeJobsTbody','recentRecordings','work-jobs-list','recordingNotice']) {
+        document.getElementById(id)?.replaceChildren();
+    }
+}
+
+function updateSelection() {
+    const panel = document.getElementById('work-details');
+    if (!panel) return;
+    const visible = new Map();
+    for (const button of document.querySelectorAll('[data-live-index],[data-recent-index]')) {
+        const job = liveJobs[button.dataset.liveIndex], row = recentRows[button.dataset.recentIndex];
+        if (!job && !row) continue;
+        const key = job ? liveKey(job) : recentKey(row);
+        const recent = row || recentRows.find(r=>recentKey(r)===key);
+        const partial = recent?.state==='partial';
+        const active = job ? activeJob(job) : ['running','waiting'].includes(row.copy_state) ||
+            ['running','waiting'].includes(row.recovery_result) || ['pending','checking'].includes(row.state);
+        const done = job ? job.state==='completed' : ['ok','basic_ok'].includes(row.state);
+        const show = workFilter==='all' || (workFilter==='active' && active) ||
+            (workFilter==='partial' && partial) || (workFilter==='done' && done);
+        const container = button.closest('li,.work-item');
+        container.hidden = !show || visible.has(key);
+        if (!container.hidden) visible.set(key,{button,job,recent});
+    }
+    if (!visible.has(selectedKey)) selectedKey=visible.keys().next().value;
+    for (const [key,{button}] of visible) button.setAttribute('aria-pressed',String(key===selectedKey));
+    const failures=document.querySelectorAll('#work-jobs-list .vod-dl-card');
+    for (const entry of failures) entry.hidden=workFilter!=='all';
+    const count=visible.size+(workFilter==='all'?failures.length:0);
+    _setText('work-count',String(count));
+    const empty=document.getElementById('work-empty');
+    if (empty) empty.hidden=count>0 || !historySnapshot;
+    const current=visible.get(selectedKey);
+    if (!current) {
+        panel.textContent='작업을 선택하면 검사 결과를 볼 수 있습니다.';
+        return;
+    }
+    const {job,recent}=current;
+    const live = job ? liveHtml(job,stageName(job),jobProgress(job,escapeHtml(job.name || _basename(job.path))),
+        serverNow(),formatSeconds) : '';
+    const content=live+(recent ? detailsFor(recent,!!job) : '')+'<button type="button" class="btn" id="return-to-list">목록으로 돌아가기</button>';
+    if (panel.innerHTML!==content) {
+        const restore=document.activeElement?.id==='return-to-list';
+        panel.innerHTML=content;
+        if (restore) document.getElementById('return-to-list')?.focus({preventScroll:true});
+    }
+}
+
+function selectWork(e) {
+    const button=e.target.closest('button');
+    if (!button) return;
+    const {filter,liveIndex,recentIndex}=button.dataset;
+    if (filter) {
+        workFilter=filter;
+        for (const item of document.querySelectorAll('[data-filter]')) item.setAttribute('aria-pressed',String(item===button));
+    } else if (liveIndex!=null) selectedKey=liveKey(liveJobs[liveIndex]);
+    else if (recentIndex!=null) selectedKey=recentKey(recentRows[recentIndex]);
+    else return;
+    updateSelection();
+    if (!filter && matchMedia('(max-width: 900px)').matches) document.getElementById('work-details').focus();
+}
+
+export function bindDashboard() {
+    bindHistory(readList,labelFor,detailsFor);
+    document.getElementById('work-jobs-section')?.addEventListener('click',selectWork);
+    document.getElementById('work-details')?.addEventListener('click',e=>{
+        if (e.target.id==='return-to-list') document.querySelector('.work-select[aria-pressed="true"]:not([hidden] *)')?.focus();
+    });
+}
+
 function renderHistory(rows, seconds) {
     let estimate = '—';
     if (Number.isFinite(seconds)) {
@@ -258,23 +345,40 @@ function renderHistory(rows, seconds) {
     _setText('diskEstimate', `예상 녹화 가능 ${estimate}`);
     const list = document.getElementById('recentRecordings');
     if (!list) return;
+    if (rows?.some(row=>row.history_unavailable)) _setText('recordingNotice','이력 저장 지연 · 최근 결과만 표시합니다.');
     const snapshot = JSON.stringify(rows ?? null);
     if (historySnapshot === snapshot && list.children.length) return;
     historySnapshot = snapshot;
-    const focusedRun = list.contains?.(document.activeElement) && document.activeElement?.dataset?.copyRun;
-    const items = (rows ?? []).slice(0, 10).map(row => {
+    const focus = list.contains?.(document.activeElement) && document.activeElement?.dataset;
+    const focusedKey = focus && recentRows[focus.recentIndex] && recentKey(recentRows[focus.recentIndex]);
+    recentRows=(rows ?? []).slice(0,10);
+    const items = recentRows.map((row,index) => {
         const item = document.createElement('li');
         const name = document.createElement('strong');
         const time = document.createElement('time');
         const state = document.createElement('b');
         const detail = document.createElement('span');
         name.textContent = row.name;
+        if (document.getElementById('work-details')) {
+            const choose = document.createElement('button');
+            choose.type='button';
+            choose.className='work-select';
+            choose.dataset.recentIndex=index;
+            choose.setAttribute('aria-controls','work-details');
+            choose.textContent=row.name;
+            name.replaceChildren(choose);
+            if (row.parts?.length===1 && Number.isFinite(row.parts[0].size_bytes)) {
+                const size=document.createElement('small');
+                size.textContent=storageText(row.parts[0].size_bytes);
+                name.append(size);
+            }
+        }
         const end = new Date(row.ended_at * 1000);
         time.dateTime = end.toISOString();
         time.textContent = end.toLocaleString('ko-KR', {
             month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
         });
-        state.textContent = inspectionLabels.get(row.state) ?? '미확인';
+        state.textContent = labelFor(row);
         state.dataset.result = row.state;
         const reason = {end_unknown: '종료 확인 불가 · 원본 보존', reconnect_failed: '재연결 실패',
             user_stop: '사용자 중지', deadline: '예약 시간 종료', confirmed_end: '방송 종료 확인'}[row.end_reason];
@@ -307,13 +411,15 @@ function renderHistory(rows, seconds) {
         }
         return item;
     });
-    if (!items.length) {
+    if (!items.length && (!rows || !document.getElementById('work-empty'))) {
         const empty = document.createElement('li');
         empty.textContent = rows ? '아직 종료된 녹화가 없습니다.' : '검사 결과를 확인할 수 없습니다.';
         items.push(empty);
     }
     list.replaceChildren(...items);
-    if (focusedRun) list.querySelector(`[data-copy-run="${focusedRun}"]`)?.focus({preventScroll:true});
+    updateSelection();
+    if (focus?.copyRun) list.querySelector(`[data-copy-run="${focus.copyRun}"]`)?.focus({preventScroll:true});
+    if (focusedKey) list.querySelector(`[data-recent-index="${recentRows.findIndex(r=>recentKey(r)===focusedKey)}"]`)?.focus({preventScroll:true});
 }
 
 function elapsedTime(start) {
@@ -358,6 +464,7 @@ async function loadJobs() {
         renderHistory(data.recent, data.disk_seconds);
 
         const activeChannels = data.data;
+        sampleRates(activeChannels);
 
         if (activeChannels.length === 0) {
             tbody.innerHTML = '<tr><td colspan="6" class="table-empty">진행 중인 녹화가 없습니다. 위 입력창에 URL을 붙여넣어 바로 시작할 수 있습니다.</td></tr>';
@@ -391,6 +498,19 @@ async function loadJobs() {
             const speed = document.createElement('span');
             speed.className = ch.storage_delayed ? 'rate-line storage-delay' : 'rate-line';
             speed.textContent = `저장 속도 ${rate}${ch.storage_delayed ? ' · 저장 지연' : ''}`;
+            const quality = document.createElement('small');
+            quality.className='stream-quality';
+            quality.textContent = ch.requested_resolution ? `요청 ${ch.requested_resolution==='best'?'최고 화질':ch.requested_resolution}` :
+                ch.quality?.height ? '' : '화질 미확인';
+            tr.cells[3].append(quality);
+            const measured = ch.quality;
+            if (measured?.video_codec) {
+                const codecs=document.createElement('small');
+                codecs.className='stream-quality';
+                codecs.textContent=[measured.height && `${measured.height}p`,measured.video_codec,measured.audio_codec].filter(Boolean).join(' / ');
+                tr.cells[3].append(codecs);
+            }
+            details.innerHTML=spark(ch.recording_id);
             details.append(speed);
             for (const text of recoveryText(ch).split(' · ')) {
                 const metric = document.createElement('span');
@@ -874,11 +994,12 @@ const refreshStates = new Map();
 const returnInterval = {};
 
 async function readList(path, key) {
+    const initial = authVersion;
     const res = await apiFetch(CONFIG.API_BASE + path, {signal: AbortSignal.timeout(10000)});
     if (!res.ok) throw Error('조회 실패');
     const version = authVersion;
     const data = await res.json();
-    if (version !== authVersion || !Array.isArray(data?.[key]) || authErrorShown) throw Error('조회 결과 확인 필요');
+    if (initial!==authVersion || version !== authVersion || !Array.isArray(data?.[key]) || authErrorShown) throw Error('조회 결과 확인 필요');
     return data;
 }
 
@@ -1072,7 +1193,7 @@ async function loadRemux() {
             .map(({failure_id, version}) => ({failure_id, version}));
         const clear = document.getElementById('dismiss-failures');
         if (clear) clear.disabled = partial || !failures.length || visibleFailures.length !== failures.length;
-        const active = jobs.filter(j => ['running', 'remuxing', 'queued'].includes(j.state));
+        const active = jobs.filter(activeJob);
         _setText('stat-work-value', partial ? '–' : String(active.length));
 
         // 실패 경로 스냅샷 — 앱 내부 실패 잡 + remuxer 실패 모두 전체 재시도 대상
@@ -1080,9 +1201,24 @@ async function loadRemux() {
         _lastFailedPaths = [...new Set([...failedJobPaths, ...failures.map(f => f.path).filter(Boolean)])];
         section.hidden = false;
         const warning = reconcileWork(active, data.jobs, failures, partial);
-        const html = warning + jobs.map(_renderJobRow).join('') + failures.map(_renderFailureRow).join('');
-        const content = html || '진행 중인 후처리가 없습니다.';
-        if (list.innerHTML !== content) list.innerHTML = content;
+        const focused = list.contains?.(document.activeElement) && document.activeElement.dataset;
+        const oldJob = focused && liveJobs[focused.liveIndex];
+        liveJobs=jobs;
+        trackSamples(active);
+        const content = warning + jobs.map(_renderJobRow).join('') + failures.map(_renderFailureRow).join('');
+        if (list.innerHTML !== content) {
+            list.innerHTML = content;
+            if (focused) {
+                const index=oldJob && jobs.findIndex(j=>liveKey(j)===liveKey(oldJob));
+                const replacement=[...list.querySelectorAll('button')].find(b=>oldJob ?
+                    b.dataset.liveIndex===String(index) : b.dataset.action===focused.action &&
+                    b.dataset.path===focused.path && b.dataset.failureId===focused.failureId);
+                replacement?.focus({preventScroll:true});
+            }
+        }
+        const actions=document.getElementById('work-actions');
+        if (actions) actions.hidden=!failures.length && !_lastFailedPaths.length;
+        updateSelection();
 
         const retryAllBtn = document.getElementById('btn_retry_all_jobs');
         if (retryAllBtn) retryAllBtn.disabled = _lastFailedPaths.length === 0;
@@ -1103,6 +1239,8 @@ const _REMUX_KIND_LABELS = {
 };
 
 const phases = new Map([
+    ['unconfirmed','진행 정보 확인 불가'],
+    ['probe','원본 분석'],['copy','MP4 무손실 변환'],['verify','결과 분석'],['publish','결과 확정'],
     ['recovering', '복구 확인 중'],
     ['basic_check', '기본 검사 중'],
     ['waiting', '작업 대기 중'], ['waiting_check', '검사 대기 중'],
@@ -1127,6 +1265,30 @@ function _kindBadge(kind) {
     return `<span style="display:inline-block; padding:1px 6px; margin-right:6px; border-radius:4px; font-size:11px; font-weight:600; background:var(--rule);">${label}</span>`;
 }
 
+function stageName(job) {
+    if (job.state==='failed') return '실패';
+    if (job.phase==='basic_ok') return '기본 검사 통과';
+    if (job.phase==='checking_output' && ['video','audio'].includes(job.track)) return job.track==='video'?'영상 검사':'음성 검사';
+    return phases.get(job.phase) ?? _REMUX_STATE_META[job.state]?.text ?? '진행 확인 중';
+}
+
+function trackSamples(active) {
+    const keys=new Set(active.map(liveKey));
+    for (const key of samples.keys()) if (!keys.has(key)) samples.delete(key);
+    for (const job of active) {
+        const key=liveKey(job), prev=samples.get(key);
+        if (!job.progress_known || !Number.isFinite(job.sampled_at) || serverNow()-job.sampled_at>=STALE_SECONDS) {
+            samples.delete(key);
+            continue;
+        }
+        if (prev && prev.sampled_at===job.sampled_at && prev.phase===job.phase && prev.track===job.track &&
+            prev.part_index===job.part_index && prev.attempt===job.attempt && prev.started_at===job.started_at) {
+            job.eta=prev.eta;
+        } else job.eta=estimateStep(prev,job,serverNow(),STALE_SECONDS);
+        samples.set(key,{...job});
+    }
+}
+
 function jobProgress(job, name) {
     const {percent, sampled_at: sampled, track, track_index: index, track_count: count} = job;
     const checking = job.phase === 'checking_source' || job.phase === 'checking_output';
@@ -1142,7 +1304,8 @@ function jobProgress(job, name) {
     if (serverNow() - sampled >= STALE_SECONDS) return `${title} · 진행 정보 갱신 지연`;
     const {processed_seconds: done, duration_seconds: total} = job;
     const valid = known && Number.isFinite(done) && Number.isFinite(total) && done > 0 && done <= total;
-    const meter = valid ? `${bar}<small>처리 위치 ${formatSeconds(done)} / ${formatSeconds(total)}</small>` : '';
+    const eta = Number.isFinite(job.eta) ? `<small>이 단계 약 ${formatSeconds(job.eta)} 남음</small>` : '';
+    const meter = valid ? `${bar}<small>처리 위치 ${formatSeconds(done)} / ${formatSeconds(total)}</small>${eta}` : '';
     return `<div class="track-progress">${title}<span data-sampled-at="${sampled}">${meter}</span></div>`;
 }
 
@@ -1150,9 +1313,9 @@ function canRetryJob(job) {
     return job.state === 'failed' && /\.(ts|webm)$/i.test(job.path);
 }
 
-function _renderJobRow(job) {
+function _renderJobRow(job,index) {
     const meta = _REMUX_STATE_META[job.state] || { text: escapeHtml(job.state), color: 'var(--sub)' };
-    const name = escapeHtml(_basename(job.path));
+    const name = escapeHtml(job.name || _basename(job.path));
     const isRunning = job.state === 'running' || job.state === 'remuxing';
     const legacy = job.kind === 'integrity' ? '검사 대기 또는 진행 중' : meta.text;
     const basicDone = job.state === 'completed' && job.phase === 'basic_ok';
@@ -1174,10 +1337,10 @@ function _renderJobRow(job) {
         : '';
 
     return `
-        <div class="vod-dl-card" style="margin-bottom:10px; padding:12px; border-radius:8px; background:var(--bg);">
-            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
-                <span style="font-size:14px; font-weight:500;">${_kindBadge(basic ? 'MP4' : job.kind)}${name}</span>
-                <span style="font-size:12px; color:${meta.color};">${label}</span>
+        <div class="work-item">
+            <div class="work-pair">
+                <button type="button" class="work-select" data-live-index="${index}" aria-controls="work-details">${name}</button>
+                <span>${label}</span>
             </div>${barHtml}${detailHtml}${retryHtml}
         </div>
     `;

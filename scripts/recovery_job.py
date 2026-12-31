@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import threading
+import time
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -243,19 +244,23 @@ def _join(root, ticket, data, paths):
         raise ValueError("결과 충돌")
     if shutil.disk_usage(root).free < sum(p.stat().st_size for p in paths) + 5 * 1024**3:
         raise ValueError("저장 공간 부족")
+    start = time.monotonic()
     plan = rt.plan_join(tuple(rt.inspect_part(p) for p in paths))
+    timings = {"analysis": round(time.monotonic() - start, 4)}
     with TemporaryDirectory(dir=ticket.parent) as folder:
         temp = Path(folder) / "output.mp4"
+        start = time.monotonic()
         rt.join(plan, temp)
+        timings["merge"] = round(time.monotonic() - start, 4)
         if [mi._identity(p) for p in paths] != [p["identity"] for p in data["parts"]]:
             raise ValueError("처리 중 원본 변경")
         if not mi.protect(root, target, "partial"):
             raise ValueError("결과 보호 실패")
-        _publish(report, _report(data, plan))
+        _publish(report, dict(_report(data, plan), timings=timings))
         os.link(temp, target)
         _publish(
             ticket.with_suffix(".joined"),
-            dict(media=mi._identity(target), report=mi._identity(report)),
+            dict(media=mi._identity(target), report=mi._identity(report), timings=timings),
         )
 
 

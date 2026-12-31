@@ -20,6 +20,7 @@ from app.core.config import settings
 from app.core.logger import logger
 
 # Extractors
+from app.extractors.base_extractor import ProbeError
 from app.extractors.chzzk import ChzzkExtractor
 from app.extractors.kick import KickExtractor
 from app.extractors.tiktok import TikTokExtractor
@@ -52,6 +53,7 @@ FLV_PLATFORMS = frozenset({"tiktok"})
 # 글로벌 스케줄러 인스턴스
 scheduler = AsyncIOScheduler()
 _shutdown_event = asyncio.Event()  # 종료 시그널 플래그
+_SWEEP_SECONDS = 60
 
 
 def init_scheduler() -> None:
@@ -59,6 +61,8 @@ def init_scheduler() -> None:
     _shutdown_event.clear()
 
     if not scheduler.running:
+        _next_scheduled_check.clear()
+        _probe_after.clear()
         scheduler.start()
         logger.info("APScheduler 백그라운드 모니터링 모듈이 시작되었습니다.")
 
@@ -73,7 +77,7 @@ def init_scheduler() -> None:
         # 앱 내 예약녹화: 60초 스윕이 채널별 주기에 맞춰 라이브 체크 후 수동 경로로 트리거
         scheduler.add_job(
             _scheduled_check_sweep,
-            trigger=IntervalTrigger(seconds=60),
+            trigger=IntervalTrigger(seconds=_SWEEP_SECONDS),
             id="scheduled_check_sweep",
             name="In-App Scheduled Recording Check",
             replace_existing=True,
@@ -225,6 +229,7 @@ async def trigger_recording(
         record_type=record_type,
     )
     recorder.session_started_at = session.started_at
+    recorder.requested_resolution = resolution
     recorder.session_part = session.part
     recorder.session_platform = session.platform
     recorder.session_broadcast_id = key
@@ -379,7 +384,8 @@ async def _duration_watchdog(recorder: Any, channel_name: str, seconds: int, own
         await recorder.stop_record(channel_name, reason="deadline")
 
 
-_last_scheduled_check: dict[str, float] = {}
+_next_scheduled_check: dict[str, tuple[int, float]] = {}
+_probe_after: dict[str, float] = {}
 # 채널별 마지막 예약 체크 결과 — 대시보드 가시화용(C-7).
 # {"checked_at": ISO시각, "result": offline|live|recording|error, "detail": str}
 _scheduled_check_state: dict[str, dict] = {}
@@ -400,6 +406,37 @@ def _record_scheduled_result(ch_id: str, result: str, detail: str = "") -> None:
     }
 
 
+async def _probe_channel(platform: str, ch_id: str, extractor: Any) -> tuple[bool, dict | None]:
+    """치지직 배경 조회만 채널별로 제한하고 같은 응답을 기동에 재사용한다."""
+    if platform != "chzzk":
+        return await extractor.is_live(), None
+    if time.monotonic() < _probe_after.get(ch_id, 0):
+        raise ProbeError("요청 제한")
+    _probe_after.pop(ch_id, None)
+    try:
+        meta = await extractor.probe_live()
+    except ProbeError as exc:
+        if exc.retry_after:
+            _probe_after[ch_id] = time.monotonic() + exc.retry_after
+        raise
+    return meta["status"] == "OPEN", meta
+
+
+async def _monitor_probe(platform: str, ch_id: str, extractor: Any, recorder: RecorderManager):
+    """사용자 명령과 겹친 감시 결과는 버리고 다음 주기에 새로 확인한다."""
+    if recorder.pending_start is not None:
+        return None
+    generation = recorder.start_generation
+    live, meta = await _probe_channel(platform, ch_id, extractor)
+    if generation != recorder.start_generation:
+        return None
+    if live and not recorder.is_recording and meta is None:
+        meta = await extractor.get_metadata()
+        if generation != recorder.start_generation:
+            return None
+    return live, meta
+
+
 async def _run_scheduled_check(ch: dict) -> None:
     """예약 채널 1건: 라이브면 duration 제한 녹화를 수동 트리거와 동일 경로로 시작한다."""
     from app.core.logger import reset_trace_id, set_trace_id
@@ -417,15 +454,17 @@ async def _run_scheduled_check(ch: dict) -> None:
         extractor = extractor_class(
             channel_id=external_channel_id(platform, ch_id), cookies=get_platform_cookies(platform)
         )
-        is_live = await extractor.is_live()
+        recorder = RecorderManager.get_instance(ch_id)
+        result = await _monitor_probe(platform, ch_id, extractor, recorder)
+        if result is None:
+            return
+        is_live, meta = result
         if not is_live:
             _record_scheduled_result(ch_id, "offline")
             return
-        recorder = RecorderManager.get_instance(ch_id)
         if recorder.is_recording:
             _record_scheduled_result(ch_id, "recording")
             return
-        meta = await extractor.get_metadata()
         started = await trigger_recording(
             ch_id,
             platform,
@@ -441,9 +480,11 @@ async def _run_scheduled_check(ch: dict) -> None:
             _record_scheduled_result(ch_id, "live")
         else:
             _record_scheduled_result(ch_id, "error", "녹화 시작 실패 — 서버 로그 확인")
+    except ProbeError as exc:
+        _record_scheduled_result(ch_id, "error", str(exc))
     except Exception as e:
-        logger.error(f"[{ch_name}] 예약 체크 중 오류: {e}")
-        _record_scheduled_result(ch_id, "error", str(e))
+        logger.error(f"[{ch_name}] 예약 체크 중 오류: {type(e).__name__}")
+        _record_scheduled_result(ch_id, "error", "방송 정보 확인 실패")
     finally:
         reset_trace_id(token)
 
@@ -456,25 +497,34 @@ def _monitor_channels() -> list[dict]:
     ]
 
 
+def _check_due(channel_id: str, minutes: int, now: float) -> bool:
+    """가장 가까운 스윕 회차에 맞춰 지난 예약을 한 번으로 합친다."""
+    interval = minutes * 60
+    previous, due = _next_scheduled_check.get(channel_id, (minutes, now))
+    if previous != minutes:
+        due = now
+    elapsed = now + _SWEEP_SECONDS / 2 - due
+    if elapsed < 0:
+        return False
+    _next_scheduled_check[channel_id] = (minutes, due + (elapsed // interval + 1) * interval)
+    return True
+
+
 async def _scheduled_check_sweep() -> None:
     """60초 스윕: scheduled_check 채널 중 주기가 도래한 것만 라이브 체크한다."""
     if _shutdown_event.is_set():
         return
 
-    channels = _monitor_channels()
+    channels = {ch["id"]: ch for ch in _monitor_channels() if ch.get("scheduled_check")}
+    for inactive in _next_scheduled_check.keys() - channels.keys():
+        del _next_scheduled_check[inactive]
+        _scheduled_check_state.pop(inactive, None)
     now = time.monotonic()
-    due = []
-    for ch in channels:
-        if not ch.get("scheduled_check"):
-            continue
-        interval = (ch.get("check_interval_minutes") or 10) * 60
-        # 부재 키 기본값 0 금지 — monotonic 부팅 기준 시계 특성상 재시작 직후
-        # uptime < interval 동안 첫 예약 체크가 아예 생략되는 버그(2026-12-10
-        # CI Linux 신규 VM 실측). 부재 = 즉시 도래로 판정한다.
-        prev = _last_scheduled_check.get(ch["id"])
-        if prev is None or now - prev >= interval:
-            _last_scheduled_check[ch["id"]] = now
-            due.append(ch)
+    due = [
+        ch
+        for key, ch in channels.items()
+        if _check_due(key, ch.get("check_interval_minutes") or 10, now)
+    ]
     if due:
         await asyncio.gather(*[_run_scheduled_check(c) for c in due], return_exceptions=True)
 
@@ -517,13 +567,17 @@ async def _check_single(ch: dict) -> None:
         extractor = extractor_class(
             channel_id=external_channel_id(platform, ch_id), cookies=cookies
         )
-        is_live = await extractor.is_live()
         recorder = RecorderManager.get_instance(ch_id)
-
+        result = await _monitor_probe(platform, ch_id, extractor, recorder)
+        if result is None:
+            return
+        is_live, meta = result
         if is_live and not recorder.is_recording:
-            await _handle_live_channel(ch_id, ch_name, platform, extractor, recorder, ch)
+            await _handle_live_channel(ch_id, ch_name, platform, extractor, recorder, ch, meta)
         elif not is_live:
             await _handle_offline_channel(ch_id, ch_name, recorder)
+    except ProbeError as exc:
+        logger.warning(f"[{ch_name}] 방송 확인 보류: {exc}")
     except Exception as e:
         logger.error(f"[{ch_name}] 모니터링 중 오류 발생: {e}")
     finally:
@@ -531,9 +585,14 @@ async def _check_single(ch: dict) -> None:
 
 
 async def _handle_live_channel(
-    ch_id: str, ch_name: str, platform: str, extractor: Any, recorder: Any, ch: dict
+    ch_id: str,
+    ch_name: str,
+    platform: str,
+    extractor: Any,
+    recorder: Any,
+    ch: dict,
+    meta: dict,
 ) -> None:
-    meta = await extractor.get_metadata()
     resolution = ch.get("resolution", "best")
     real_name = meta.get("channel_name", ch_name)
     if real_name and real_name != ch_id:

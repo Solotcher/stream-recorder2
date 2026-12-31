@@ -339,6 +339,21 @@ def clip(tmp_path):
     return path
 
 
+def test_basic_probe_on_faststart_and_cuts(clip):
+    target = clip.with_suffix(".mp4")
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", clip, "-c", "copy", "-movflags", "+faststart", target],
+        check=True,
+        timeout=30,
+    )
+    size = target.stat().st_size
+    assert mi._generated_issue(target, size) is None
+    for percent in (90, 50):
+        with target.open("r+b") as media:
+            media.truncate(size * percent // 100)
+        assert mi._generated_issue(target, target.stat().st_size) == "truncated"
+
+
 def test_inspection_uses_four_video_threads_and_one_audio_thread(clip, monkeypatch):
     decode = mi._decode_track
     threads = []
@@ -371,6 +386,60 @@ def test_names(clip, tmp_path):
     assert jobs.run(tmp_path, path.stem)["completed"] == 1
     assert manual.read_bytes() == b"manual"
     assert len(list(tmp_path.glob("*.mp4"))) == 2
+
+
+def test_preserved_observations(clip, tmp_path, monkeypatch):
+    ticket = register(tmp_path, [clip])
+    original = jobs.tracks
+    stages = []
+
+    def observe(path):
+        stages.append(jobs.status(tmp_path, ticket.stem)["phase"])
+        return original(path)
+
+    monkeypatch.setattr(jobs, "tracks", observe)
+    part = jobs.run(tmp_path, ticket.stem)["parts"][0]
+    assert part["result"] == "ok"
+    assert stages == ["probe", "verify"]
+    assert part["timings"]["copy"] >= 0
+    assert part["timings"]["video"] > 0 and part["timings"]["audio"] > 0
+    assert part["quality"]["video_codec"] == "h264"
+    assert part["quality"]["audio_codec"] == "aac"
+    assert part["quality"]["video_packets"] == 25
+    assert part["quality"]["duration_delta_ms"] >= 0
+    assert jobs.status(tmp_path, ticket.stem) is None
+
+
+def test_capture_header_only(clip, tmp_path):
+    from app.services import recording_dashboard as dashboard
+
+    key = (clip, *mi._identity(clip)[:2])
+    assert dashboard.header_quality(tmp_path, key) == {
+        "video_codec": "h264",
+        "height": 64,
+        "audio_codec": "aac",
+    }
+    assert dashboard.header_quality(tmp_path, (clip, 0, 0)) == {}
+    assert dashboard.header_quality(tmp_path / "other", key) == {}
+
+
+def test_previous_attempt_sample_ignored(clip, tmp_path):
+    ticket = register(tmp_path, [clip])
+    data = jobs.read(ticket)
+    data.update(state="running", attempt=2)
+    jobs.save(ticket, data)
+    jobs.save(ticket.with_suffix(".progress"), dict(attempt=1, phase="copy", part_index=1))
+    assert jobs.status(tmp_path, ticket.stem)["phase"] == "unconfirmed"
+    jobs.save(
+        ticket.with_suffix(".progress"), dict(attempt=2, phase="copy", part_index=1, updated_at=1)
+    )
+    status = jobs.status(tmp_path, ticket.stem)
+    assert status["state"] != "queued" and status["phase"] == "unconfirmed"
+
+
+def test_observation_video_only():
+    quality = mi.track_quality([{"codec_type": "video", "codec_name": "h264", "duration": 2}])
+    assert quality == {"video_codec": "h264", "video_seconds": 2}
 
 
 def test_copy_once(clip, tmp_path):

@@ -212,10 +212,10 @@ def test_api_rejects_invalid_schedule_values(payload):
 def clean_sweep_state():
     from app.services import scheduler as sch
 
-    sch._last_scheduled_check.clear()
+    sch._next_scheduled_check.clear()
     sch._scheduled_check_state.clear()
     yield sch
-    sch._last_scheduled_check.clear()
+    sch._next_scheduled_check.clear()
     sch._scheduled_check_state.clear()
 
 
@@ -225,6 +225,58 @@ def _mock_extractor_map(live: bool):
     extractor.get_metadata = AsyncMock(return_value={"channel_name": "X", "title": "T"})
     extractor.get_streamlink_args.return_value = []
     return {"twitch": MagicMock(return_value=extractor)}
+
+
+@pytest.fixture
+def sweep_clock(clean_sweep_state, monkeypatch):
+    sch = clean_sweep_state
+    clock, checks = MagicMock(), AsyncMock()
+    channel = {"id": "demo", "scheduled_check": True, "check_interval_minutes": 1}
+    monkeypatch.setattr(sch, "time", clock)
+    monkeypatch.setattr(sch, "_monitor_channels", lambda: [channel])
+    monkeypatch.setattr(sch, "_run_scheduled_check", checks)
+
+    async def sweep(*times):
+        for now in times:
+            clock.monotonic.return_value = now
+            await sch._scheduled_check_sweep()
+
+    return channel, sweep, checks
+
+
+@pytest.mark.parametrize("minutes", [1, 5, 1440])
+async def test_sweep_jitter_keeps_slots(sweep_clock, minutes):
+    channel, sweep, checks = sweep_clock
+    channel["check_interval_minutes"] = minutes
+    interval = minutes * 60
+    await sweep(1000.01, 1000 + interval, 1000 + 2 * interval)
+    assert checks.await_count == 3
+
+
+async def test_sweep_coalesces_after_pause(sweep_clock):
+    channel, sweep, checks = sweep_clock
+    channel["check_interval_minutes"] = 5
+    await sweep(1, 61, 241, 1021, 1021.01)
+    assert checks.await_count == 2
+    await sweep(1201)
+    assert checks.await_count == 3
+
+
+async def test_sweep_restarts_on_change_and_reactivation(sweep_clock, clean_sweep_state):
+    channel, sweep, checks = sweep_clock
+    await sweep(1)
+    channel["check_interval_minutes"] = 10
+    await sweep(61)
+    assert checks.await_count == 2
+    channel["scheduled_check"] = False
+    await sweep(121)
+    channel["scheduled_check"] = True
+    await sweep(181)
+    assert checks.await_count == 3
+    with patch.object(clean_sweep_state, "_shutdown_event") as stopping:
+        stopping.is_set.return_value = True
+        await sweep(781)
+    assert checks.await_count == 3
 
 
 @pytest.mark.asyncio
@@ -403,6 +455,90 @@ async def test_scheduled_check_records_error(clean_sweep_state):
     state = sch.scheduled_check_state()["st_err"]
     assert state["result"] == "error"
     assert state["detail"]
+
+
+@pytest.fixture
+def live_http(clean_sweep_state, monkeypatch):
+    sch = clean_sweep_state
+    session = MagicMock()
+    monkeypatch.setattr(
+        "app.extractors.base_extractor.get_shared_session", AsyncMock(return_value=session)
+    )
+    monkeypatch.setattr(sch.RecorderManager, "_instances", {})
+    monkeypatch.setattr(sch, "_probe_after", {}, raising=False)
+    monkeypatch.setattr(sch, "trigger_recording", AsyncMock(return_value=True))
+    monkeypatch.setattr("app.utils.channel_db.update_channel", MagicMock())
+
+    def respond(code, data=None, retry=None):
+        response = MagicMock(status=code, headers={"Retry-After": retry})
+        response.json = AsyncMock(return_value=data)
+        cm = session.request.return_value
+        cm.__aenter__.side_effect = TimeoutError("private-address") if code == 0 else None
+        cm.__aenter__.return_value = response
+
+    return session.request, respond
+
+
+@pytest.mark.parametrize(
+    "code,data,expected",
+    [
+        (200, {"content": {"status": "CLOSE"}}, "offline"),
+        (429, None, "요청 제한"),
+        (0, None, "응답 시간 초과"),
+        (503, None, "방송 정보 확인 실패"),
+        (200, {}, "방송 정보 확인 실패"),
+        (200, {"content": {"status": "UNKNOWN"}}, "방송 정보 확인 실패"),
+        (200, {"content": []}, "방송 정보 확인 실패"),
+    ],
+)
+async def test_chzzk_check_distinguishes_errors(clean_sweep_state, live_http, code, data, expected):
+    sch = clean_sweep_state
+    _, respond = live_http
+    respond(code, data)
+    ch = {"id": "abc123", "platform": "chzzk"}
+    await sch._run_scheduled_check(ch)
+    state = sch.scheduled_check_state()[ch["id"]]
+    assert state["result"] == ("offline" if expected == "offline" else "error")
+    if expected != "offline":
+        assert state["detail"] == expected
+        with patch.object(sch, "_handle_offline_channel", AsyncMock()) as offline:
+            await sch._check_single(ch)
+        offline.assert_not_awaited()
+    sch.trigger_recording.assert_not_awaited()
+
+
+@pytest.mark.parametrize("scheduled", [True, False])
+async def test_chzzk_open_reuses_probe(clean_sweep_state, live_http, scheduled):
+    sch = clean_sweep_state
+    request, respond = live_http
+    respond(200, {"content": {"status": "OPEN", "liveId": "one", "channelName": "demo"}})
+    check = sch._run_scheduled_check if scheduled else sch._check_single
+    await check({"id": "abc123", "platform": "chzzk"})
+    urls = [c.args[1] for c in request.call_args_list]
+    assert sum(u.endswith("/live-status") for u in urls) == 1
+    assert sum(u.endswith("/abc123") for u in urls) == 1
+    sch.trigger_recording.assert_awaited_once()
+    assert sch.trigger_recording.await_args.args[5]["broadcast_id"] == "one"
+
+
+async def test_throttle_does_not_block_other_channels(clean_sweep_state, live_http, monkeypatch):
+    sch = clean_sweep_state
+    request, respond = live_http
+    clock = MagicMock()
+    monkeypatch.setattr(sch, "time", clock)
+    clock.monotonic.return_value = 10
+    ch = {"id": "limited", "platform": "chzzk"}
+    respond(429, retry="90")
+    await sch._run_scheduled_check(ch)
+    respond(200, {"content": {"status": "CLOSE"}})
+    clock.monotonic.return_value = 70
+    await sch._run_scheduled_check(ch)
+    assert request.call_count == 1
+    await sch._run_scheduled_check({**ch, "id": "other"})
+    assert sch.scheduled_check_state()["other"]["result"] == "offline"
+    clock.monotonic.return_value = 100
+    await sch._run_scheduled_check(ch)
+    assert sch.scheduled_check_state()["limited"]["result"] == "offline"
 
 
 def test_api_channels_include_last_check():

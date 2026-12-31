@@ -17,21 +17,40 @@ def trial(source, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_basic_direct_retains_without_upload(trial, monkeypatch):
+@pytest.mark.parametrize("platform", ["tiktok", "youtube"])
+async def test_basic_direct_retains_without_upload(trial, monkeypatch, platform):
     from unittest.mock import Mock
 
     target = trial.with_suffix(".mp4")
     target.write_bytes(trial.read_bytes())
     assert mi.protect(target.parent, target)
-    monkeypatch.setattr(mi, "_has_video", lambda p: True, raising=False)
+    monkeypatch.setattr(mi, "_has_video", probe := Mock(return_value=True))
+    monkeypatch.setattr(mi, "_mp4_extent", lambda *args: pytest.fail("직접 녹화 범위 검사"))
     monkeypatch.setattr(post_processing, "send_telegram_message", AsyncMock())
     monkeypatch.setattr(post_processing, "report_job", report := Mock())
     monkeypatch.setattr(uploader, "upload_file", upload := AsyncMock())
-    assert await post_processing.DirectMp4Handler().handle(str(target), "demo", "tiktok")
+    assert await post_processing.DirectMp4Handler().handle(str(target), "demo", platform)
+    probe.assert_called_once()
     assert report.call_args.kwargs["phase"] == "basic_ok"
     upload.assert_not_called()
     assert mi._read(target.parent, target)["state"] == "basic_ok"
     assert not mi.remove_verified(target.parent, target)
+
+
+@pytest.mark.parametrize("cut", [10, 50])
+def test_truncated_generated_mp4_never_passes_basic(trial, monkeypatch, cut):
+    root = trial.parent
+    target = trial.with_suffix(".mp4")
+    original = trial.read_bytes()
+    partial = b"\0\0\0\x0cftypisom\0\0\0\x08moov\0\0\0\x6cmdat" + b"x" * (100 - cut)
+    target.write_bytes(partial)
+    monkeypatch.setattr(mi, "_has_video", lambda _: True)
+    monkeypatch.setattr(mi.subprocess, "run", lambda *a, **kw: pytest.fail("불필요한 검사"))
+    assert not mi.basic_generated(root, trial, mi.basic_source(root, trial), target)
+    assert mi._read(root, trial)["review_reason"] == "truncated"
+    assert trial.read_bytes() == original and not mi.can_release(root, trial)
+    assert next(root.glob("*.held")).read_bytes() == partial
+    assert not list((root / ".integrity").glob("*.ready"))
 
 
 @pytest.mark.asyncio
@@ -39,11 +58,11 @@ async def test_basic_local_remux_retains_source(trial, monkeypatch):
     from pathlib import Path
 
     async def convert(cmd, **kwargs):
-        Path(cmd[-1]).write_bytes(trial.read_bytes())
+        Path(cmd[-1]).write_bytes(b"\0\0\x20\x08mdat" + trial.read_bytes())
         return 0, ""
 
     monkeypatch.setattr(merger, "_run_ffmpeg_async", convert)
-    monkeypatch.setattr(mi, "_has_video", lambda p: True, raising=False)
+    monkeypatch.setattr(mi, "_has_video_packet", lambda p: True)
     monkeypatch.setattr(merger, "send_telegram_message", AsyncMock())
     monkeypatch.setattr(uploader, "upload_file", upload := AsyncMock())
     await merger.process_remuxing(str(trial), "demo")
@@ -51,6 +70,34 @@ async def test_basic_local_remux_retains_source(trial, monkeypatch):
     for path in (trial, trial.with_suffix(".mp4")):
         assert path.is_file() and not mi.can_release(path.parent, path)
         assert not mi.recoverable(path.parent, path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before_publish", [True, False])
+async def test_basic_local_remux_does_not_claim_another_output(trial, monkeypatch, before_publish):
+    from pathlib import Path
+
+    final = trial.with_suffix(".mp4")
+    foreign = trial.with_suffix(".other")
+    foreign.write_bytes(b"unrelated")
+
+    async def convert(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"\0\0\0\x0cmdatdata")
+        if before_publish:
+            foreign.replace(final)
+        return 0, ""
+
+    def report(*args, **kwargs):
+        if not before_publish and kwargs.get("phase") == "basic_check":
+            foreign.replace(final)
+
+    monkeypatch.setattr(merger, "_run_ffmpeg_async", convert)
+    monkeypatch.setattr(merger, "report_job", report)
+    monkeypatch.setattr(merger, "send_error_alert", AsyncMock())
+    await merger.process_remuxing(str(trial), "demo")
+    assert final.exists() and final.read_bytes() == b"unrelated"
+    assert not mi._read(trial.parent, final) and not list(trial.parent.glob("*.held"))
+    assert trial.exists() and not mi.can_release(trial.parent, trial)
 
 
 @pytest.mark.parametrize("phase", ["recording", "partial", "damaged", "failed"])
@@ -69,45 +116,58 @@ def test_basic_preserves_protection(trial, phase):
 def test_basic_output_rejects_change_or_missing_video(trial, monkeypatch):
     root = trial.parent
     target = trial.with_suffix(".mp4")
-    target.write_bytes(b"data")
+    target.write_bytes(b"\0\0\0\x0cmdatdata")
     identity = mi.basic_source(root, trial)
     assert identity
-    monkeypatch.setattr(mi, "_has_video", lambda p: False)
+    monkeypatch.setattr(mi, "_has_video_packet", lambda p: False)
     assert not mi.basic_finish(root, target, trial, identity)
-    monkeypatch.setattr(mi, "_has_video", lambda p: True)
+    assert mi._read(root, trial)["review_reason"] == "packet"
+    target.unlink()
+    assert mi.allow_basic_retry(root, trial)
+    target.write_bytes(b"\0\0\0\x0cmdatdata")
+    assert mi.protect(root, target)
+    monkeypatch.setattr(mi, "_has_video_packet", lambda p: True)
     trial.write_bytes(b"changed")
     assert not mi.basic_finish(root, target, trial, identity)
     assert not mi.can_release(root, target)
 
 
-def test_basic_rejects_empty_and_changed_output(trial, monkeypatch):
+@pytest.mark.parametrize("swap", [True, False])
+def test_basic_rejects_empty_and_changed_output(trial, monkeypatch, swap):
     target = trial.with_suffix(".mp4")
     target.touch()
     monkeypatch.setattr(mi, "_has_video", lambda p: True)
     assert not mi.basic_finish(trial.parent, target)
-    target.write_bytes(b"mp4")
+    target.write_bytes(b"\0\0\0\x0bmdatmp4" if swap else b"\0\0\0\x0cmdatdata")
 
     def replace(path):
-        target.write_bytes(b"replacement")
+        replacement = target.with_suffix(".new") if swap else target
+        replacement.write_bytes(b"replacement")
+        if swap:
+            replacement.replace(target)
         return True
 
-    monkeypatch.setattr(mi, "_has_video", replace)
+    monkeypatch.setattr(mi, "_has_video_packet", replace)
     assert not mi.basic_generated(trial.parent, trial, mi.basic_source(trial.parent, trial), target)
     assert target.read_bytes() == b"replacement"
+    assert not list(trial.parent.glob("*.held"))
     assert not mi.can_release(trial.parent, target)
 
 
 def test_basic_retry_with_fresh_output_preserves_failed_result(trial, monkeypatch):
     root = trial.parent
     output = trial.with_suffix(".mp4")
-    output.write_bytes(b"first")
-    monkeypatch.setattr(mi, "_has_video", lambda p: False)
+    first = b"\0\0\0\x0dmdatfirst"
+    output.write_bytes(first)
+    monkeypatch.setattr(mi, "_has_video_packet", lambda p: False)
     assert not mi.basic_generated(root, trial, mi.basic_source(root, trial), output)
     assert not output.exists()
-    output.write_bytes(b"replacement")
-    monkeypatch.setattr(mi, "_has_video", lambda p: True)
+    assert not mi.basic_source(root, trial)
+    assert mi.allow_basic_retry(root, trial)
+    output.write_bytes(b"\0\0\0\x13mdatreplacement")
+    monkeypatch.setattr(mi, "_has_video_packet", lambda p: True)
     assert mi.basic_generated(root, trial, mi.basic_source(root, trial), output)
-    assert next(root.glob("*.held")).read_bytes() == b"first"
+    assert next(root.glob("*.held")).read_bytes() == first
     assert not mi.can_release(root, output) and trial.exists()
 
 

@@ -45,6 +45,8 @@ def test_estimate():
 
 @pytest.fixture
 def history(tmp_path, monkeypatch):
+    monkeypatch.setattr(dash.history, "DB_PATH", tmp_path / "dashboard.db")
+    dash.history.initialize()
     monkeypatch.setattr(dash, "_history", deque(maxlen=10))
     monkeypatch.setattr(dash.settings, "OUTPUT_DIR", str(tmp_path))
     return SimpleNamespace(output_path=tmp_path / "test.ts", recovery=None)
@@ -144,9 +146,9 @@ def test_basic_history_is_not_full_approval(history, tmp_path, monkeypatch):
     path.write_bytes(b"input")
     assert dash.integrity.protect(tmp_path, path)
     dash.remember(history, "demo")
-    monkeypatch.setattr(dash.integrity, "_has_video", lambda p: True)
+    monkeypatch.setattr(dash.integrity, "_has_video_packet", lambda p: True)
     target = path.with_suffix(".mp4")
-    target.write_bytes(b"output")
+    target.write_bytes(b"\0\0\0\x0emdatoutput")
     expected = dash.integrity.basic_source(tmp_path, path)
     assert dash.integrity.basic_generated(tmp_path, path, expected, target)
     assert dash.recent()[0]["state"] == "basic_ok"

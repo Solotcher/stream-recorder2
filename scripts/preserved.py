@@ -83,13 +83,18 @@ def closed(root, rid, path, identity):
         return False
 
 
+def ts_sources(identities):
+    """보호 티켓과 회차 이력에 쓸 TS 식별자 쌍을 빈 재연결 파일까지 순서대로 반환한다."""
+    return [(p, i) for p, i in identities.items() if Path(p).suffix.lower() == ".ts"]
+
+
 def record(root, rid, identities, reason, code, merge, gaps=()):
     """회차별 최초 인계만 발행한다. 접수와 완료는 작업자가 별도로 기록한다."""
     path = ticket(root, rid)
+    sources = ts_sources(identities)
     parts = [
         dict(source=mi._record(root, p)[1], identity=i, phase=mi._read(root, p).get("phase"))
-        for p, i in identities.items()
-        if Path(p).suffix.lower() == ".ts"
+        for p, i in sources
     ]
     if not parts:
         return None
@@ -114,9 +119,7 @@ def record(root, rid, identities, reason, code, merge, gaps=()):
             for i, g in enumerate(gaps, 1)
         ],
     )
-    if any(
-        closed(root, rid, p, i) for p, i in identities.items() if Path(p).suffix.lower() == ".ts"
-    ):
+    if any(closed(root, rid, p, i) for p, i in sources):
         data["state"] = "waiting"
     with suppress(FileExistsError):
         recovery_job._publish(path, data)
@@ -212,7 +215,124 @@ def tracks(path):
     ]
 
 
-def verify(source, target):
+def _report(path, data, part, phase, sample=None):
+    """검사와 분리된 임시 표시용 스냅샷. 티켓의 판정·복구에는 쓰지 않는다."""
+    try:
+        save(
+            path.with_suffix(".progress"),
+            dict(
+                attempt=data["attempt"],
+                part_index=data["part_index"],
+                phase=phase,
+                timings=part["timings"],
+                updated_at=time.time(),
+                **(sample or {}),
+            ),
+        )
+    except mi.ERRORS as exc:
+        logger.warning("보호 변환 진행 표시 실패: %s", type(exc).__name__)
+
+
+def _snapshot(path, data):
+    marker = path.with_suffix(".progress")
+    if data["state"] != "running" or marker.is_symlink() or not marker.is_file():
+        return {}
+    sample = json.loads(marker.read_text("ascii"))
+    if not isinstance(sample, dict) or sample.get("attempt") != data.get("attempt", 0):
+        return {}
+    if not number(sample.get("updated_at")) or not 0 <= time.time() - sample["updated_at"] <= 60:
+        return {}
+    return sample
+
+
+def number(value):
+    return isinstance(value, (float, int)) and 0 <= value <= 10**16
+
+
+def timings(values):
+    keys = (
+        "probe",
+        "copy",
+        "verify",
+        "video",
+        "audio",
+        "publish",
+        "remuxing",
+        "checking_source",
+        "checking_output",
+        "waiting_check",
+        "finalizing",
+        "merge",
+        "analysis",
+    )
+    if not isinstance(values, dict):
+        return {}
+    return {k: values[k] for k in keys if number(values.get(k))}
+
+
+def status(root, rid):
+    """실행 중인 보호 작업의 경로 없는 표시 정보만 반환한다."""
+    try:
+        path = ticket(root, rid)
+        data = read(path)
+        if (
+            data["state"] not in ("waiting", "running")
+            or recovering(path)
+            or not number(data.get("ended_at"))
+        ):
+            return None
+        sample = _snapshot(path, data)
+        index = sample.get("part_index", data.get("part_index", 1))
+        if not isinstance(index, int) or not 1 <= index <= len(data["parts"]):
+            return None
+        part = data["parts"][index - 1]
+        if mi._record(root, Path(root) / part["source"])[1] != part["source"]:
+            return None
+        return _status_fields(data, sample, index, part)
+    except mi.ERRORS:
+        return None
+
+
+def _status_fields(data, sample, index, part):
+    phase = sample.get("phase", "waiting" if data["state"] == "waiting" else "unconfirmed")
+    if phase not in (
+        "probe",
+        "copy",
+        "verify",
+        "checking_output",
+        "publish",
+        "waiting",
+        "unconfirmed",
+    ):
+        return None
+    fields = {
+        k: sample[k]
+        for k in (*mi.PROGRESS_FIELDS, "percent", "progress_known")
+        if number(sample.get(k))
+    }
+    if sample.get("track") in ("video", "audio"):
+        fields["track"] = sample["track"]
+    return dict(
+        kind="preserved",
+        recording_id=data["recording_id"],
+        path=Path(part["source"]).name,
+        state="running" if data["state"] == "running" else "queued",
+        phase=phase,
+        part_index=index,
+        copy_total=len(data["parts"]),
+        attempt=data["attempt"] if number(data.get("attempt")) else 0,
+        updated_at=sample.get("updated_at", data["ended_at"]),
+        queued_at=data["ended_at"],
+        started_at=data.get("accepted_at") if sample and number(data.get("accepted_at")) else None,
+        next_at=data.get("next_at") if number(data.get("next_at")) else None,
+        timings=timings(sample.get("timings")),
+        **fields,
+    )
+
+
+def verify(source, target, path, data, part):
+    start = time.monotonic()
+    _report(path, data, part, "verify")
     output = tracks(target)
     shift = output[0][3] - source[0][3]
     for a, b in zip(source, output, strict=True):
@@ -225,16 +345,36 @@ def verify(source, target):
             or not abs(b[4] - a[4]) <= 0.002
         ):
             raise ValueError("timeline")
-    if mi._inspect(target)["state"] != "ok":
+    part["timings"]["verify"] = round(time.monotonic() - start, 4)
+    _report(path, data, part, "checking_output")
+    with mi._sample_publisher(
+        lambda sample: _report(path, data, part, "checking_output", sample)
+    ) as push:
+        result = mi._inspect(target, on_progress=push)
+    part["timings"].update(result.get("timings", {}))
+    quality = result.get("quality", {})
+    for kind in ("video", "audio"):
+        counts = [row[2] for row in output if row[0] == kind]
+        if len(counts) == 1:
+            quality[kind + "_packets"] = counts[0]
+    part["quality"] = quality
+    if result["state"] != "ok":
+        part["error_track"] = result.get("track")
+        part["error_position"] = result.get("position")
         raise ValueError("decode")
 
 
 def _publish(root, path, data, part, src, dst):
     part["stage"] = "probe"
+    _report(path, data, part, "probe")
+    start = time.monotonic()
     source = tracks(src)
+    part["timings"]["probe"] = round(time.monotonic() - start, 4)
     with TemporaryDirectory(dir=path.parent) as folder:
         temp = Path(folder) / "output.mp4"
         part["stage"] = "copy"
+        _report(path, data, part, "copy")
+        start = time.monotonic()
         subprocess.run(
             [
                 "ffmpeg",
@@ -258,8 +398,11 @@ def _publish(root, path, data, part, src, dst):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        part["timings"]["copy"] = round(time.monotonic() - start, 4)
         part["stage"] = "verify"
-        verify(source, temp)
+        verify(source, temp, path, data, part)
+        _report(path, data, part, "publish")
+        start = time.monotonic()
         if not closed(root, path.stem, src, part["identity"]):
             return "changed"
         part["reservation"] = mi._read(root, dst).get("identity")
@@ -274,6 +417,7 @@ def _publish(root, path, data, part, src, dst):
             source=part["source"],
         )
         os.link(temp, dst)
+        part["timings"]["publish"] = round(time.monotonic() - start, 4)
         return "ok"
 
 
@@ -321,7 +465,7 @@ def convert(root, path, data, index, part):
                 and part["media"] == mi._identity(dst)
                 and mi._read(root, dst).get("phase") == "partial"
             ):
-                verify(tracks(src), dst)
+                verify(tracks(src), dst, path, data, part)
                 if closed(root, path.stem, src, part["identity"]) and part["media"] == mi._identity(
                     dst
                 ):
@@ -383,9 +527,13 @@ def run(root, rid):
                 return {"state": "recovering"}
             if data["state"] not in ("waiting", "running") or data.get("next_at", 0) > time.time():
                 return data
-            data.update(state="running", accepted_at=time.time())
+            data.update(state="running", accepted_at=time.time(), attempt=time.time_ns() // 1000)
             save(path, data)
             for index, part in enumerate(data["parts"], 1):
+                data["part_index"] = index
+                part["timings"] = {}
+                for key in ("quality", "error_track", "error_position"):
+                    part.pop(key, None)
                 try:
                     part["result"] = convert(root, path, data, index, part)
                 except mi.ERRORS as exc:
@@ -405,6 +553,8 @@ def run(root, rid):
                         next_at=time.time() + 30 * 2 ** (attempts - 1),
                     )
             save(path, data)
+            with suppress(OSError):
+                path.with_suffix(".progress").unlink(missing_ok=True)
             return data
     except BlockingIOError:
         return {"state": "locked"}
